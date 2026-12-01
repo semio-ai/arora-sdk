@@ -81,7 +81,9 @@ projection and restoration, so smooth, consistently scaled values are
 required. The supplied start must satisfy both mechanism and extra constraints;
 invalid starts or non-finite inputs/evaluations return `None`. There is no
 fallback start or search-memory effect. Empty extra margins reproduce the
-ordinary `closest` result for a valid start.
+ordinary `closest` result for a valid start. The completion flag uses the
+same exact weighted-distance comparison; quaternion roundoff can leave it false
+even when the returned pose is unchanged.
 
 ## Validation and external models
 
