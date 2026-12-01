@@ -1,7 +1,7 @@
 # Numerical geometry fixtures
 
 `reachy_mini_kinematics_data.json` is the Pollen Robotics Reachy Mini
-kinematics data supplied by the levels runtime (Apache-2.0).
+vendor kinematics data (Apache-2.0).
 
 `pollen_geometry.gltf.json` is a mesh-free RobotData representation of those
 motor frames, horn lengths, rod endpoints and platform anchors, at the neutral
