@@ -439,3 +439,18 @@ fn caller_margin_slide_rejects_invalid_starts_and_bad_evaluations() {
         .closest_with_margins(&request, &valid, later_nan)
         .is_none());
 }
+
+#[test]
+fn caller_margin_slide_rejects_overflowing_finite_gradients_without_panicking() {
+    let h = platform();
+    let from = h.zero;
+    let request = Translation3::new(0.004, 0.003, 0.0) * from;
+    let huge = |p: &nalgebra::Isometry3<f64>| {
+        vec![if p.translation.vector.x <= from.translation.vector.x {
+            f64::MAX
+        } else {
+            -f64::MAX
+        }]
+    };
+    assert!(h.closest_with_margins(&request, &from, huge).is_none());
+}

@@ -433,8 +433,10 @@ impl Stewart {
     /// Margins participate in finite gradients, projection and restoration;
     /// their scale therefore affects numerical conditioning. Choose smooth,
     /// consistently scaled margins rather than discontinuous validity flags.
-    /// Empty extras reproduce `closest` for a valid start. No search memory
-    /// is read or changed.
+    /// Empty extras reproduce `closest` for a valid start. The completion
+    /// flag retains its exact weighted-distance comparison, so quaternion
+    /// roundoff can leave it false even when the returned pose is unchanged.
+    /// No search memory is read or changed.
     pub fn closest_with_margins<F>(
         &self,
         request: &Isometry3<f64>,
@@ -478,7 +480,7 @@ impl Stewart {
             self.valid(pose)
         };
         valid(from)?;
-        let path = self.slide_in(request, from, &valid, &margins);
+        let path = self.slide_in(request, from, &valid, &margins, Some(&failed));
         if failed.get() {
             return None;
         }
@@ -494,9 +496,13 @@ impl Stewart {
         request: &Isometry3<f64>,
         from: &Isometry3<f64>,
     ) -> Vec<(Isometry3<f64>, Vec<f64>)> {
-        self.slide_in(request, from, &|pose| self.valid(pose), &|pose| {
-            self.margins(pose)
-        })
+        self.slide_in(
+            request,
+            from,
+            &|pose| self.valid(pose),
+            &|pose| self.margins(pose),
+            None,
+        )
     }
 
     fn slide_in<V, M>(
@@ -505,6 +511,7 @@ impl Stewart {
         from: &Isometry3<f64>,
         valid: &V,
         margins: &M,
+        failure: Option<&std::cell::Cell<bool>>,
     ) -> Vec<(Isometry3<f64>, Vec<f64>)>
     where
         V: Fn(&Isometry3<f64>) -> Option<Vec<f64>>,
@@ -514,7 +521,7 @@ impl Stewart {
         // edge and the timeline rounded, is brought straight back onto the
         // edge near it, wherever the start is.
         if valid(request).is_none() {
-            if let Some(near) = self.restore_in(request, valid, margins) {
+            if let Some(near) = self.restore_in(request, valid, margins, failure) {
                 if self.distance(&near, request) < HAIR {
                     let m = valid(&near).expect("restored poses are valid");
                     return vec![(near, m)];
@@ -528,7 +535,7 @@ impl Stewart {
         }
         let mut gap = self.distance(&pose, request);
         for _ in 0..SLIDE_STEPS {
-            let step = self.project_in(&pose, &self.toward(&pose, request), margins);
+            let step = self.project_in(&pose, &self.toward(&pose, request), margins, failure);
             if step.norm() < 1e-12 {
                 break;
             }
@@ -536,7 +543,7 @@ impl Stewart {
             let mut scale = 1.0;
             while scale > 1e-6 {
                 if let Some(next) =
-                    self.restore_in(&self.nudge(&pose, &(step * scale)), valid, margins)
+                    self.restore_in(&self.nudge(&pose, &(step * scale)), valid, margins, failure)
                 {
                     let d = self.distance(&next, request);
                     // A step is local: the restoration may not carry the pose
@@ -580,6 +587,7 @@ impl Stewart {
         pose: &Isometry3<f64>,
         valid: &V,
         margins: &M,
+        failure: Option<&std::cell::Cell<bool>>,
     ) -> Option<Isometry3<f64>>
     where
         V: Fn(&Isometry3<f64>) -> Option<Vec<f64>>,
@@ -592,7 +600,7 @@ impl Stewart {
             }
             let here = margins(&pose);
             let broken: Vec<usize> = (0..here.len()).filter(|&i| here[i] < 0.0).collect();
-            if broken.is_empty() {
+            if failure.is_some() && broken.is_empty() {
                 return None;
             }
             let h = 1e-7;
@@ -612,7 +620,13 @@ impl Stewart {
                 broken.len(),
                 broken.iter().map(|&i| 1e-10 - here[i]),
             );
+            if !finite_arithmetic(&[g.norm_squared(), want.norm_squared()], failure) {
+                return None;
+            }
             let d = g.clone().pseudo_inverse(1e-12).ok()? * want;
+            if !finite_arithmetic(&[d.norm_squared()], failure) {
+                return None;
+            }
             pose = self.nudge(&pose, &Vector6::from_iterator(d.iter().copied()));
         }
         valid(&pose).is_some().then_some(pose)
@@ -621,10 +635,19 @@ impl Stewart {
     /// `step` (in [`nudge`]'s coordinates) with the part removed that pushes
     /// any constraint at its bound further out, by projecting onto the cone
     /// of directions that keep every such constraint where it is or inside.
-    fn project_in<M>(&self, pose: &Isometry3<f64>, step: &Vector6<f64>, margins: &M) -> Vector6<f64>
+    fn project_in<M>(
+        &self,
+        pose: &Isometry3<f64>,
+        step: &Vector6<f64>,
+        margins: &M,
+        failure: Option<&std::cell::Cell<bool>>,
+    ) -> Vector6<f64>
     where
         M: Fn(&Isometry3<f64>) -> Vec<f64>,
     {
+        if !finite_arithmetic(&[step.norm_squared()], failure) {
+            return Vector6::zeros();
+        }
         let here = margins(pose);
         let h = 1e-7;
         let gradients: Vec<Vector6<f64>> = (0..here.len())
@@ -636,8 +659,14 @@ impl Stewart {
                     (margins(&self.nudge(pose, &d))[i] - here[i]) / h
                 })
             })
-            .filter(|g| g.norm() > 1e-12)
             .collect();
+        if gradients
+            .iter()
+            .any(|g| !finite_arithmetic(&[g.norm_squared()], failure))
+        {
+            return Vector6::zeros();
+        }
+        let gradients: Vec<_> = gradients.into_iter().filter(|g| g.norm() > 1e-12).collect();
         // Cyclic projection onto each half-space g·v ≥ 0, repeated until the
         // step no longer changes, with Dykstra's corrections so it lands on
         // the nearest direction in their intersection.
@@ -648,12 +677,21 @@ impl Stewart {
             for (g, p) in gradients.iter().zip(corrections.iter_mut()) {
                 let y = v + *p;
                 let along = g.dot(&y);
+                if !finite_arithmetic(&[y.norm_squared(), along], failure) {
+                    return Vector6::zeros();
+                }
                 v = if along < 0.0 {
                     y - g * (along / g.norm_squared())
                 } else {
                     y
                 };
                 *p = y - v;
+                if !finite_arithmetic(&[v.norm_squared(), p.norm_squared()], failure) {
+                    return Vector6::zeros();
+                }
+            }
+            if !finite_arithmetic(&[(v - before).norm_squared()], failure) {
+                return Vector6::zeros();
             }
             if (v - before).norm() < 1e-14 {
                 break;
@@ -915,6 +953,18 @@ impl Stewart {
         }
         (pose, cost)
     }
+}
+
+/// Mark arithmetic failures for a constrained search; legacy searches leave
+/// the guard absent and retain their numerical policy.
+fn finite_arithmetic(values: &[f64], failure: Option<&std::cell::Cell<bool>>) -> bool {
+    if let Some(failure) = failure {
+        if values.iter().any(|v| !v.is_finite()) {
+            failure.set(true);
+            return false;
+        }
+    }
+    true
 }
 
 impl Rod {
