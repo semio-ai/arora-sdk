@@ -253,3 +253,104 @@ fn the_blend_follows_the_lead_track() {
         );
     }
 }
+
+/// Observed servo positions can close the mechanism beyond a configured motor
+/// limit. The observation must retain that pose; command FK still projects it.
+#[test]
+fn unchecked_stewart_fk_retains_assembled_motor_overshoot() {
+    let mut h = platform();
+    for rod in &mut h.rods {
+        rod.motor.min = -0.001;
+        rod.motor.max = 0.001;
+    }
+    let requested = Translation3::new(0.0003, -0.0002, 0.0004) * h.zero;
+    let (motors, short) = h.ik(&requested);
+    assert_eq!(short, 0.0);
+    assert!(h.valid(&requested).is_none());
+    let checked_before = h.fk_near(&motors, Some(&requested));
+    assert!(h.valid(&checked_before).is_some());
+    assert!((checked_before.translation.vector - requested.translation.vector).norm() > 1e-5);
+
+    let observed = h
+        .fk_unchecked_near(&motors, Some(&h.zero))
+        .expect("out-of-limit motors still close");
+    assert!((observed.translation.vector - requested.translation.vector).norm() < 1e-9);
+    assert!(observed.rotation.angle_to(&requested.rotation) < 1e-8);
+    assert!(h.valid(&observed).is_none());
+    let (back, short) = h.ik(&observed);
+    assert_eq!(short, 0.0);
+    assert!(back.iter().zip(&motors).all(|(a, b)| (a - b).abs() < 1e-8));
+    assert_eq!(
+        h.fk_unchecked_near(&motors, None),
+        h.fk_unchecked_near(&motors, Some(&h.zero))
+    );
+    let checked_after = h.fk_near(&motors, Some(&requested));
+    assert_eq!(checked_before, checked_after);
+}
+
+#[test]
+fn unchecked_stewart_fk_rejects_invalid_inputs_and_wrong_assembly_branch() {
+    let h = platform();
+    assert!(h.fk_unchecked_near(&[], None).is_none());
+    assert!(h.fk_unchecked_near(&[0.0; 5], None).is_none());
+    assert!(h.fk_unchecked_near(&[0.0; 7], None).is_none());
+    assert!(h.fk_unchecked_near(&[f64::NAN; 6], None).is_none());
+    assert!(h.fk_unchecked_near(&[f64::INFINITY; 6], None).is_none());
+    let mut invalid_seed = h.zero;
+    invalid_seed.translation.vector.x = f64::NAN;
+    assert!(h
+        .fk_unchecked_near(&[0.0; 6], Some(&invalid_seed))
+        .is_none());
+    // Full turns have the zero pose's geometry but do not match the fixed
+    // assembly branch's wrapped motor angles.
+    assert!(h
+        .fk_unchecked_near(&[std::f64::consts::TAU; 6], None)
+        .is_none());
+    let distant_seed = Translation3::new(1e100, 1e100, 1e100) * h.zero;
+    assert!(h
+        .fk_unchecked_near(&[0.0; 6], Some(&distant_seed))
+        .is_none());
+    let zero = h.fk_unchecked_near(&[0.0; 6], None).unwrap();
+    assert!((zero.translation.vector - h.zero.translation.vector).norm() < 1e-9);
+    assert!(zero.rotation.angle_to(&h.zero.rotation) < 1e-8);
+}
+
+#[test]
+fn unchecked_rod_angles_preserve_order_shortfall_and_limit_independence() {
+    let mut h = platform();
+    let reachable = Translation3::new(0.001, -0.001, 0.002) * h.zero;
+    let (motors, aggregate_shortfall) = h.ik(&reachable);
+    assert_eq!(aggregate_shortfall, 0.0);
+    for (rod, expected) in h.rods.iter_mut().zip(motors) {
+        rod.motor.min = -0.0001;
+        rod.motor.max = 0.0001;
+        let (angle, shortfall) = rod.angle_unchecked(&reachable);
+        assert_eq!(angle, expected);
+        assert_eq!(shortfall, 0.0);
+    }
+    assert!(
+        h.valid(&reachable).is_none(),
+        "limits still constrain checked IK"
+    );
+    let unreachable = Translation3::new(0.0, 0.0, 0.1) * h.zero;
+    let (motors, aggregate_shortfall) = h.ik(&unreachable);
+    let reports: Vec<_> = h
+        .rods
+        .iter()
+        .map(|r| r.angle_unchecked(&unreachable))
+        .collect();
+    assert_eq!(reports.iter().position(|(_, miss)| *miss > 0.0), Some(0));
+    assert_eq!(
+        reports.iter().map(|(_, miss)| *miss).fold(0.0, f64::max),
+        aggregate_shortfall
+    );
+    assert!(aggregate_shortfall > 0.01);
+    for ((angle, _), expected) in reports.iter().zip(motors) {
+        assert_eq!(*angle, expected);
+        assert!((-std::f64::consts::PI..std::f64::consts::PI).contains(angle));
+    }
+    let mut invalid = h.zero;
+    invalid.translation.vector.z = f64::NAN;
+    let (angle, shortfall) = h.rods[0].angle_unchecked(&invalid);
+    assert!(angle.is_nan() && shortfall.is_nan());
+}

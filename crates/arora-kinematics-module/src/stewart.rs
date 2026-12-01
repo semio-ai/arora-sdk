@@ -598,6 +598,37 @@ impl Stewart {
         pose
     }
 
+    /// Find the assembly of exactly six finite motor angles, without applying
+    /// motor limits or projecting the pose onto the valid set. The search
+    /// starts at `near`, or the GLB's zero pose when absent; it neither reads
+    /// nor updates the previous-search memory.
+    ///
+    /// Returns `None` for malformed inputs, a non-finite seed, or a search
+    /// that does not close the rods on the GLB's assembly branch. A returned
+    /// pose's closed-form IK agrees with every motor angle to less than
+    /// 1e-8 radians. Its motors may exceed their limits: a caller observing
+    /// servo overshoot can retain the assembled pose and check its own
+    /// operating envelope separately.
+    pub fn fk_unchecked_near(
+        &self,
+        motors: &[f64],
+        near: Option<&Isometry3<f64>>,
+    ) -> Option<Isometry3<f64>> {
+        if motors.len() != RODS || !motors.iter().all(|m| m.is_finite()) {
+            return None;
+        }
+        let start = near.copied().unwrap_or(self.zero);
+        if !start.to_homogeneous().iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (pose, cost) = self.search_with_tolerance(motors, start, 1e-24);
+        if !cost.is_finite() || cost > FK_TOLERANCE {
+            return None;
+        }
+        let (back, short) = self.ik(&pose);
+        (short == 0.0 && back.iter().zip(motors).all(|(a, b)| (a - b).abs() < 1e-8)).then_some(pose)
+    }
+
     /// The head's pose at the motors' defaults, searched from the zero pose.
     fn rest_pose(&self) -> Isometry3<f64> {
         self.search(&self.defaults(), self.zero).0
@@ -714,6 +745,17 @@ impl Stewart {
 
     /// Damped Newton from `start`: the pose, and its summed squared error.
     fn search(&self, motors: &[f64], start: Isometry3<f64>) -> (Isometry3<f64>, f64) {
+        self.search_with_tolerance(motors, start, FK_TOLERANCE * 1e-6)
+    }
+
+    /// The same Newton solve with an explicit squared rod-error stopping
+    /// threshold, so observed motor angles can require tighter closure.
+    fn search_with_tolerance(
+        &self,
+        motors: &[f64],
+        start: Isometry3<f64>,
+        tolerance: f64,
+    ) -> (Isometry3<f64>, f64) {
         let step = |pose: &Isometry3<f64>, d: &Vector6<f64>| {
             pose * Isometry3::from_parts(
                 Translation3::new(d[0], d[1], d[2]),
@@ -725,7 +767,7 @@ impl Stewart {
         let mut cost = e.norm_squared();
         let mut damping = 1e-6;
         for _ in 0..FK_ITERATIONS {
-            if cost < FK_TOLERANCE * 1e-6 {
+            if cost < tolerance {
                 break;
             }
             let h = 1e-7;
@@ -764,6 +806,24 @@ impl Stewart {
 }
 
 impl Rod {
+    /// The motor angle in radians on this rod's assembly branch, and the
+    /// distance in metres by which the anchor at `pose` is out of reach.
+    /// A reachable anchor has zero shortfall, even if the angle exceeds this
+    /// motor's limits. Angles are wrapped to [-pi, pi).
+    ///
+    /// This neither enforces motor limits nor projects the pose. A result
+    /// with non-finite angle or shortfall is reported as `(NaN, NaN)`, so
+    /// callers checking rods in order can identify an invalid calculation
+    /// without an aggregate maximum hiding it.
+    pub fn angle_unchecked(&self, pose: &Isometry3<f64>) -> (f64, f64) {
+        let (angle, shortfall) = self.angle(pose);
+        if angle.is_finite() && shortfall.is_finite() {
+            (angle, shortfall)
+        } else {
+            (f64::NAN, f64::NAN)
+        }
+    }
+
     /// The ball centre in the root's frame at motor angle `angle`.
     fn ball(&self, angle: f64) -> Vector3<f64> {
         let turned = UnitQuaternion::from_axis_angle(&self.axis, angle) * self.horn;
