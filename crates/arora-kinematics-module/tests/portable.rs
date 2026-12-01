@@ -454,3 +454,24 @@ fn caller_margin_slide_rejects_overflowing_finite_gradients_without_panicking() 
     };
     assert!(h.closest_with_margins(&request, &from, huge).is_none());
 }
+
+#[test]
+fn serial_blend_reverse_roundtrips_do_not_accumulate_convergence_bias() {
+    let mut chain = chain_from_glb(&arm_glb(), "root", "tip", solver()).unwrap();
+    chain.solver.position_tolerance = 1e-5;
+    chain.solver.rotation_tolerance = 1e-4;
+    let start = [0.0];
+    let target = kinematics::pose_to_array(&kinematics::fk(&chain, &[0.7]));
+    let initial = kinematics::ik_blend(&chain, &Target::Pose, 1.0, &target, &start);
+    let mut prior = initial.clone();
+    for _ in 0..8 {
+        let target = kinematics::pose_to_array(&kinematics::fk(&chain, &prior.joints));
+        let next = kinematics::ik_blend(&chain, &Target::Pose, 1.0, &target, &start);
+        assert!((next.joints[0] - initial.joints[0]).abs() < 1e-8);
+        assert_eq!(
+            next,
+            kinematics::ik_blend(&chain, &Target::Pose, 1.0, &target, &start)
+        );
+        prior = next;
+    }
+}
