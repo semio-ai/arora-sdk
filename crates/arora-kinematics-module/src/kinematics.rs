@@ -636,9 +636,48 @@ pub fn ik_blend(
             .expect("a blended goal is a goal");
         let s = ik_near(chain, &goal, &q);
         q = s.joints.clone();
-        last = Some(s);
+        last = Some((s, goal));
     }
-    last.expect("at least one step")
+    let (coarse, goal) = last.expect("at least one step");
+    polish(chain, &goal, coarse)
+}
+
+/// Refine only the final blend result, without changing its selected branch
+/// or the intermediate blend path. Convergence accuracy is separate from
+/// the authored tolerances that report whether the result reached its goal.
+fn polish(chain: &Chain, goal: &Goal, coarse: Solution) -> Solution {
+    let mut precise = chain.clone();
+    precise.solver.position_tolerance = precise.solver.position_tolerance.min(1e-10);
+    precise.solver.rotation_tolerance = precise.solver.rotation_tolerance.min(1e-9);
+    let candidate = descend(&precise, coarse.joints.clone(), goal);
+    let safe = candidate.len() == chain.dof()
+        && candidate
+            .iter()
+            .zip(&coarse.joints)
+            .enumerate()
+            .all(|(i, (a, b))| {
+                a.is_finite()
+                    && *a >= chain.joints[i].min
+                    && *a <= chain.joints[i].max
+                    && (a - b).abs() <= NEAR_FINISH
+                    && (!chain.is_held(i) || a == b)
+            });
+    if !safe {
+        return coarse;
+    }
+    let (position_error, rotation_error) = residual(chain, &candidate, goal);
+    let cost = |p: f64, r: f64| p * p + (r * chain.solver.rotation_weight).powi(2);
+    let candidate_cost = cost(position_error, rotation_error);
+    let coarse_cost = cost(coarse.position_error, coarse.rotation_error);
+    if !candidate_cost.is_finite() || !coarse_cost.is_finite() || candidate_cost >= coarse_cost {
+        return coarse;
+    }
+    Solution {
+        reached: reached(chain, position_error, rotation_error),
+        joints: candidate,
+        position_error,
+        rotation_error,
+    }
 }
 
 /// A blend weight clamped to `[0, 1]`; a missing or non-finite one is 0.
@@ -723,4 +762,89 @@ pub fn resolve(blend: f64, ik: &[f64], joints: &[f64]) -> Vec<f64> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod polish_tests {
+    use super::*;
+    use crate::chain::{Dof, Solver};
+
+    fn chain() -> Chain {
+        Chain {
+            root: "root".into(),
+            tip: "tip".into(),
+            joints: vec![Dof {
+                id: "turn".into(),
+                name: "turn".into(),
+                min: -1.5,
+                max: 1.5,
+                default: 0.0,
+            }],
+            steps: vec![
+                Step::Joint {
+                    name: "turn".into(),
+                    kind: JointKind::Revolute,
+                    axis: [0., 0., 1.],
+                    dof: 0,
+                    multiplier: 1.,
+                    offset: 0.,
+                },
+                Step::Fixed {
+                    translation: [1., 0., 0.],
+                    rotation: [0., 0., 0., 1.],
+                },
+            ],
+            held: Vec::new(),
+            solver: Solver {
+                rotation_weight: 0.2,
+                position_tolerance: 1e-5,
+                rotation_tolerance: 1e-4,
+            },
+        }
+    }
+
+    fn coarse(chain: &Chain, q: f64, goal: &Goal) -> Solution {
+        let (p, r) = residual(chain, &[q], goal);
+        Solution {
+            joints: vec![q],
+            position_error: p,
+            rotation_error: r,
+            reached: reached(chain, p, r),
+        }
+    }
+
+    #[test]
+    fn polish_keeps_coarse_when_finish_exceeds_branch_guard() {
+        let c = chain();
+        let goal = Goal::Pose(fk(&c, &[0.5]));
+        let original = coarse(&c, 0., &goal);
+        assert_eq!(polish(&c, &goal, original.clone()), original);
+    }
+
+    #[test]
+    fn polish_keeps_held_and_nonimproving_results_exact() {
+        let c = chain().holding(&["turn".into()]);
+        let goal = Goal::Pose(fk(&c, &[0.01]));
+        let original = coarse(&c, 0., &goal);
+        assert_eq!(polish(&c, &goal, original.clone()), original);
+        let c = chain();
+        let goal = Goal::Pose(fk(&c, &[0.3]));
+        let original = coarse(&c, 0.3, &goal);
+        assert_eq!(polish(&c, &goal, original.clone()), original);
+        let invalid = Goal::Position(Vector3::new(f64::NAN, 0., 0.));
+        assert_eq!(polish(&c, &invalid, original.clone()), original);
+    }
+
+    #[test]
+    fn polish_refines_with_original_diagnostic_tolerances_and_limits() {
+        let c = chain();
+        let goal = Goal::Pose(fk(&c, &[0.3]));
+        let original = coarse(&c, 0.3 - 1e-6, &goal);
+        assert!(original.reached);
+        let result = polish(&c, &goal, original.clone());
+        assert!(result.reached);
+        assert!(result.position_error < 1e-10 && result.rotation_error < 1e-9);
+        assert!((result.joints[0] - 0.3).abs() < 1e-9);
+        assert_eq!(result, polish(&c, &goal, original));
+    }
 }
