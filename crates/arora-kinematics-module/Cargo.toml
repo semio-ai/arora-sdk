@@ -1,0 +1,41 @@
+[package]
+name = "arora-kinematics-module"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/semio-ai/arora-sdk"
+readme = "README.md"
+description = "Host modules for serial chains, Stewart platforms and levels of control."
+
+[features]
+# The original robot-model suites require separately supplied GLBs.
+external-model-tests = []
+
+[dependencies]
+arora = { path = "../arora", version = "18.0", default-features = false }
+arora-module = { path = "../arora-module", version = "2.3" }
+arora-behavior = { path = "../arora-behavior", version = "10.1" }
+arora-behavior-tree = { path = "../arora-behavior-tree", version = "10.1" }
+arora-types = { path = "../arora-types", version = "3.9" }
+anyhow = "1"
+log = "0.4"
+nalgebra = "0.33"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+
+[[test]]
+name = "kinematics"
+required-features = ["external-model-tests"]
+
+[[test]]
+name = "stewart"
+required-features = ["external-model-tests"]
+
+[[test]]
+name = "trees"
+required-features = ["external-model-tests"]
