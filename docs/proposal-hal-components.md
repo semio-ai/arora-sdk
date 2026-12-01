@@ -159,14 +159,14 @@ The store remains the one place a key's meta is asked of
 
 ### 3.6 Mounts and Studio's slots
 
-- A mount names a parent component and a `screen` element of the parent's
-  model. Studio maps it onto `slotConfig`: the parent's screen holds the
-  component's model.
-- The composed HAL states the mounts, because it knows which screen the face is
-  on. A project can still choose otherwise in its own `slotConfig`.
-- With the face drawn from the image its view publishes
-  ([VIZ-159](https://linear.app/semio-ai/issue/VIZ-159)), the mount is what
-  tells the scene which screen shows it.
+- A mount names a parent component and any element of the parent's model.
+  On a `screen` element the mounted model is drawn on the screen; on any
+  other element it is attached to that element.
+- Semio Studio feeds mounts to its scene from the project's `modelSlots`
+  today. The composed HAL will produce the same list, while a project can
+  choose its own configuration.
+- The scene draws a mounted face itself, directly into the screen's texture.
+  A mount identifies the parent model and the screen element to draw into.
 
 ### 3.7 What Studio needs
 

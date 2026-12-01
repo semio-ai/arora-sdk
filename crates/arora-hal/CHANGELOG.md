@@ -4,6 +4,13 @@ All notable changes to `arora-hal`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Document `Mount` for any element of the parent's model: drawn on a `screen`
+  element and attached to any other element.
+
 ## [4.3.1] - 2026-10-30
 
 ### Changed
