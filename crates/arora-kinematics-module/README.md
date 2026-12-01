@@ -60,6 +60,14 @@ closed-form IK and slides from a valid start along the reachable boundary;
 FK uses damped Newton and verifies the closed form. Geometry comes from the
 GLB at its zero pose; six rods and closed loops are required.
 
+For observed servo positions, `Stewart::fk_unchecked_near(motors, near)`
+returns an assembled pose without enforcing motor limits or projecting it.
+It requires six finite angles, starts from the supplied seed (or the GLB zero
+pose) and returns `None` if rod closure on the assembly branch fails. Its
+closed-form IK agrees with the observation within 1e-8 radians. It does not
+change previous-search memory. Callers apply their operating envelope after
+recovering the observed pose; `fk` and `fk_near` retain their projected behavior.
+
 ## Validation and external models
 
 ```sh
