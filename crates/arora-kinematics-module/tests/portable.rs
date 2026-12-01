@@ -314,3 +314,43 @@ fn unchecked_stewart_fk_rejects_invalid_inputs_and_wrong_assembly_branch() {
     assert!((zero.translation.vector - h.zero.translation.vector).norm() < 1e-9);
     assert!(zero.rotation.angle_to(&h.zero.rotation) < 1e-8);
 }
+
+#[test]
+fn unchecked_rod_angles_preserve_order_shortfall_and_limit_independence() {
+    let mut h = platform();
+    let reachable = Translation3::new(0.001, -0.001, 0.002) * h.zero;
+    let (motors, aggregate_shortfall) = h.ik(&reachable);
+    assert_eq!(aggregate_shortfall, 0.0);
+    for (rod, expected) in h.rods.iter_mut().zip(motors) {
+        rod.motor.min = -0.0001;
+        rod.motor.max = 0.0001;
+        let (angle, shortfall) = rod.angle_unchecked(&reachable);
+        assert_eq!(angle, expected);
+        assert_eq!(shortfall, 0.0);
+    }
+    assert!(
+        h.valid(&reachable).is_none(),
+        "limits still constrain checked IK"
+    );
+    let unreachable = Translation3::new(0.0, 0.0, 0.1) * h.zero;
+    let (motors, aggregate_shortfall) = h.ik(&unreachable);
+    let reports: Vec<_> = h
+        .rods
+        .iter()
+        .map(|r| r.angle_unchecked(&unreachable))
+        .collect();
+    assert_eq!(reports.iter().position(|(_, miss)| *miss > 0.0), Some(0));
+    assert_eq!(
+        reports.iter().map(|(_, miss)| *miss).fold(0.0, f64::max),
+        aggregate_shortfall
+    );
+    assert!(aggregate_shortfall > 0.01);
+    for ((angle, _), expected) in reports.iter().zip(motors) {
+        assert_eq!(*angle, expected);
+        assert!((-std::f64::consts::PI..std::f64::consts::PI).contains(angle));
+    }
+    let mut invalid = h.zero;
+    invalid.translation.vector.z = f64::NAN;
+    let (angle, shortfall) = h.rods[0].angle_unchecked(&invalid);
+    assert!(angle.is_nan() && shortfall.is_nan());
+}

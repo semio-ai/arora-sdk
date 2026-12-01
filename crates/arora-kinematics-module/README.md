@@ -68,6 +68,11 @@ closed-form IK agrees with the observation within 1e-8 radians. It does not
 change previous-search memory. Callers apply their operating envelope after
 recovering the observed pose; `fk` and `fk_near` retain their projected behavior.
 
+`Rod::angle_unchecked(pose)` exposes each rod's branch angle (radians) and
+reach shortfall (metres), without motor-limit checks. Inspect `Stewart::rods`
+in order to retain a first-failing-rod diagnostic. A non-finite calculation
+returns `(NaN, NaN)`; callers check finiteness before testing shortfall.
+
 ## Validation and external models
 
 ```sh
