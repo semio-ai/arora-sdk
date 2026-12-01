@@ -2,7 +2,7 @@
 
 Host modules for serial-chain IK/FK, six-rod Stewart platforms and levels
 of control. The crate is unpublished and uses Arora 18 without default
-features. It includes no JavaScript binding or Studio dependency.
+features. JavaScript bindings are supplied by consumers.
 
 ## Register with a device
 
@@ -32,7 +32,7 @@ closure and cannot independently lead an animation.
 
 ## Modules and values
 
-Module names and UUIDs follow the levels-of-control runtime contract:
+The host modules expose these functions:
 
 | Host module | Functions |
 |---|---|
@@ -85,13 +85,13 @@ The default suite checks a synthetic serial chain, behavior-tree output flow,
 kind descriptors and Pollen-derived geometry-only Stewart IK/FK and sliding.
 The Stewart fixture has no passive joint degrees of freedom.
 
-The original robot suites are preserved under `tests/kinematics.rs`,
-`tests/stewart.rs` and `tests/trees.rs`. They require the gitignored spike
+The robot model test suites live under `tests/kinematics.rs`,
+`tests/stewart.rs` and `tests/trees.rs`. They require external
 models `Ur5.glb`, `Edelweiss.glb`, `ReachyMini.glb`, `ReachyMini-share.glb`
 and the corresponding rig JSON files. Supply them separately and run:
 
 ```sh
-ARORA_KINEMATICS_ASSETS=/absolute/path/to/assets \
+ARORA_KINEMATICS_ASSETS="$KINEMATICS_ASSETS" \
   cargo test -p arora-kinematics-module --features external-model-tests
 ```
 
