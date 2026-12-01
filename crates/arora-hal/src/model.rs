@@ -40,8 +40,9 @@ pub struct ComponentModel {
     /// is, because anything that can call the device receives what it serves.
     #[arora(id = "042ecf38-8656-4fdb-a702-046e72c14a1b")]
     pub servable: bool,
-    /// Where the model is drawn on another component's model. Absent for a
-    /// model that is not mounted.
+    /// Where the model is mounted on another component's model. A screen
+    /// element displays it; any other element attaches it at that element.
+    /// Absent for a model that is not mounted.
     #[arora(id = "5420bc62-f80f-4485-b34b-d76b5260f978")]
     pub mount: Option<Mount>,
 }
@@ -62,14 +63,18 @@ pub struct ModelReference {
     pub content_hash: String,
 }
 
-/// A model drawn on a `screen` element of another component's model.
+/// A model mounted on an element of another component's model.
+///
+/// On a `screen` element the model is drawn into the screen. On any other
+/// element the model is attached to that element.
 #[derive(AroraType, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[arora(id = "1fa28b36-11f5-4497-afc6-48abf0ec4863")]
 pub struct Mount {
-    /// The component whose model holds the screen.
+    /// The parent component whose model holds the element.
     #[arora(id = "84cd0dac-4b62-4a53-b99f-5489ab077620")]
     pub component: String,
-    /// The screen element of that model.
+    /// Any element of the parent component's model: a `screen` to draw on,
+    /// or another element to attach to.
     #[arora(id = "e07afcfd-1305-4143-9b0a-5d15efd7c4a3")]
     pub element: Uuid,
 }
