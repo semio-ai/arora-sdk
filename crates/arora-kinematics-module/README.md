@@ -1,0 +1,89 @@
+# arora-kinematics-module
+
+Host modules for serial-chain IK/FK, six-rod Stewart platforms and levels
+of control. The crate is unpublished and uses Arora 18 without default
+features. It includes no JavaScript binding or Studio dependency.
+
+## Register with a device
+
+```rust,no_run
+use arora::{Arora, HostModule};
+use arora_kinematics_module::{core::levels_core, mechanism};
+
+let builder = Arora::builder()
+    .with_host_module(HostModule::of::<levels_core::Module>());
+let device = mechanism::kinds().iter()
+    .fold(builder, |builder, kind| builder.with_host_module((kind.module)()))
+    .build()?;
+# Ok::<(), anyhow::Error>(())
+```
+
+`mechanism::register(kind, id, glb, spec)` builds a mechanism from RobotData
+node ids. Namespace `id` per robot instance: registrations are process-wide
+and replacing an id replaces the mechanism for every device using it.
+`mechanism::mechanism(id)` returns direct FK, IK, blended goal and solve
+operations through `Mechanism`. `device::build_device` carries all three
+modules; `device::load_tree` loads a behavior tree in the text language.
+
+`mechanism::kinds()` describes supported target kinds, exported solver
+function names, residual names in output order and joint-space constraints.
+Serial joints have a `box` constraint; Stewart motors have `coupled` loop
+closure and cannot independently lead an animation.
+
+## Modules and values
+
+Module names and UUIDs follow the levels-of-control runtime contract:
+
+| Host module | Functions |
+|---|---|
+| `levels-core` | `lead_blend`, `gather`, `gather_after`, `splice`, `resolve_chain` |
+| `levels-serial` | `serial_goal`, `serial_ik`, `serial_residual`, `serial_fk` |
+| `levels-stewart` | `stewart_blend_goal`, `stewart_ik`, `stewart_fk`, `stewart_residual`, `stewart_drawn` |
+
+Targets are in the root frame, in metres and radians: pose
+`[x,y,z,qx,qy,qz,qw]`, position `[x,y,z]`, orientation `[qx,qy,qz,qw]`, or a
+direction point `[x,y,z]` with an aim axis and distance in its specification.
+Joint vectors follow `info().joints`, including held joints. A missing or
+non-finite joint takes its default. Serial targets support all four kinds;
+Stewart targets support pose only.
+
+Residuals are ordinary output values. A behavior writes serial residuals to
+`<instance>/<chain>/ik/position_error` and `rotation_error`; Stewart adds
+`rod_error` and `limit_excess`. The functions themselves never write keys.
+A behavior routes solved joints to `ik/<joint>`, resolved motor inputs to
+`<joint>/target`, and passive drawing joints to `drawn/<joint>`, all under
+the instance namespace. Same-tick dependencies use tree output ports.
+
+The leading level's authored target is retained even if unreachable.
+Serial IK returns a solution within limits with residuals. Stewart solves
+closed-form IK and slides from a valid start along the reachable boundary;
+FK uses damped Newton and verifies the closed form. Geometry comes from the
+GLB at its zero pose; six rods and closed loops are required.
+
+## Validation and external models
+
+```sh
+cargo check -p arora-kinematics-module --locked
+cargo test -p arora-kinematics-module --locked
+cargo check -p arora-kinematics-module --locked --target wasm32-unknown-unknown
+```
+
+The original robot suites are preserved under `tests/kinematics.rs`,
+`tests/stewart.rs` and `tests/trees.rs`. They require the gitignored spike
+models `Ur5.glb`, `Edelweiss.glb`, `ReachyMini.glb`, `ReachyMini-share.glb`
+and the corresponding rig JSON files. Supply them separately and run:
+
+```sh
+ARORA_KINEMATICS_ASSETS=/absolute/path/to/assets \
+  cargo test -p arora-kinematics-module --features external-model-tests
+```
+
+Without that feature those asset-dependent suites are excluded explicitly;
+they are not evidence that a real imported robot or its passive joints work.
+
+## License
+
+Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). The Stewart per-rod
+closed form and the Reachy Mini kinematics data derive from Pollen Robotics'
+Apache-2.0 `reachy_mini_rust_kinematics` and `reachy_mini` package. The
+formula attribution is retained in `src/stewart.rs`.
