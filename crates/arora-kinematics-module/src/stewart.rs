@@ -821,6 +821,7 @@ impl Rod {
 /// The motor's frame, its axis, and the ball centre in its frame, from the
 /// chain from the root to the ball joint: fixed steps, the motor joint,
 /// fixed steps, the ball joint.
+#[allow(clippy::type_complexity)]
 fn horn_of(arm: &Chain) -> Result<(Isometry3<f64>, Unit<Vector3<f64>>, Vector3<f64>)> {
     let mut frame = Isometry3::identity();
     let mut steps = arm.steps.iter();

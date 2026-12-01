@@ -1,15 +1,15 @@
-//! Kinds of mechanism, and the mechanisms a page has registered.
+//! Kinds of mechanism, and the mechanisms a host has registered.
 //!
 //! A kind is a way of solving a level above the robot's joints: a serial
 //! chain, or a Stewart platform. Each kind is one module of this crate, which
 //! publishes the functions a tree calls (its host module) and builds a
 //! mechanism of its kind from a GLB and the rig's description of it. The
-//! device loads every kind's host module from [`kinds`], and the page
+//! device loads every kind's host module from [`kinds`], and the host
 //! registers each of a rig's chains through [`register`] by its kind's name,
 //! so adding a kind is writing its module and listing it here.
 //!
-//! What the page asks of a mechanism outside a tick, to map a key from one
-//! level to another, goes through [`Mechanism`], so the page calls the same
+//! What the host asks of a mechanism outside a tick, to map a key from one
+//! level to another, goes through [`Mechanism`], so the host calls the same
 //! code the tree runs without knowing the kind.
 
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ use serde_json::Value as Json;
 use crate::chain::Dof;
 use crate::kinematics::Solution;
 
-/// A level above the joints, as the page maps keys through it.
+/// A level above the joints, as the host maps keys through it.
 pub trait Mechanism: Send + Sync {
     /// Its joints, in the order its vectors take them, and its drawn-only
     /// joints.
@@ -44,7 +44,7 @@ pub trait Mechanism: Send + Sync {
     fn solve(&self, blend: f64, target: &[f64], joints: &[f64]) -> Solution;
 }
 
-/// What a mechanism tells the page about itself.
+/// What a mechanism tells the host about itself.
 #[derive(Debug, Clone, Serialize)]
 pub struct Info {
     pub kind: &'static str,
@@ -81,6 +81,7 @@ pub struct Kind {
     pub module: fn() -> HostModule,
     /// Builds the mechanism the rig's `spec` describes from `glb` and keeps it
     /// under `id` for the kind's functions.
+    #[allow(clippy::type_complexity)]
     pub register: fn(id: &str, glb: &[u8], spec: &Json) -> Result<Arc<dyn Mechanism>>,
 }
 

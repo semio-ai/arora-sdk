@@ -1,6 +1,6 @@
-//! The Arora device the spike runs: the core module and every kind's
+//! An Arora device carrying the core module and every kind's
 //! module, and a behavior tree loaded from its text form. Nothing here knows
-//! a robot: the page registers the mechanisms a rig names and generates the
+//! a robot: the host registers the mechanisms a rig names and generates the
 //! tree from the rig file.
 
 use anyhow::{anyhow, bail, Result};

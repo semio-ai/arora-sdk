@@ -68,6 +68,10 @@ cargo test -p arora-kinematics-module --locked
 cargo check -p arora-kinematics-module --locked --target wasm32-unknown-unknown
 ```
 
+The default suite checks a synthetic serial chain, behavior-tree output flow,
+kind descriptors and Pollen-derived geometry-only Stewart IK/FK and sliding.
+The Stewart fixture has no passive joint degrees of freedom.
+
 The original robot suites are preserved under `tests/kinematics.rs`,
 `tests/stewart.rs` and `tests/trees.rs`. They require the gitignored spike
 models `Ur5.glb`, `Edelweiss.glb`, `ReachyMini.glb`, `ReachyMini-share.glb`

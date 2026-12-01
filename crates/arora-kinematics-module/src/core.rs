@@ -1,5 +1,5 @@
 //! The `levels-core` host module: what every chain's tree uses whatever its
-//! kind. It works out the blend between a chain's two levels from the clip's
+//! kind. It works out the blend between a chain's two levels from the animation's
 //! lead track, builds a chain's joints level from per-joint keys, takes a
 //! joint another chain owns from that chain's resolved joints, and resolves
 //! the chain's joints from its two levels.
