@@ -74,6 +74,8 @@ pub enum Target {
 
 impl Target {
     /// How many numbers a value of this target holds.
+    // Target kinds have fixed positive arities; no kind can be empty.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         match self {
             Target::Pose => 7,

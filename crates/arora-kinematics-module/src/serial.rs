@@ -3,10 +3,10 @@
 //!
 //! A module function receives only the arguments its call carries, so a
 //! chain reaches it by id: [`register`] builds a chain from a GLB once, when
-//! the page sets the robot up, and keeps it with its target's type under an
+//! the host sets the robot up, and keeps it with its target's type under an
 //! id, which each call names (`chain: "robot/arm"`). The registry is the
-//! process's, shared by every runtime and by the direct calls the page makes,
-//! so the page names every chain under its robot instance's namespace.
+//! process's, shared by every runtime and by the direct calls the host makes,
+//! so the host names every chain under its robot instance's namespace.
 //!
 //! The functions never fail a call: a call naming an unknown chain or
 //! carrying a target of the wrong length answers an empty vector, which the
