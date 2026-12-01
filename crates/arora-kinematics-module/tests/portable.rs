@@ -354,3 +354,88 @@ fn unchecked_rod_angles_preserve_order_shortfall_and_limit_independence() {
     let (angle, shortfall) = h.rods[0].angle_unchecked(&invalid);
     assert!(angle.is_nan() && shortfall.is_nan());
 }
+
+#[test]
+fn caller_margin_slide_empty_extras_match_existing_results_exactly() {
+    let h = platform();
+    for delta in [(0.001, 0.001, 0.001), (0.01, 0.0, 0.1), (0.0, 0.08, 0.0)] {
+        let request = Translation3::new(delta.0, delta.1, delta.2) * h.zero;
+        let expected = h.closest(&request, &h.zero);
+        let actual = h
+            .closest_with_margins(&request, &h.zero, |_| Vec::new())
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn caller_margin_slide_retains_valid_identity_and_moves_tangentially() {
+    let h = platform();
+    let from = h.zero;
+    // A caller's x ceiling is independent of the mechanism's own limits.
+    let ceiling = from.translation.vector.x;
+    let margin = |p: &nalgebra::Isometry3<f64>| vec![ceiling - p.translation.vector.x];
+    let identity = h.closest_with_margins(&from, &from, margin).unwrap();
+    assert_eq!(identity.0, from);
+    assert_eq!(identity.2, h.closest(&from, &from).2);
+    let request = Translation3::new(0.004, 0.003, 0.0) * from;
+    let (at, motors, reached) = h.closest_with_margins(&request, &from, margin).unwrap();
+    assert!(!reached);
+    assert!(h.valid(&at).is_some());
+    assert!(at.translation.vector.x <= ceiling);
+    assert!(at.translation.vector.y - from.translation.vector.y > 0.002);
+    assert!(motors.iter().all(|m| m.is_finite()));
+    assert_eq!(
+        h.closest_with_margins(&request, &from, margin).unwrap().0,
+        at
+    );
+}
+
+#[test]
+fn caller_margin_slide_rejects_invalid_starts_and_bad_evaluations() {
+    let h = platform();
+    let valid = h.zero;
+    let bad_start = Translation3::new(0.0, 0.0, 0.1) * valid;
+    assert!(h
+        .closest_with_margins(&valid, &bad_start, |_| Vec::new())
+        .is_none());
+    assert!(h
+        .closest_with_margins(&valid, &valid, |_| vec![-1.0])
+        .is_none());
+    let mut nan_pose = valid;
+    nan_pose.translation.vector.x = f64::NAN;
+    assert!(h
+        .closest_with_margins(&nan_pose, &valid, |_| Vec::new())
+        .is_none());
+    assert!(h
+        .closest_with_margins(&valid, &nan_pose, |_| Vec::new())
+        .is_none());
+    assert!(h
+        .closest_with_margins(&valid, &valid, |_| vec![f64::INFINITY])
+        .is_none());
+    assert!(h
+        .closest_with_margins(&valid, &valid, |_| vec![f64::NAN])
+        .is_none());
+    let request = Translation3::new(0.004, 0.003, 0.0) * valid;
+    // Invalid callback output on a later pose must not become a valid answer.
+    let changes_count = |p: &nalgebra::Isometry3<f64>| {
+        if p.translation.vector.x == valid.translation.vector.x {
+            vec![0.0]
+        } else {
+            Vec::new()
+        }
+    };
+    assert!(h
+        .closest_with_margins(&request, &valid, changes_count)
+        .is_none());
+    let later_nan = |p: &nalgebra::Isometry3<f64>| {
+        vec![if p.translation.vector.x == valid.translation.vector.x {
+            0.0
+        } else {
+            f64::NAN
+        }]
+    };
+    assert!(h
+        .closest_with_margins(&request, &valid, later_nan)
+        .is_none());
+}
