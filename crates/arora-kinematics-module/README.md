@@ -73,6 +73,16 @@ reach shortfall (metres), without motor-limit checks. Inspect `Stewart::rods`
 in order to retain a first-failing-rod diagnostic. A non-finite calculation
 returns `(NaN, NaN)`; callers check finiteness before testing shortfall.
 
+`Stewart::closest_with_margins(request, from, extra)` adds caller-supplied
+scalar validity margins to the mechanism's boundary slide. A deterministic
+callback returns a fixed-length vector of finite values; every value must be
+non-negative at a valid pose. Its margins participate in finite gradients,
+projection and restoration, so smooth, consistently scaled values are
+required. The supplied start must satisfy both mechanism and extra constraints;
+invalid starts or non-finite inputs/evaluations return `None`. There is no
+fallback start or search-memory effect. Empty extra margins reproduce the
+ordinary `closest` result for a valid start.
+
 ## Validation and external models
 
 ```sh

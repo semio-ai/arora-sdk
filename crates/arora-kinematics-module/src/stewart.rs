@@ -353,10 +353,22 @@ impl Stewart {
         request: &Isometry3<f64>,
         from: &Isometry3<f64>,
     ) -> (Isometry3<f64>, Vec<f64>, bool) {
-        if let Some(m) = self.valid(request) {
+        self.reach_in(request, from, &|pose| self.valid(pose))
+    }
+
+    fn reach_in<V>(
+        &self,
+        request: &Isometry3<f64>,
+        from: &Isometry3<f64>,
+        valid: &V,
+    ) -> (Isometry3<f64>, Vec<f64>, bool)
+    where
+        V: Fn(&Isometry3<f64>) -> Option<Vec<f64>>,
+    {
+        if let Some(m) = valid(request) {
             return (*request, m, true);
         }
-        let from = if self.valid(from).is_some() {
+        let from = if valid(from).is_some() {
             *from
         } else {
             self.zero
@@ -372,14 +384,14 @@ impl Stewart {
         let (mut lo, mut hi) = (0.0, 1.0);
         for _ in 0..40 {
             let mid = 0.5 * (lo + hi);
-            if self.valid(&at(mid)).is_some() {
+            if valid(&at(mid)).is_some() {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
         let pose = at(lo);
-        let motors = self.valid(&pose).unwrap_or_else(|| self.ik(&pose).0);
+        let motors = valid(&pose).unwrap_or_else(|| self.ik(&pose).0);
         (pose, motors, false)
     }
 
@@ -408,6 +420,73 @@ impl Stewart {
         (pose, motors, reached)
     }
 
+    /// Slide toward `request` while satisfying both mechanism constraints
+    /// and caller-supplied scalar margins. Every extra margin must be >= 0
+    /// at a valid pose. The callback must be deterministic and return the
+    /// same number of finite values on every evaluation, including numerical
+    /// gradient probes outside the valid set.
+    ///
+    /// `from` must satisfy both sets of constraints; there is no fallback
+    /// start. Non-finite poses or margin evaluations, a changed margin count,
+    /// or an invalid start return `None`. Otherwise the answer is a local
+    /// valid slide result, with the same weighted pose distance as [`Self::closest`].
+    /// Margins participate in finite gradients, projection and restoration;
+    /// their scale therefore affects numerical conditioning. Choose smooth,
+    /// consistently scaled margins rather than discontinuous validity flags.
+    /// Empty extras reproduce `closest` for a valid start. No search memory
+    /// is read or changed.
+    pub fn closest_with_margins<F>(
+        &self,
+        request: &Isometry3<f64>,
+        from: &Isometry3<f64>,
+        extra: F,
+    ) -> Option<(Isometry3<f64>, Vec<f64>, bool)>
+    where
+        F: Fn(&Isometry3<f64>) -> Vec<f64>,
+    {
+        let finite = |pose: &Isometry3<f64>| pose.to_homogeneous().iter().all(|v| v.is_finite());
+        if !finite(request) || !finite(from) {
+            return None;
+        }
+        let initial = extra(from);
+        if !initial.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let count = initial.len();
+        let failed = std::cell::Cell::new(false);
+        let margins = |pose: &Isometry3<f64>| {
+            let invalid = || {
+                failed.set(true);
+                vec![-1.0; self.rods.len() * 3 + count]
+            };
+            if !finite(pose) {
+                return invalid();
+            }
+            let mut values = self.margins(pose);
+            let extras = extra(pose);
+            if extras.len() != count || !values.iter().chain(&extras).all(|v| v.is_finite()) {
+                return invalid();
+            }
+            values.extend(extras);
+            values
+        };
+        let valid = |pose: &Isometry3<f64>| {
+            let values = margins(pose);
+            if failed.get() || values[self.rods.len() * 3..].iter().any(|v| *v < 0.0) {
+                return None;
+            }
+            self.valid(pose)
+        };
+        valid(from)?;
+        let path = self.slide_in(request, from, &valid, &margins);
+        if failed.get() {
+            return None;
+        }
+        let (pose, motors) = path.last()?.clone();
+        let reached = path.len() == 1 && self.distance(&pose, request) == 0.0;
+        Some((pose, motors, reached))
+    }
+
     /// Every pose [`Stewart::closest`] passes through, with its motors: the
     /// last is its answer.
     pub fn slide(
@@ -415,37 +494,55 @@ impl Stewart {
         request: &Isometry3<f64>,
         from: &Isometry3<f64>,
     ) -> Vec<(Isometry3<f64>, Vec<f64>)> {
+        self.slide_in(request, from, &|pose| self.valid(pose), &|pose| {
+            self.margins(pose)
+        })
+    }
+
+    fn slide_in<V, M>(
+        &self,
+        request: &Isometry3<f64>,
+        from: &Isometry3<f64>,
+        valid: &V,
+        margins: &M,
+    ) -> Vec<(Isometry3<f64>, Vec<f64>)>
+    where
+        V: Fn(&Isometry3<f64>) -> Option<Vec<f64>>,
+        M: Fn(&Isometry3<f64>) -> Vec<f64>,
+    {
         // A request only a hair outside, such as a pose a drag keyed on the
         // edge and the timeline rounded, is brought straight back onto the
         // edge near it, wherever the start is.
-        if self.valid(request).is_none() {
-            if let Some(near) = self.restore(request) {
+        if valid(request).is_none() {
+            if let Some(near) = self.restore_in(request, valid, margins) {
                 if self.distance(&near, request) < HAIR {
-                    let m = self.valid(&near).expect("restored poses are valid");
+                    let m = valid(&near).expect("restored poses are valid");
                     return vec![(near, m)];
                 }
             }
         }
-        let (mut pose, mut motors, reached) = self.reach(request, from);
+        let (mut pose, mut motors, reached) = self.reach_in(request, from, valid);
         let mut path = vec![(pose, motors.clone())];
         if reached {
             return path;
         }
         let mut gap = self.distance(&pose, request);
         for _ in 0..SLIDE_STEPS {
-            let step = self.project(&pose, &self.toward(&pose, request));
+            let step = self.project_in(&pose, &self.toward(&pose, request), margins);
             if step.norm() < 1e-12 {
                 break;
             }
             let mut moved = false;
             let mut scale = 1.0;
             while scale > 1e-6 {
-                if let Some(next) = self.restore(&self.nudge(&pose, &(step * scale))) {
+                if let Some(next) =
+                    self.restore_in(&self.nudge(&pose, &(step * scale)), valid, margins)
+                {
                     let d = self.distance(&next, request);
                     // A step is local: the restoration may not carry the pose
                     // further than the step itself went.
                     if d < gap - 1e-12 && self.distance(&next, &pose) <= 2.0 * scale * step.norm() {
-                        let m = self.valid(&next).expect("restored poses are valid");
+                        let m = valid(&next).expect("restored poses are valid");
                         (pose, motors, gap, moved) = (next, m, d, true);
                         path.push((pose, motors.clone()));
                         break;
@@ -478,14 +575,26 @@ impl Stewart {
     /// bound by the smallest change of pose that does it (Gauss-Newton on
     /// the broken constraints), a few times over. `None` when that does not
     /// give a valid pose.
-    fn restore(&self, pose: &Isometry3<f64>) -> Option<Isometry3<f64>> {
+    fn restore_in<V, M>(
+        &self,
+        pose: &Isometry3<f64>,
+        valid: &V,
+        margins: &M,
+    ) -> Option<Isometry3<f64>>
+    where
+        V: Fn(&Isometry3<f64>) -> Option<Vec<f64>>,
+        M: Fn(&Isometry3<f64>) -> Vec<f64>,
+    {
         let mut pose = *pose;
         for _ in 0..8 {
-            if self.valid(&pose).is_some() {
+            if valid(&pose).is_some() {
                 return Some(pose);
             }
-            let here = self.margins(&pose);
+            let here = margins(&pose);
             let broken: Vec<usize> = (0..here.len()).filter(|&i| here[i] < 0.0).collect();
+            if broken.is_empty() {
+                return None;
+            }
             let h = 1e-7;
             let rows: Vec<Vector6<f64>> = broken
                 .iter()
@@ -493,7 +602,7 @@ impl Stewart {
                     Vector6::from_fn(|c, _| {
                         let mut d = Vector6::zeros();
                         d[c] = h;
-                        (self.margins(&self.nudge(&pose, &d))[i] - here[i]) / h
+                        (margins(&self.nudge(&pose, &d))[i] - here[i]) / h
                     })
                 })
                 .collect();
@@ -506,14 +615,17 @@ impl Stewart {
             let d = g.clone().pseudo_inverse(1e-12).ok()? * want;
             pose = self.nudge(&pose, &Vector6::from_iterator(d.iter().copied()));
         }
-        self.valid(&pose).is_some().then_some(pose)
+        valid(&pose).is_some().then_some(pose)
     }
 
     /// `step` (in [`nudge`]'s coordinates) with the part removed that pushes
     /// any constraint at its bound further out, by projecting onto the cone
     /// of directions that keep every such constraint where it is or inside.
-    fn project(&self, pose: &Isometry3<f64>, step: &Vector6<f64>) -> Vector6<f64> {
-        let here = self.margins(pose);
+    fn project_in<M>(&self, pose: &Isometry3<f64>, step: &Vector6<f64>, margins: &M) -> Vector6<f64>
+    where
+        M: Fn(&Isometry3<f64>) -> Vec<f64>,
+    {
+        let here = margins(pose);
         let h = 1e-7;
         let gradients: Vec<Vector6<f64>> = (0..here.len())
             .filter(|&i| here[i] < ACTIVE)
@@ -521,7 +633,7 @@ impl Stewart {
                 Vector6::from_fn(|c, _| {
                     let mut d = Vector6::zeros();
                     d[c] = h;
-                    (self.margins(&self.nudge(pose, &d))[i] - here[i]) / h
+                    (margins(&self.nudge(pose, &d))[i] - here[i]) / h
                 })
             })
             .filter(|g| g.norm() > 1e-12)
