@@ -806,6 +806,24 @@ impl Stewart {
 }
 
 impl Rod {
+    /// The motor angle in radians on this rod's assembly branch, and the
+    /// distance in metres by which the anchor at `pose` is out of reach.
+    /// A reachable anchor has zero shortfall, even if the angle exceeds this
+    /// motor's limits. Angles are wrapped to [-pi, pi).
+    ///
+    /// This neither enforces motor limits nor projects the pose. A result
+    /// with non-finite angle or shortfall is reported as `(NaN, NaN)`, so
+    /// callers checking rods in order can identify an invalid calculation
+    /// without an aggregate maximum hiding it.
+    pub fn angle_unchecked(&self, pose: &Isometry3<f64>) -> (f64, f64) {
+        let (angle, shortfall) = self.angle(pose);
+        if angle.is_finite() && shortfall.is_finite() {
+            (angle, shortfall)
+        } else {
+            (f64::NAN, f64::NAN)
+        }
+    }
+
     /// The ball centre in the root's frame at motor angle `angle`.
     fn ball(&self, angle: f64) -> Vector3<f64> {
         let turned = UnitQuaternion::from_axis_angle(&self.axis, angle) * self.horn;
