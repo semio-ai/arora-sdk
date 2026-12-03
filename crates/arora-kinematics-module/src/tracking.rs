@@ -30,8 +30,14 @@ use serde::Serialize;
 use crate::chain::{Chain, JointKind};
 use crate::kinematics::{self, Goal, Target};
 
+mod continuation;
 mod platform;
 
+pub use continuation::{
+    constrain_step, continue_step, ContinuationContext, ContinuationOptions, DeclaredMargins,
+    DiscontinuityMode, LimitsMode, ProblemContinuation, SweepBounds, TransitionConstraints,
+    TransitionSample, TransitionState,
+};
 pub use platform::PlatformProblem;
 
 /// How a tracking step and a continuation behave. [`Options::default`] is
