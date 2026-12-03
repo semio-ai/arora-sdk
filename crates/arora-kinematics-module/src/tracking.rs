@@ -240,7 +240,7 @@ fn goal_distance(a: &Goal, b: &Goal) -> (f64, f64) {
 }
 
 /// How many equal parts a [`Continuation`] first measures its path in.
-const MEASURE: usize = 64;
+const MEASURE: usize = 128;
 /// Every this many grid steps of its walk a [`Continuation`] keeps where it
 /// is, so a seek back walks at most this many steps again.
 const CHECKPOINT: usize = 64;
@@ -257,13 +257,16 @@ const JUMP_DEPTH: usize = 48;
 /// across a jump (a step that stays too long however finely it is halved).
 /// Each coarse interval is also split into equal fine steps, enough that
 /// the fine steps number at least [`Options::catch_up_points`] over the
-/// path, each again within the spacings except across a jump.
+/// path, each again within the spacings except across a jump. Laying the
+/// grid evaluates the path at every fine point.
 ///
 /// The continuation walks the grid from the start with one [`track`] call
 /// per grid step, each from the answer before. A coarse interval is walked
 /// in its fine steps when the answer at its start is not
-/// [`Status::OnTarget`], or when it holds a jump, where the chain is sure to
-/// fall behind; otherwise it is one step. A chain that falls behind (out of
+/// [`Status::OnTarget`], or when the goal at one of its fine points is
+/// further than the spacings from the goal at its start (a turn out and
+/// back, or a jump), which one call from the start cannot follow; otherwise
+/// it is one step. A chain that falls behind (out of
 /// reach, or after a jump) so catches up by up to a cap per fine step, and
 /// a chain on target pays one call per coarse step. The joints at a
 /// parameter are one more call from the grid point the walk reaches at or
@@ -282,8 +285,10 @@ pub struct Continuation<F> {
     points: usize,
     /// The fine steps in each coarse interval.
     split: usize,
-    /// The coarse intervals, by index, that hold a jump, in order.
-    jumps: Vec<usize>,
+    /// The coarse intervals, by index and in order, in which the goal at
+    /// some fine point is further than the spacings from the goal at the
+    /// interval's start: a turn out and back, or a jump.
+    strays: Vec<usize>,
     options: Options,
     /// Where the walk was after 0, 64, 128, … grid steps, as far as it went.
     checkpoints: Vec<Walk>,
@@ -311,13 +316,13 @@ impl<F: Fn(f64) -> Goal> Continuation<F> {
     /// need more than [`Options::max_points`] points.
     pub fn new(chain: &Chain, path: F, start: &[f64], options: Options) -> Option<Self> {
         let options = options.checked();
-        let (points, split, jumps) = grid(&path, &options)?;
+        let (points, split, strays) = grid(&path, &options)?;
         let reached = track(chain, &path(0.0), start, &options);
         let mut continuation = Continuation {
             path,
             points,
             split,
-            jumps,
+            strays,
             options,
             checkpoints: Vec::new(),
             walk: Walk {
@@ -342,7 +347,7 @@ impl<F: Fn(f64) -> Goal> Continuation<F> {
     fn fine_from(&self, at: usize, reached: &Tracked) -> bool {
         self.split > 1
             && (reached.status != Status::OnTarget
-                || self.jumps.binary_search(&(at / self.split)).is_ok())
+                || self.strays.binary_search(&(at / self.split)).is_ok())
     }
 
     /// The joints at path parameter `s`, clamped to `[0, 1]` (a non-finite
@@ -401,13 +406,14 @@ impl<F: Fn(f64) -> Goal> Continuation<F> {
 }
 
 /// The grid for `path`: the coarse grid's steps, the fine steps in each of
-/// its intervals, and the coarse intervals that hold a jump. Every coarse
-/// and fine step that is not a jump is within the spacings, and the fine
-/// steps number at least [`Options::catch_up_points`]. It measures
-/// [`MEASURE`] equal parts, sizes the coarse grid by the fastest, then
-/// checks every step of both grids and refines them until none but jumps is
-/// too long. `None` when a sampled goal is not finite or a grid would need
-/// more than [`Options::max_points`].
+/// its intervals, and the coarse intervals in which some fine point lies
+/// further than the spacings from the interval's start. Every coarse and
+/// fine step that is not a jump is within the spacings, and the fine steps
+/// number at least [`Options::catch_up_points`]. It measures [`MEASURE`]
+/// equal parts, sizes the coarse grid by the fastest, then surveys every
+/// fine point once, and refines the grid and surveys again only while a
+/// step that is not a jump is too long. `None` when a sampled goal is not
+/// finite or a grid would need more than [`Options::max_points`].
 fn grid<F: Fn(f64) -> Goal>(path: &F, options: &Options) -> Option<(usize, usize, Vec<usize>)> {
     if options.catch_up_points > options.max_points {
         return None;
@@ -436,43 +442,55 @@ fn grid<F: Fn(f64) -> Goal>(path: &F, options: &Options) -> Option<(usize, usize
         }
         Some(true)
     };
-    // The longest step that is not a jump, in spacings, over `n` steps.
-    let longest = |n: usize| -> Option<f64> {
-        let mut last = goal(0.0)?;
-        let mut most: f64 = 0.0;
-        for k in 1..=n {
-            let next = goal(k as f64 / n as f64)?;
-            let length = size(&last, &next);
-            if length > most
-                && !(length > 1.0 && jump((k - 1) as f64 / n as f64, k as f64 / n as f64)?)
-            {
-                most = length;
+    // Over `n` coarse intervals of `split` fine steps: the longest coarse
+    // and the longest fine step that is not a jump, in spacings, and the
+    // intervals with a fine point too far from their start.
+    let survey = |n: usize, split: usize| -> Option<(f64, f64, Vec<usize>)> {
+        let total = n * split;
+        let at = |p: usize| p as f64 / total as f64;
+        let longer = |most: f64, length: f64, from: usize, to: usize| -> Option<f64> {
+            Some(
+                if length > most && !(length > 1.0 && jump(at(from), at(to))?) {
+                    length
+                } else {
+                    most
+                },
+            )
+        };
+        let (mut coarse, mut fine) = (0.0, 0.0);
+        let mut strays = Vec::new();
+        let mut first = goal(0.0)?;
+        let mut last = first;
+        let mut strayed = false;
+        for p in 1..=total {
+            let next = goal(at(p))?;
+            fine = longer(fine, size(&last, &next), p - 1, p)?;
+            let from = size(&first, &next);
+            strayed |= from > 1.0;
+            if p.is_multiple_of(split) {
+                coarse = longer(coarse, from, p - split, p)?;
+                if strayed {
+                    strays.push(p / split - 1);
+                }
+                (first, strayed) = (next, false);
             }
             last = next;
         }
-        Some(most)
+        Some((coarse, fine, strays))
     };
     let sized = |n: usize, ratio: f64| -> Option<usize> {
         let wanted = (n as f64 * ratio).ceil();
         (wanted <= options.max_points as f64).then_some(wanted as usize)
     };
-    let mut n = sized(MEASURE, longest(MEASURE)?)?.max(1);
+    let mut n = sized(MEASURE, survey(MEASURE, 1)?.0)?.max(1);
     for _ in 0..8 {
         if n > options.max_points {
             return None;
         }
         let split = options.catch_up_points.div_ceil(n).max(1);
-        let coarse = longest(n)?;
-        let fine = if split > 1 { longest(n * split)? } else { 0.0 };
+        let (coarse, fine, strays) = survey(n, split)?;
         if coarse <= 1.0 && fine <= 1.0 {
-            // Every step still too long is a jump.
-            let jumps = (0..n)
-                .filter(|&k| {
-                    let (a, b) = (goal(k as f64 / n as f64), goal((k + 1) as f64 / n as f64));
-                    matches!((a, b), (Some(a), Some(b)) if size(&a, &b) > 1.0)
-                })
-                .collect();
-            return Some((n, split, jumps));
+            return Some((n, split, strays));
         }
         // A fine step too long, where the coarse ones fit, is a path that
         // turns back within an interval: the coarse grid takes the fine

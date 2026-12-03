@@ -110,8 +110,9 @@ from the previous answer instead:
   into fine steps that number at least `options.catch_up_points` over the
   path (a player passes duration times frame rate, so a chain that fell
   behind catches up a cap per fine step). An interval is walked in its fine
-  steps when the answer at its start is not on target, or when it holds a
-  jump; otherwise it is one call. A chain on target the whole way costs one
+  steps when the answer at its start is not on target, or when the goal at
+  one of its fine points strays further than the spacings from the goal at
+  its start (a turn out and back, or a jump); otherwise it is one call. A chain on target the whole way costs one
   call per coarse step, however dense the catch-up grid. The joints at a
   parameter do not depend on the rate it is sampled at or on seeking. A
   path with a goal that is not finite, or that needs more than
