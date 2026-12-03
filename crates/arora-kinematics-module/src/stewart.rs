@@ -53,6 +53,7 @@ use arora::HostModule;
 use crate::chain::{chain_from_gltf, fixed_isometry, glb_json, Chain, Dof, Solver, Step};
 use crate::kinematics::{self, pose_from, pose_to_array, Goal, Solution};
 use crate::mechanism::{Answer, Info, Kind, Mechanism};
+use crate::tracking::{track_problem, MarginSource, Options, PlatformProblem, Stall, TrackStatus};
 
 mod sweep;
 
@@ -165,7 +166,13 @@ const ACTIVE: f64 = 1e-3;
 const HAIR: f64 = 2e-3;
 /// Steps [`Stewart::closest`] takes at most.
 const SLIDE_STEPS: usize = 200;
+/// Bounded tracking calls in a single pose projection.
+const PROJECT_STEPS: usize = 12;
 const FK_ITERATIONS: usize = 60;
+
+fn finite_pose(pose: &Isometry3<f64>) -> bool {
+    pose.to_homogeneous().iter().all(|v| v.is_finite())
+}
 
 fn wrap(angle: f64) -> f64 {
     angle - 2.0 * PI * ((angle + PI) / (2.0 * PI)).floor()
@@ -427,6 +434,77 @@ impl Stewart {
         (pose, motors, reached)
     }
 
+    /// Project a pose from `from` using bounded tracking with the platform's
+    /// weighted pose distance. A valid `request` is returned exactly. The
+    /// returned tuple holds the pose, its closed-form motor angles and whether
+    /// the requested pose was reached exactly.
+    ///
+    /// `extra` supplies enforced margins in addition to the platform limits.
+    /// It must return the same number of finite values at every evaluation.
+    /// `accept` optionally checks the caller's exact validity rule at the start
+    /// and on the returned pose. If tracking fails validity, the boundary slide
+    /// searches from the original start under the same checks. This lets the
+    /// exact predicate reject poses that pass the numeric margins.
+    ///
+    /// Returns `None` for a non-finite request, an invalid start, or a failed
+    /// projection. All search state is local to the call.
+    pub fn project_with_tracking(
+        &self,
+        request: &Isometry3<f64>,
+        from: &Isometry3<f64>,
+        extra: Option<&dyn MarginSource<Isometry3<f64>>>,
+        accept: Option<&dyn Fn(&Isometry3<f64>) -> bool>,
+    ) -> Option<(Isometry3<f64>, Vec<f64>, bool)> {
+        if !finite_pose(from) || !finite_pose(request) || !self.distance(from, request).is_finite()
+        {
+            return None;
+        }
+        let accepted = |pose: &Isometry3<f64>| accept.is_none_or(|check| check(pose));
+        let extras = |pose: &Isometry3<f64>| {
+            extra.map_or_else(Vec::new, |source| source.values(pose).as_slice().to_vec())
+        };
+        let initial = extras(from);
+        let margins_valid = |values: &[f64]| values.iter().all(|v| v.is_finite() && *v >= 0.0);
+        if !margins_valid(&initial) || self.valid(from).is_none() || !accepted(from) {
+            return None;
+        }
+        let valid = |pose: &Isometry3<f64>| {
+            let motors = self.valid(pose)?;
+            let values = extras(pose);
+            (values.len() == initial.len() && margins_valid(&values) && accepted(pose))
+                .then_some(motors)
+        };
+        if let Some(motors) = valid(request) {
+            return Some((*request, motors, true));
+        }
+
+        let track = || {
+            let mut pose = *from;
+            let mut stall = Stall::default();
+            let defaults = Options::default();
+            let options = Options {
+                max_slide: defaults.max_step * self.solver.rotation_weight,
+                ..defaults
+            };
+            for _ in 0..PROJECT_STEPS {
+                let mut problem = PlatformProblem::new(self, request, &pose).for_projection();
+                if let Some(source) = extra {
+                    problem = problem.with_margins(source);
+                }
+                let step = track_problem(&problem, problem.start(), &options, &mut stall)?;
+                pose = problem.pose(&step.variables);
+                if step.status != TrackStatus::Lagging {
+                    break;
+                }
+            }
+            Some((pose, valid(&pose)?, false))
+        };
+        track().or_else(|| {
+            let (pose, _, _) = self.closest_with_validity(request, from, extras, accepted)?;
+            Some((pose, valid(&pose)?, false))
+        })
+    }
+
     /// Slide toward `request` while satisfying both mechanism constraints
     /// and caller-supplied scalar margins. Every extra margin must be >= 0
     /// at a valid pose. The callback must be deterministic and return the
@@ -453,8 +531,21 @@ impl Stewart {
     where
         F: Fn(&Isometry3<f64>) -> Vec<f64>,
     {
-        let finite = |pose: &Isometry3<f64>| pose.to_homogeneous().iter().all(|v| v.is_finite());
-        if !finite(request) || !finite(from) {
+        self.closest_with_validity(request, from, extra, |_| true)
+    }
+
+    fn closest_with_validity<F, V>(
+        &self,
+        request: &Isometry3<f64>,
+        from: &Isometry3<f64>,
+        extra: F,
+        accept: V,
+    ) -> Option<(Isometry3<f64>, Vec<f64>, bool)>
+    where
+        F: Fn(&Isometry3<f64>) -> Vec<f64>,
+        V: Fn(&Isometry3<f64>) -> bool,
+    {
+        if !finite_pose(request) || !finite_pose(from) {
             return None;
         }
         let initial = extra(from);
@@ -468,7 +559,7 @@ impl Stewart {
                 failed.set(true);
                 vec![-1.0; self.rods.len() * 3 + count]
             };
-            if !finite(pose) {
+            if !finite_pose(pose) {
                 return invalid();
             }
             let mut values = self.margins(pose);
@@ -484,7 +575,7 @@ impl Stewart {
             if failed.get() || values[self.rods.len() * 3..].iter().any(|v| *v < 0.0) {
                 return None;
             }
-            self.valid(pose)
+            self.valid(pose).filter(|_| accept(pose))
         };
         valid(from)?;
         let path = self.slide_in(request, from, &valid, &margins, Some(&failed));
@@ -1294,5 +1385,133 @@ pub mod levels_stewart {
             (Some(s), Ok(p)) => s.drawn(&joints, &pose_from(&p)),
             _ => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::{DMatrix, DVector};
+    use std::cell::Cell;
+
+    fn platform() -> Stewart {
+        let mut body = include_bytes!("../tests/data/pollen_geometry.gltf.json").to_vec();
+        body.resize(body.len().next_multiple_of(4), b' ');
+        let mut glb = b"glTF".to_vec();
+        glb.extend(2u32.to_le_bytes());
+        glb.extend(((20 + body.len()) as u32).to_le_bytes());
+        glb.extend((body.len() as u32).to_le_bytes());
+        glb.extend(b"JSON");
+        glb.extend(body);
+        let spec = serde_json::from_str(include_str!("../tests/data/pollen_spec.json")).unwrap();
+        Stewart::from_glb(&glb, &spec).unwrap()
+    }
+
+    struct HorizontalLimit {
+        bound: f64,
+        gradients: Cell<usize>,
+    }
+
+    impl MarginSource<Isometry3<f64>> for HorizontalLimit {
+        fn values(&self, pose: &Isometry3<f64>) -> DVector<f64> {
+            DVector::from_element(1, self.bound - pose.translation.x)
+        }
+
+        fn gradients(&self, _: &Isometry3<f64>, rows: &[usize]) -> Option<DMatrix<f64>> {
+            self.gradients.set(self.gradients.get() + 1);
+            Some(DMatrix::from_fn(rows.len(), 6, |_, col| {
+                if col == 0 {
+                    -1.0
+                } else {
+                    0.0
+                }
+            }))
+        }
+    }
+
+    #[test]
+    fn projection_returns_a_valid_request_verbatim() {
+        let platform = platform();
+        let mut desired = platform.zero;
+        desired.translation.x += 0.005;
+        desired.rotation *= UnitQuaternion::from_euler_angles(0.06, -0.05, 0.04);
+        let expected = platform.valid(&desired).unwrap();
+        let projected = platform
+            .project_with_tracking(&desired, &platform.zero, None, None)
+            .unwrap();
+        assert_eq!(projected, (desired, expected, true));
+        let mut invalid = platform.zero;
+        invalid.translation.z += 0.25;
+        assert!(platform
+            .project_with_tracking(&desired, &invalid, None, None)
+            .is_none());
+        invalid.translation.z = f64::NAN;
+        assert!(platform
+            .project_with_tracking(&invalid, &platform.zero, None, None)
+            .is_none());
+    }
+
+    #[test]
+    fn projection_tracks_along_a_declared_limit() {
+        let platform = platform();
+        let limit = HorizontalLimit {
+            bound: platform.zero.translation.x + 0.002,
+            gradients: Cell::new(0),
+        };
+        let mut desired = platform.zero;
+        desired.translation.vector += Vector3::new(0.018, 0.006, 0.002);
+        desired.rotation *= UnitQuaternion::from_euler_angles(0.08, 0.04, -0.09);
+        let (actual, motors, reached) = platform
+            .project_with_tracking(&desired, &platform.zero, Some(&limit), None)
+            .unwrap();
+        let (baseline, _, _) = platform
+            .closest_with_margins(&desired, &platform.zero, |pose| {
+                limit.values(pose).as_slice().to_vec()
+            })
+            .unwrap();
+        assert!(limit.gradients.get() > 0);
+        assert!(!reached);
+        assert_eq!(platform.valid(&actual), Some(motors));
+        assert!(limit.values(&actual)[0] >= 0.0);
+        let measured = platform.distance(&actual, &desired);
+        let expected = platform.distance(&baseline, &desired);
+        assert!(
+            measured <= expected + 1e-6,
+            "tracking {measured:.9}, slide {expected:.9}"
+        );
+    }
+
+    #[test]
+    fn projection_improves_past_playback_tolerance() {
+        let mut platform = platform();
+        platform.solver.position_tolerance = 1e-3;
+        let mut desired = platform.zero;
+        desired.translation.x += 0.0002;
+        let limit = HorizontalLimit {
+            bound: platform.zero.translation.x + 0.0001,
+            gradients: Cell::new(0),
+        };
+        let (actual, _, _) = platform
+            .project_with_tracking(&desired, &platform.zero, Some(&limit), None)
+            .unwrap();
+        assert!(limit.values(&actual)[0] >= 0.0);
+        assert!((actual.translation.x - limit.bound).abs() <= 1e-6);
+    }
+
+    #[test]
+    fn projection_retries_when_the_exact_predicate_rejects_tracking() {
+        let platform = platform();
+        let limit = platform.zero.translation.x + 0.002;
+        let accept = |pose: &Isometry3<f64>| pose.translation.x <= limit;
+        let mut desired = platform.zero;
+        desired.translation.x += 0.006;
+        assert!(platform.valid(&desired).is_some());
+        let (actual, motors, reached) = platform
+            .project_with_tracking(&desired, &platform.zero, None, Some(&accept))
+            .unwrap();
+        assert!(accept(&actual));
+        assert!(!reached);
+        assert_eq!(platform.valid(&actual), Some(motors));
+        assert!((actual.translation.x - limit).abs() <= 1e-9);
     }
 }
