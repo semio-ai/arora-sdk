@@ -206,6 +206,17 @@ struct LocalShape {
     radius_from_link: f64,
 }
 
+/// Support points and separating normal at a retained pair's tightest shapes.
+#[derive(Clone, Copy, Debug)]
+pub struct PairClearance {
+    /// Lower bound on shape separation less the required gap, in metres.
+    pub margin: f64,
+    /// Unit vector from the second shape toward the first. Zero in overlap.
+    pub normal: Vector3<f64>,
+    /// The world-space support points for that separating direction.
+    pub points: [Vector3<f64>; 2],
+}
+
 /// Prepared clearance geometry and eligible link pairs for a rig.
 #[derive(Clone, Debug, Default)]
 pub struct Clearance {
@@ -411,7 +422,30 @@ impl Clearance {
         Ok(gradients)
     }
 
+    /// Evaluate one retained row and return the support points for its best
+    /// separating plane. For a given normal, the plane's margin derivative
+    /// is the relative velocity of the two support points along that normal.
+    pub fn pair_clearance(&self, row: usize, transforms: &LinkTransforms) -> Result<PairClearance> {
+        let pair = self.pairs.get(row).context("unknown clearance row")?;
+        self.witness(pair, transforms)
+    }
+
+    /// Radius of the ball about a link's origin enclosing its declared shapes.
+    pub fn link_radius(&self, link: &str) -> Option<f64> {
+        Some(
+            self.shapes
+                .get(link)?
+                .iter()
+                .map(|shape| shape.radius_from_link)
+                .fold(0.0, f64::max),
+        )
+    }
+
     fn margin(&self, pair: &LinkPair, transforms: &LinkTransforms) -> Result<f64> {
+        Ok(self.witness(pair, transforms)?.margin)
+    }
+
+    fn witness(&self, pair: &LinkPair, transforms: &LinkTransforms) -> Result<PairClearance> {
         let [a, b] = pair.links.each_ref();
         let link = |id: &String| -> Result<_> {
             let shapes = self
@@ -429,20 +463,28 @@ impl Clearance {
         };
         let (a_shapes, a_transform) = link(a)?;
         let (b_shapes, b_transform) = link(b)?;
-        let mut smallest = f64::INFINITY;
+        let mut smallest = PairClearance {
+            margin: f64::INFINITY,
+            normal: Vector3::zeros(),
+            points: [Vector3::zeros(); 2],
+        };
         for a_shape in a_shapes {
             let frame_from_a = a_transform * a_shape.link_from_shape;
             for b_shape in b_shapes {
                 let frame_from_b = b_transform * b_shape.link_from_shape;
-                let lower = distance(&a_shape.shape, &frame_from_a, &b_shape.shape, &frame_from_b);
+                let closest =
+                    separating_plane(&a_shape.shape, &frame_from_a, &b_shape.shape, &frame_from_b);
                 ensure!(
-                    lower.is_finite(),
+                    closest.margin.is_finite(),
                     "non-finite clearance for pair {a:?}, {b:?}"
                 );
-                smallest = smallest.min(lower);
+                if closest.margin < smallest.margin {
+                    smallest = closest;
+                }
             }
         }
-        Ok(smallest - pair.gap)
+        smallest.margin -= pair.gap;
+        Ok(smallest)
     }
 }
 
@@ -526,38 +568,70 @@ pub fn distance(
     b: &Shape,
     frame_from_b: &Matrix4<f64>,
 ) -> f64 {
-    let support =
-        |d: Vector3<f64>| placed_support(a, frame_from_a, d) - placed_support(b, frame_from_b, -d);
-    let mut v = support(Vector3::new(1.0, 0.0, 0.0));
-    let mut simplex: Vec<Vector3<f64>> = vec![v];
-    let mut lower: f64 = 0.0;
+    separating_plane(a, frame_from_a, b, frame_from_b).margin
+}
+
+fn separating_plane(
+    a: &Shape,
+    frame_from_a: &Matrix4<f64>,
+    b: &Shape,
+    frame_from_b: &Matrix4<f64>,
+) -> PairClearance {
+    let support = |d| {
+        [
+            placed_support(a, frame_from_a, d),
+            placed_support(b, frame_from_b, -d),
+        ]
+    };
+    let [a, b] = support(Vector3::x());
+    let mut v = a - b;
+    let mut simplex = vec![v];
+    let overlap = PairClearance {
+        margin: 0.0,
+        normal: Vector3::zeros(),
+        points: [Vector3::zeros(); 2],
+    };
+    let invalid = PairClearance {
+        margin: f64::NAN,
+        ..overlap
+    };
+    let mut lower = overlap;
     for _ in 0..64 {
         let norm = v.norm();
         if !norm.is_finite() {
-            return f64::NAN;
+            return invalid;
         }
         if norm < 1e-12 {
-            return 0.0;
+            return overlap;
         }
-        let w = support(-v);
+        let points = support(-v);
+        let w = points[0] - points[1];
         if !w.iter().all(|x| x.is_finite()) {
-            return f64::NAN;
+            return invalid;
         }
         // Every point of the difference has v·p ≥ v·w: a lower bound.
-        lower = lower.max(v.dot(&w) / norm);
-        if norm - lower <= GJK_TOLERANCE {
-            return lower.max(0.0);
+        let projection = v.dot(&w) / norm;
+        if projection > lower.margin {
+            lower = PairClearance {
+                margin: projection,
+                normal: v / norm,
+                points,
+            };
+        }
+        if norm - lower.margin <= GJK_TOLERANCE {
+            return lower;
         }
         simplex.push(w);
         let (closest, kept) = closest_on_simplex(&simplex);
         if kept.len() == 4 {
-            return 0.0;
+            return overlap;
         }
         v = closest;
         simplex = kept;
     }
-    lower.max(0.0)
+    lower
 }
+
 #[cfg(test)]
 mod tests {
     use nalgebra::{Isometry3, Translation3, UnitQuaternion};
@@ -577,6 +651,22 @@ mod tests {
 
     fn near(actual: f64, expected: f64) {
         assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn separating_plane_support_points_reproduce_the_distance() {
+        let shape = Shape::Sphere { radius: 0.05 };
+        let a = x_transform(0.0);
+        let b = x_transform(0.25);
+        let witness = separating_plane(&shape, &a, &shape, &b);
+        near(witness.margin, 0.15);
+        near(
+            witness.normal.dot(&(witness.points[0] - witness.points[1])),
+            witness.margin,
+        );
+        near(witness.normal.x, -1.0);
+        near(witness.points[0].x, 0.05);
+        near(witness.points[1].x, 0.20);
     }
 
     #[test]
