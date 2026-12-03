@@ -290,6 +290,11 @@ impl Stewart {
         self.rods.iter().map(|r| r.motor.default).collect()
     }
 
+    /// The tolerances and rotation weight for this platform.
+    pub(crate) fn solver(&self) -> &Solver {
+        &self.solver
+    }
+
     /// `pose` moved by `d`: `d[0..3]` metres in the root's frame, and `d[3..6]` a
     /// turn in the root's frame, in radians scaled by the solver's rotation weight, so a
     /// step's length is the residuals' distance.
@@ -567,7 +572,7 @@ impl Stewart {
     /// Each constraint's value at `pose`, as `bound − value`, so a valid pose
     /// has every one of them non-negative: per rod, how far its reach ratio is
     /// inside 1, and how far its motor is inside each limit.
-    fn margins(&self, pose: &Isometry3<f64>) -> Vec<f64> {
+    pub(crate) fn margins(&self, pose: &Isometry3<f64>) -> Vec<f64> {
         self.rods
             .iter()
             .flat_map(|r| {
