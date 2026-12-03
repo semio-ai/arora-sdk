@@ -2,6 +2,7 @@
 //!
 //! - [`chain`]: a serial chain read from a GLB's `RobotData`, mimic joints
 //!   included.
+//! - [`clearance`]: self-collision margins for declared pairs of links.
 //! - [`kinematics`]: FK, closest-within-limits IK, and the chain resolver.
 //! - [`tracking`]: IK that follows a moving target from the previous answer,
 //!   in bounded steps, and along a path on a fixed grid.
@@ -14,6 +15,7 @@
 //!   loaded from text.
 
 pub mod chain;
+pub mod clearance;
 pub mod core;
 pub mod device;
 pub mod kinematics;
