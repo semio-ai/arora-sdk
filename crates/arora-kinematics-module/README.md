@@ -85,6 +85,31 @@ ordinary `closest` result for a valid start. The completion flag uses the
 same exact weighted-distance comparison; quaternion roundoff can leave it false
 even when the returned pose is unchanged.
 
+## Tracking a moving target
+
+`kinematics::ik_blend` solves each frame afresh from the authored joints, so
+nothing ties one frame's answer to the next. `tracking` solves each frame
+from the previous answer instead:
+
+- `tracking::track(chain, goal, previous, options)` takes one bounded step:
+  a stay-near damped least-squares solve within the joint limits that moves
+  no joint more than `options.max_step` (0.1 rad by default) and runs at most
+  20 iterations. It never restarts. It returns the joints, the remaining
+  error and a `Status`: `OnTarget`, `Lagging` (held back by the cap, a limit
+  or a singular pose; the next call continues) or `NoProgress` (nothing
+  moved and the goal is unmet).
+- `tracking::Continuation` walks a path of goals (`tracking::line`, or any
+  function of a parameter from 0 to 1) on a grid fixed in the path's
+  parameter, at most 1 cm or 0.05 rad apart by default. The joints at a
+  parameter do not depend on the rate it is sampled at or on seeking.
+- `kinematics::solve_near(chain, goal, reference)` is the fresh solve for a
+  key or a drag's release: it runs the restart search and, of the answers
+  that reach the goal, returns the one nearest `reference`.
+
+All three are pure functions of their inputs. The tests pin the continuity
+these give on a UR5-like arm, a leg with a mimic joint and an eight-joint
+arm on a prismatic lift.
+
 ## Validation and external models
 
 ```sh
