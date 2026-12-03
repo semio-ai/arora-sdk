@@ -1833,16 +1833,19 @@ fn continuation_walk_timing() {
             };
             let mut best = f64::INFINITY;
             let mut end = None;
+            let mut laid = 0;
             for _ in 0..5 {
+                calls.set(0);
                 let t0 = Instant::now();
                 let mut c = Continuation::new(&chain, &counted, &start, options).unwrap();
+                laid = calls.get();
                 calls.set(0);
                 end = Some((c.at(&chain, 1.0).status, c.points(), c.split));
                 best = best.min(t0.elapsed().as_secs_f64() * 1e3);
             }
             let (status, points, split) = end.unwrap();
             eprintln!(
-                "{name} {duration} s: {} tracking calls over {points} coarse steps of {split} fine steps, {best:.2} ms, ends {status:?}",
+                "{name} {duration} s: {laid} path evaluations to lay the grid, {} tracking calls over {points} coarse steps of {split} fine steps, {best:.2} ms, ends {status:?}",
                 calls.get()
             );
         }
@@ -2017,4 +2020,69 @@ fn a_mixed_walk_does_not_depend_on_the_sampling_rate_or_seeking() {
     for s in targets {
         assert_eq!(seeking.at(&arm, s), fresh().at(&arm, s), "at {s}");
     }
+}
+
+/// The six-joint arm's tip at `start`, held for a 10-second path but for one
+/// excursion of 5 cm along x and back, shaped by `away` (0 at rest, 1 at
+/// the far end), which lies between two of the samples the grid is first
+/// measured at.
+fn excursion(arm: &Chain, start: &[f64], away: fn(f64) -> f64) -> impl Fn(f64) -> Goal {
+    let tip = fk(arm, start);
+    move |s: f64| {
+        let mut p = tip;
+        p.translation.vector.x += 0.05 * away(s);
+        Goal::Pose(p)
+    }
+}
+
+/// The worst position error of `path` sampled at 1,200 frames, leaving out
+/// the `settle` frames after each frame where `away` changes by more than a
+/// spacing (a jump, which a chain catches up a cap per frame).
+fn worst_error_at_1200_frames(away: fn(f64) -> f64, settle: usize) -> (f64, usize, usize) {
+    let arm = ur5();
+    let start = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
+    let path = excursion(&arm, &start, away);
+    let mut c = Continuation::new(&arm, &path, &start, ten_seconds()).unwrap();
+    let mut worst: f64 = 0.0;
+    let mut since_jump = usize::MAX;
+    for k in 0..=1200 {
+        let s = k as f64 / 1200.0;
+        if k > 0 && 0.05 * (away(s) - away((k - 1) as f64 / 1200.0)).abs() > 0.01 {
+            since_jump = 0;
+        }
+        let t = c.at(&arm, s);
+        if since_jump >= settle {
+            worst = worst.max(t.position_error);
+        }
+        since_jump = since_jump.saturating_add(1);
+    }
+    (worst, c.points(), c.split)
+}
+
+#[test]
+fn a_goal_out_and_back_within_a_coarse_interval_is_followed() {
+    // Out over 9 ms of the 10 seconds and back over as many, between two
+    // measuring samples: the coarse grid sees a goal that never moves.
+    let (worst, n, split) =
+        worst_error_at_1200_frames(|s| (1.0 - ((s - 0.5078) / 0.0075).abs()).max(0.0), 0);
+    eprintln!("{n} coarse steps of {split}; worst position error {worst:.2e} m");
+    assert!(worst <= solver().position_tolerance, "{worst} m");
+}
+
+#[test]
+fn a_jump_out_and_back_within_a_coarse_interval_is_followed() {
+    // Out at once for 10 ms, then back at once: two jumps inside one coarse
+    // interval whose ends meet. A few frames catch up after each.
+    let (worst, n, split) = worst_error_at_1200_frames(
+        |s| {
+            if (0.505..0.515).contains(&s) {
+                1.0
+            } else {
+                0.0
+            }
+        },
+        4,
+    );
+    eprintln!("{n} coarse steps of {split}; worst position error {worst:.2e} m");
+    assert!(worst <= solver().position_tolerance, "{worst} m");
 }
