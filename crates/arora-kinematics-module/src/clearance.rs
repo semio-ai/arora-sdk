@@ -239,9 +239,7 @@ impl Clearance {
                 "invalid clearance shape on link {:?}",
                 shape.link,
             );
-            let rotation = local.fixed_view::<3, 3>(0, 0);
-            let gram = rotation.transpose() * rotation;
-            let stretch = (1.0 + (gram - nalgebra::Matrix3::identity()).norm()).sqrt();
+            let stretch = (1.0 + rotation_defect(&local)).sqrt();
             let radius_from_link =
                 local.fixed_view::<3, 1>(0, 3).norm() + stretch * shape.shape.radius();
             ensure!(
@@ -321,7 +319,8 @@ impl Clearance {
 
     /// Bound the geometric margin for every retained pair throughout an
     /// interval. Supply transforms at a reference pose and per-link bounds
-    /// on motion relative to that pose, including zeros for fixed links.
+    /// on motion relative to that pose, including zeros for fixed links. The
+    /// transforms must be rigid throughout the interval.
     ///
     /// The reference GJK lower bound minus maximum point travel on both links
     /// bounds the true separation throughout the interval. A later numerical
@@ -348,9 +347,20 @@ impl Clearance {
                 .iter()
                 .map(|shape| shape.radius_from_link)
                 .fold(0.0, f64::max);
+            let defect = rotation_defect(&reference[link]);
+            ensure!(
+                defect <= 1e-6,
+                "non-rigid clearance reference transform for link {link:?}"
+            );
+            let radius = radius * (1.0 + defect).sqrt();
             // A point's longest rotation chord is limited by the radius and a half-turn.
             let chord = 2.0 * (0.5 * travel.rotation.min(std::f64::consts::PI)).sin();
-            Ok(travel.translation + chord * radius)
+            let displacement = travel.translation + chord * radius;
+            ensure!(
+                displacement.is_finite(),
+                "clearance motion bound overflow for link {link:?}"
+            );
+            Ok(displacement)
         };
         for (margin, pair) in margins.iter_mut().zip(&self.pairs) {
             *margin -= point_travel(&pair.links[0])? + point_travel(&pair.links[1])?;
@@ -439,6 +449,13 @@ impl Clearance {
 fn finite_transform(transform: &Matrix4<f64>) -> bool {
     transform.iter().all(|x| x.is_finite())
         && transform.row(3).iter().copied().eq([0.0, 0.0, 0.0, 1.0])
+}
+
+/// The Frobenius norm of RᵀR − I bounds its operator norm. This gives an
+/// upper bound on point stretch even with roundoff in the rotation matrix.
+fn rotation_defect(transform: &Matrix4<f64>) -> f64 {
+    let rotation = transform.fixed_view::<3, 3>(0, 0);
+    (rotation.transpose() * rotation - nalgebra::Matrix3::identity()).norm()
 }
 
 fn placed_support(shape: &Shape, transform: &Matrix4<f64>, d: Vector3<f64>) -> Vector3<f64> {
@@ -667,8 +684,10 @@ mod tests {
         };
         let fixed = Matrix4::identity();
         let raised = Translation3::new(0.0, 0.0, 0.5).to_homogeneous();
-        near(distance(&cylinder, &fixed, &sphere, &raised), 0.2);
-        near(distance(&capsule, &fixed, &sphere, &raised), 0.1);
+        for (shape, exact) in [(&cylinder, 0.2), (&capsule, 0.1)] {
+            let lower = distance(shape, &fixed, &sphere, &raised);
+            assert!((exact - GJK_TOLERANCE..=exact + f64::EPSILON).contains(&lower));
+        }
         near(distance(&hull, &fixed, &sphere, &x_transform(0.25)), 0.11);
         near(distance(&cylinder, &fixed, &sphere, &fixed), 0.0);
     }
@@ -724,5 +743,8 @@ mod tests {
         assert!(clearance
             .swept_lower_bounds(&rest, &BTreeMap::new())
             .is_err());
+        let mut scaled = rest;
+        scaled.get_mut("arm").unwrap()[(0, 0)] = 1.1;
+        assert!(clearance.swept_lower_bounds(&scaled, &motion).is_err());
     }
 }
