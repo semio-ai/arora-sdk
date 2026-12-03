@@ -518,29 +518,76 @@ pub fn ik(chain: &Chain, goal: &Goal, start: &[f64]) -> Solution {
     }
 }
 
+/// Metres of prismatic travel that count as one radian of revolute turn
+/// where [`solve_near`] measures how far apart two joint vectors are.
+pub const PRISMATIC_RADIAN: f64 = 0.1;
+
+/// The kind of degree of freedom `i`: the kind of the first joint step it
+/// drives (its leader; a mimic follows the same value).
+pub(crate) fn dof_kind(chain: &Chain, i: usize) -> JointKind {
+    chain
+        .steps
+        .iter()
+        .find_map(|step| match step {
+            Step::Joint { dof, kind, .. } if *dof == i => Some(*kind),
+            _ => None,
+        })
+        .unwrap_or(JointKind::Revolute)
+}
+
+/// Whether degree of freedom `i` turns without limits, so that values a
+/// whole turn apart are the same pose.
+pub(crate) fn wraps(chain: &Chain, i: usize) -> bool {
+    let j = &chain.joints[i];
+    dof_kind(chain, i) == JointKind::Revolute
+        && j.min == f64::NEG_INFINITY
+        && j.max == f64::INFINITY
+}
+
 /// Solve afresh for joints that reach `goal`, choosing among the answers
 /// the one nearest `reference`: for the moments a fresh solution is wanted,
 /// such as a key or the release of a drag, where the next frames continue
 /// from it ([`crate::tracking`]).
 ///
-/// It descends from `reference`, from the defaults, from the middle of the
-/// ranges and from the fixed sequence of seeds [`ik`] restarts from, and
-/// keeps every answer. Of those that reach the goal it returns the one
-/// nearest `reference` (Euclidean distance over the joint vector); when none
-/// reaches, the one with the least weighted error, the earliest of equals.
-/// A held joint stays where `reference` has it. It runs every descent, so it
-/// costs several times what [`ik`] does on a goal its start reaches.
+/// It runs eleven descents, from `reference`, from the defaults, from the
+/// middle of each range, and from the eight fixed seeds [`ik`] restarts
+/// from, and keeps every answer. A joint that turns without limits is moved
+/// by whole turns to the value nearest `reference`. Of the answers that
+/// reach the goal it returns the one nearest `reference`: the Euclidean
+/// distance over the joints, a prismatic joint's metres divided by
+/// [`PRISMATIC_RADIAN`]. When none reaches, it returns the one with the
+/// least weighted error, the earliest of equals. A held joint stays where
+/// `reference` has it. It runs every descent, so it costs several times
+/// what [`ik`] does on a goal its start reaches.
 pub fn solve_near(chain: &Chain, goal: &Goal, reference: &[f64]) -> Solution {
     let reference = chain.sanitize(reference);
     let cost = |q: &[f64]| {
         let (p, r) = residual(chain, q, goal);
         p * p + (r * chain.solver.rotation_weight).powi(2)
     };
+    let scale: Vec<f64> = (0..chain.dof())
+        .map(|i| match dof_kind(chain, i) {
+            JointKind::Prismatic => 1.0 / PRISMATIC_RADIAN,
+            JointKind::Revolute => 1.0,
+        })
+        .collect();
     let distance = |q: &[f64]| -> f64 {
         q.iter()
             .zip(&reference)
-            .map(|(a, b)| (a - b) * (a - b))
+            .zip(&scale)
+            .map(|((a, b), k)| ((a - b) * k).powi(2))
             .sum()
+    };
+    // A free-turning joint's value moved by whole turns to the nearest
+    // `reference` has.
+    let unwrap = |mut q: Vec<f64>| {
+        let turn = 2.0 * std::f64::consts::PI;
+        for (i, v) in q.iter_mut().enumerate() {
+            if wraps(chain, i) {
+                *v -= turn * ((*v - reference[i]) / turn).round();
+            }
+        }
+        q
     };
     let starts = [reference.clone(), chain.defaults()]
         .into_iter()
@@ -554,7 +601,7 @@ pub fn solve_near(chain: &Chain, goal: &Goal, reference: &[f64]) -> Solution {
                 *v = reference[i];
             }
         }
-        let q = descend(chain, seed, goal);
+        let q = unwrap(descend(chain, seed, goal));
         if converged(chain, &q, goal) {
             let d = distance(&q);
             if nearest.as_ref().is_none_or(|(_, best)| d < *best) {
