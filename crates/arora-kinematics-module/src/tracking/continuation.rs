@@ -42,6 +42,44 @@ impl TransitionState {
     pub fn clear(&mut self) {
         self.destination = None;
     }
+
+    /// Track when there is no active transition. During Lag, advance the
+    /// chosen destination directly and avoid a fresh search at each stamp.
+    pub fn step<P: Problem + ?Sized>(
+        &mut self,
+        problem: &P,
+        start: &[f64],
+        options: &Options,
+        continuation: ContinuationOptions,
+        stall: &mut Stall,
+        constraints: TransitionConstraints<'_>,
+    ) -> Option<TransitionSample> {
+        let lagging =
+            continuation.discontinuity == DiscontinuityMode::Lag && self.destination.is_some();
+        let tracked = if lagging {
+            ProblemTracked {
+                variables: start.to_vec(),
+                status: TrackStatus::Lagging,
+                iterations: 0,
+                alternate: None,
+            }
+        } else {
+            track_problem(problem, start, options, stall)?
+        };
+        let result = continue_step(
+            problem,
+            start,
+            tracked,
+            options,
+            continuation,
+            self,
+            constraints,
+        )?;
+        if result.jumped || (lagging && self.destination.is_none()) {
+            stall.clear();
+        }
+        Some(result)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -222,7 +260,8 @@ pub fn constrain_step<P: Problem + ?Sized>(
         jumped: false,
         held_by_limits: scan.held_by_limits,
         held_by_mechanism: scan.held_by_mechanism,
-        uncertified_sweep: scan.uncertified,
+        uncertified_sweep: scan.uncertified
+            && (scan.held_by_limits || scan.held_by_mechanism || scan.violated.contains(&false)),
         violated_margins: negative_rows(scan.violated),
         attempted_margins: negative_rows(scan.attempted),
     })
@@ -412,19 +451,14 @@ impl ContinuationContext<'_> {
         start: &[f64],
         constraints: TransitionConstraints<'_>,
     ) -> Option<TransitionSample> {
-        let tracked = track_problem(problem, start, self.options, self.stall)?;
-        let mut sample = continue_step(
+        let mut sample = self.transition.step(
             problem,
             start,
-            tracked,
             self.options,
             self.continuation,
-            self.transition,
+            self.stall,
             constraints,
         )?;
-        if sample.jumped || self.transition.destination.is_some() {
-            self.stall.clear();
-        }
         sample.variables = problem.encode_state(&sample.variables);
         Some(sample)
     }
@@ -547,17 +581,20 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use nalgebra::{DMatrix, Vector3};
 
     use super::*;
     use crate::tracking::Alternate;
 
-    struct Folded {
+    struct Folded<'a> {
         target: f64,
         max: f64,
+        searches: Option<&'a Cell<usize>>,
     }
 
-    impl Problem for Folded {
+    impl Problem for Folded<'_> {
         fn variables(&self) -> usize {
             1
         }
@@ -583,6 +620,9 @@ mod tests {
         }
 
         fn search(&self, _: &[f64]) -> Option<Vec<f64>> {
+            if let Some(searches) = self.searches {
+                searches.set(searches.get() + 1);
+            }
             Some(vec![self.target])
         }
     }
@@ -617,6 +657,7 @@ mod tests {
         let problem = Folded {
             target: 1.0,
             max: 1.0,
+            searches: None,
         };
         let constraints = TransitionConstraints {
             declared: Some(&clearance),
@@ -663,6 +704,7 @@ mod tests {
         let problem = Folded {
             target: 1.0,
             max: 0.5,
+            searches: None,
         };
         let unproven = constrain_step(
             &problem,
@@ -704,6 +746,7 @@ mod tests {
         let problem = Folded {
             target: 1.0,
             max: 1.0,
+            searches: None,
         };
         let options = Options {
             max_step: 0.2,
@@ -776,6 +819,7 @@ mod tests {
             };
             Goal::Position(Vector3::new(target, 0.0, 0.0))
         };
+        let searches = Cell::new(0);
         let advance = |goal: &Goal, start: &[f64], context: &mut ContinuationContext<'_>| {
             let Goal::Position(target) = goal else {
                 unreachable!();
@@ -783,6 +827,7 @@ mod tests {
             let problem = Folded {
                 max: 1.0,
                 target: target.x,
+                searches: Some(&searches),
             };
             context.step(&problem, start, TransitionConstraints::default())
         };
@@ -807,6 +852,7 @@ mod tests {
         let mut stepped = make();
         let at = 0.33;
         let expected = fresh.at(at).unwrap();
+        assert_eq!(searches.get(), 1);
         assert!(expected.variables[0] > 0.7);
         assert_eq!(expected.status, TrackStatus::Lagging);
         for tick in 0..20 {
