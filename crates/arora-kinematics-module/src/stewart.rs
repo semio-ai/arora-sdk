@@ -168,6 +168,8 @@ const HAIR: f64 = 2e-3;
 const SLIDE_STEPS: usize = 200;
 /// Bounded tracking calls in a single pose projection.
 const PROJECT_STEPS: usize = 12;
+/// The allowed excess in a projection's weighted error, in metres.
+const PROJECTION_DISTANCE_ALLOWANCE: f64 = 1e-6;
 const FK_ITERATIONS: usize = 60;
 
 fn finite_pose(pose: &Isometry3<f64>) -> bool {
@@ -442,9 +444,11 @@ impl Stewart {
     /// `extra` supplies enforced margins in addition to the platform limits.
     /// It must return the same number of finite values at every evaluation.
     /// `accept` optionally checks the caller's exact validity rule at the start
-    /// and on the returned pose. If tracking fails validity, the boundary slide
-    /// searches from the original start under the same checks. This lets the
-    /// exact predicate reject poses that pass the numeric margins.
+    /// and on the returned pose. For an invalid request, both tracking and the
+    /// boundary slide start from `from`. A valid tracker result is preferred
+    /// when its weighted distance to the request is at most one micrometre
+    /// greater than the valid slide result. If neither candidate passes, the
+    /// slide can retry with the exact predicate enforced throughout its search.
     ///
     /// Returns `None` for a non-finite request, an invalid start, or a failed
     /// projection. All search state is local to the call.
@@ -499,7 +503,20 @@ impl Stewart {
             }
             Some((pose, valid(&pose)?, false))
         };
-        track().or_else(|| {
+        let tracked = track();
+        let reference = self
+            .closest_with_margins(request, from, extras)
+            .and_then(|(pose, _, _)| Some((pose, valid(&pose)?, false)));
+        if let Some(reference) = reference.filter(|(pose, _, _)| {
+            tracked.as_ref().is_none_or(|(tracked_pose, _, _)| {
+                self.distance(tracked_pose, request)
+                    > self.distance(pose, request) + PROJECTION_DISTANCE_ALLOWANCE
+            })
+        }) {
+            return Some(reference);
+        }
+        tracked.or_else(|| {
+            accept?;
             let (pose, _, _) = self.closest_with_validity(request, from, extras, accepted)?;
             Some((pose, valid(&pose)?, false))
         })
@@ -1496,6 +1513,49 @@ mod tests {
             .unwrap();
         assert!(limit.values(&actual)[0] >= 0.0);
         assert!((actual.translation.x - limit.bound).abs() <= 1e-6);
+    }
+
+    #[test]
+    fn projection_chooses_a_closer_valid_legacy_result() {
+        struct Gap {
+            left: f64,
+            right: f64,
+        }
+
+        impl MarginSource<Isometry3<f64>> for Gap {
+            fn values(&self, pose: &Isometry3<f64>) -> DVector<f64> {
+                let x = pose.translation.x;
+                DVector::from_element(1, (x - self.left) * (x - self.right))
+            }
+        }
+
+        let platform = platform();
+        let start = platform.zero;
+        let gap = Gap {
+            left: start.translation.x + 0.001,
+            right: start.translation.x + 0.006,
+        };
+        let mut desired = start;
+        desired.translation.x += 0.0055;
+        let reference = platform
+            .closest_with_margins(&desired, &start, |pose| {
+                gap.values(pose).as_slice().to_vec()
+            })
+            .unwrap();
+        let problem = PlatformProblem::new(&platform, &desired, &start).with_margins(&gap);
+        let step = track_problem(
+            &problem,
+            problem.start(),
+            &Options::default(),
+            &mut Stall::default(),
+        )
+        .unwrap();
+        assert!(problem.pose(&step.variables).translation.x <= gap.left);
+        assert!(reference.0.translation.x >= gap.right);
+        assert_eq!(
+            platform.project_with_tracking(&desired, &start, Some(&gap), None),
+            Some(reference),
+        );
     }
 
     #[test]
