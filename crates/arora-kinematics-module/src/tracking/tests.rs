@@ -1020,7 +1020,7 @@ fn out_of_range_options_take_their_defaults() {
         iterations: 20,
         position_spacing: 0.0,
         rotation_spacing: f64::NEG_INFINITY,
-        min_points: 0,
+        catch_up_points: 0,
         max_points: 0,
     };
     assert_eq!(
@@ -1041,18 +1041,22 @@ fn out_of_range_options_take_their_defaults() {
 fn the_grid_keeps_every_step_within_the_spacing() {
     let arm = leg();
     let path = |s: f64| Goal::Position(Vector3::new(0.3 + 0.5 * s * s * s, 0.2, 0.0));
-    let options = Options::default();
+    // The coarse grid, and the fine one within it.
+    let options = ten_seconds();
     let c = Continuation::new(&arm, path, &arm.defaults(), options).unwrap();
-    let n = c.points();
-    let mut longest: f64 = 0.0;
-    for k in 1..=n {
-        let (p, _) = goal_distance(&path((k - 1) as f64 / n as f64), &path(k as f64 / n as f64));
-        longest = longest.max(p);
+    assert!(c.split > 1);
+    for n in [c.points(), c.points() * c.split] {
+        let mut longest: f64 = 0.0;
+        for k in 1..=n {
+            let (p, _) =
+                goal_distance(&path((k - 1) as f64 / n as f64), &path(k as f64 / n as f64));
+            longest = longest.max(p);
+        }
+        assert!(
+            longest <= options.position_spacing,
+            "{longest} over {n} points"
+        );
     }
-    assert!(
-        longest <= options.position_spacing,
-        "{longest} over {n} points"
-    );
 }
 
 #[test]
@@ -1584,7 +1588,7 @@ fn a_chain_left_behind_catches_up_on_the_grid() {
     let path =
         move |s: f64| Goal::Position(home + out * (1.0 - ((s - 0.375) / 0.375).abs()).max(0.0));
     let options = Options {
-        min_points: 60,
+        catch_up_points: 60,
         ..Options::default()
     };
     let mut c = Continuation::new(&arm, path, &start, options).unwrap();
@@ -1612,7 +1616,7 @@ fn a_jump_takes_one_grid_step_and_is_caught_up() {
         })
     };
     let options = Options {
-        min_points: 60,
+        catch_up_points: 60,
         ..Options::default()
     };
     let mut c = Continuation::new(&arm, jumped, &start, options).unwrap();
@@ -1782,4 +1786,235 @@ fn a_fresh_solve_with_every_joint_held_returns_the_reference() {
     assert!(!solution.reached);
     assert!(solution.position_error > 0.1);
     assert_eq!(solution, solve_near(&arm, &goal, &reference));
+}
+
+/// A reachable path of `duration` seconds from the tip at `start`: the goal
+/// circles 5 cm round and rocks 0.15 rad about a tilted axis once every 5
+/// seconds, never moving faster than about 7 cm/s.
+fn slow_loop(chain: &Chain, start: &[f64], duration: f64) -> impl Fn(f64) -> Goal {
+    let tip = fk(chain, start);
+    let axis = nalgebra::Unit::new_normalize(Vector3::new(0.3, -0.5, 1.0));
+    move |s: f64| {
+        let a = 2.0 * PI * s * duration / 5.0;
+        let offset = Vector3::new(
+            0.05 * a.sin(),
+            0.05 * (1.0 - a.cos()),
+            0.02 * (2.0 * a).sin(),
+        );
+        Goal::Pose(Isometry3::from_parts(
+            Translation3::from(tip.translation.vector + offset),
+            UnitQuaternion::from_axis_angle(&axis, 0.15 * a.sin()) * tip.rotation,
+        ))
+    }
+}
+
+/// Native time to lay the grid of a reachable 10- and 30-second path and
+/// walk it to its end, with 120 grid points a second; run on demand:
+/// `cargo test --release -p arora-kinematics-module continuation_walk_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn continuation_walk_timing() {
+    use std::time::Instant;
+    let ur5_home = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
+    for (name, chain, start) in [
+        ("ur5", ur5(), ur5_home),
+        ("long arm", long_arm(), long_arm().defaults()),
+    ] {
+        for duration in [10.0, 30.0] {
+            let goal = slow_loop(&chain, &start, duration);
+            let calls = std::cell::Cell::new(0usize);
+            let counted = |s: f64| {
+                calls.set(calls.get() + 1);
+                goal(s)
+            };
+            let options = Options {
+                catch_up_points: (duration * 120.0) as usize,
+                ..Options::default()
+            };
+            let mut best = f64::INFINITY;
+            let mut end = None;
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let mut c = Continuation::new(&chain, &counted, &start, options).unwrap();
+                calls.set(0);
+                end = Some((c.at(&chain, 1.0).status, c.points(), c.split));
+                best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            let (status, points, split) = end.unwrap();
+            eprintln!(
+                "{name} {duration} s: {} tracking calls over {points} coarse steps of {split} fine steps, {best:.2} ms, ends {status:?}",
+                calls.get()
+            );
+        }
+    }
+}
+
+/// The leg's toe from where the defaults put it: drawn 4 cm forward and
+/// back once over the path while, from s = 0.25 to 0.75, it is drawn 15 cm
+/// down and back, past reach from about s = 0.35 to 0.65.
+fn down_past_reach(leg: &Chain) -> impl Fn(f64) -> Goal {
+    let home = fk(leg, &leg.defaults()).translation.vector;
+    move |s: f64| {
+        let tent = (1.0 - ((s - 0.5) / 0.25).abs()).max(0.0);
+        Goal::Position(home + Vector3::new(0.04 * (2.0 * PI * s).sin(), 0.0, -0.15 * tent))
+    }
+}
+
+/// The options a player of a 10-second path passes: 120 points a second.
+fn ten_seconds() -> Options {
+    Options {
+        catch_up_points: 1200,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn a_reachable_path_costs_its_coarse_grid() {
+    // Ten seconds of slow motion, on target throughout: one call per coarse
+    // grid step, however dense the catch-up grid.
+    let arm = ur5();
+    let start = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
+    let goal = slow_loop(&arm, &start, 10.0);
+    let spacing = Continuation::new(&arm, &goal, &start, Options::default())
+        .unwrap()
+        .points();
+    let calls = std::cell::Cell::new(0usize);
+    let counted = |s: f64| {
+        calls.set(calls.get() + 1);
+        goal(s)
+    };
+    let mut c = Continuation::new(&arm, &counted, &start, ten_seconds()).unwrap();
+    assert_eq!(c.points(), spacing);
+    assert!(c.points() * c.split >= 1200);
+    calls.set(0);
+    assert_eq!(c.at(&arm, 1.0).status, Status::OnTarget);
+    eprintln!("{} calls for {spacing} coarse grid steps", calls.get());
+    assert!(spacing <= 100, "{spacing} coarse grid steps");
+    assert!(
+        calls.get() <= spacing + spacing / 10,
+        "{} calls",
+        calls.get()
+    );
+}
+
+/// The coarse intervals, by index, that a fresh walk of `c`'s path takes in
+/// fine steps.
+fn fine_intervals<F: Fn(f64) -> Goal>(arm: &Chain, c: &mut Continuation<F>) -> Vec<usize> {
+    (0..c.points())
+        .filter(|&k| {
+            c.at(arm, k as f64 / c.points() as f64);
+            c.walk.fine
+        })
+        .collect()
+}
+
+#[test]
+fn a_chain_behind_walks_finely_and_on_target_coarsely() {
+    let arm = leg();
+    let start = arm.defaults();
+    let path = down_past_reach(&arm);
+    let calls = std::cell::Cell::new(0usize);
+    let counted = |s: f64| {
+        calls.set(calls.get() + 1);
+        path(s)
+    };
+    let mut c = Continuation::new(&arm, &counted, &start, ten_seconds()).unwrap();
+    let (n, split) = (c.points(), c.split);
+    calls.set(0);
+    c.at(&arm, 1.0);
+    let walked = calls.get();
+    let fine = fine_intervals(&arm, &mut c);
+    eprintln!(
+        "{n} coarse intervals of {split} fine steps; {} walked finely, {walked} calls",
+        fine.len()
+    );
+    // A walk of the fine grid everywhere. Where both are on target they
+    // differ only by where each call stopped within the tolerances: a
+    // coarse step starts its call further from the goal than the fine
+    // steps do, and stops at a different point of the tolerance ball.
+    let mut fine_walk = vec![track(&arm, &path(0.0), &start, &Options::default())];
+    for p in 1..=n * split {
+        let previous = &fine_walk[p - 1].joints;
+        let next = track(
+            &arm,
+            &path(p as f64 / (n * split) as f64),
+            previous,
+            &c.options,
+        );
+        fine_walk.push(next);
+    }
+    let mut largest: f64 = 0.0;
+    let mut first_back = None;
+    let mut behind = Vec::new();
+    for k in 0..=n {
+        let here = c.at(&arm, k as f64 / n as f64);
+        if k < n && here.status != Status::OnTarget {
+            behind.push(k);
+        }
+        let there = &fine_walk[k * split];
+        if here.status == Status::OnTarget && there.status == Status::OnTarget {
+            largest = largest.max(largest_change(&here.joints, &there.joints));
+        }
+        if k > n / 2 && first_back.is_none() && here.status == Status::OnTarget {
+            first_back = Some(k);
+            // Caught up as soon as the fine walk everywhere.
+            assert_eq!(there.status, Status::OnTarget, "at {k} of {n}");
+            let earlier = &fine_walk[(k - 1) * split];
+            assert_ne!(earlier.status, Status::OnTarget, "at {} of {n}", k - 1);
+        }
+    }
+    eprintln!("largest difference on target {largest:.2e} rad, back on target at {first_back:?}");
+    assert!(first_back.is_some());
+    assert!(largest <= 1e-3, "{largest} rad");
+    // The intervals walked finely are those that start behind (the path has
+    // no jump), some 30 % of them; each costs a call per fine step.
+    assert_eq!(fine, behind);
+    assert!(split >= 10, "{split} fine steps an interval");
+    assert!(
+        (n / 5..=n / 2).contains(&fine.len()),
+        "{} of {n} intervals fine",
+        fine.len()
+    );
+    assert_eq!(walked, fine.len() * split + (n - fine.len()));
+}
+
+#[test]
+fn a_mixed_walk_does_not_depend_on_the_sampling_rate_or_seeking() {
+    let arm = leg();
+    let start = arm.defaults();
+    let path = down_past_reach(&arm);
+    let fresh = || Continuation::new(&arm, &path, &start, ten_seconds()).unwrap();
+    let sampled = |rate: usize| {
+        let mut c = fresh();
+        (0..=rate)
+            .map(|k| c.at(&arm, k as f64 / rate as f64))
+            .collect::<Vec<_>>()
+    };
+    let (a, b, c) = (sampled(30), sampled(60), sampled(120));
+    for k in 0..=30 {
+        assert_eq!(a[k], b[2 * k], "30 and 60 at {k}/30");
+        assert_eq!(a[k], c[4 * k], "30 and 120 at {k}/30");
+    }
+    // Seeks to every coarse point, just inside the first fine step of
+    // every fine interval and midway through a fine step, in a scrambled
+    // order, agree with fresh walks.
+    let mut seeking = fresh();
+    let (n, split) = (seeking.points(), seeking.split);
+    let fine = fine_intervals(&arm, &mut seeking);
+    assert!(!fine.is_empty() && fine.len() < n);
+    let fine_points = (n * split) as f64;
+    let mut targets: Vec<f64> = (0..=n).map(|k| k as f64 / n as f64).collect();
+    for &k in &fine {
+        targets.push((k * split) as f64 / fine_points + 1e-6 / fine_points);
+        targets.push((k * split + split / 2) as f64 / fine_points + 0.5 / fine_points);
+    }
+    let mut rng = Rng(83);
+    for i in (1..targets.len()).rev() {
+        let j = (rng.next() * (i + 1) as f64) as usize;
+        targets.swap(i, j);
+    }
+    seeking.at(&arm, 1.0);
+    for s in targets {
+        assert_eq!(seeking.at(&arm, s), fresh().at(&arm, s), "at {s}");
+    }
 }

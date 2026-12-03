@@ -12,7 +12,8 @@
 //!
 //! [`Continuation`] walks a path of goals on a grid fixed in the path's own
 //! parameter, so callers that sample the same path at different rates, or
-//! seek on it, get the same joints at the same parameter.
+//! seek on it, get the same joints at the same parameter. It walks a coarse
+//! grid while the chain is on target and a fine one while it is behind.
 //!
 //! [`crate::kinematics::solve_near`] is the fresh solve for the moments a
 //! new answer is wanted (a key, the release of a drag): it searches, and
@@ -49,13 +50,16 @@ pub struct Options {
     /// The most a [`Continuation`]'s goal turns, in radians, between two
     /// points of its grid (positive).
     pub rotation_spacing: f64,
-    /// The fewest grid points a [`Continuation`] lays over its path, however
-    /// little the goal moves. A chain that has fallen behind catches up by
-    /// at most one cap per grid point, so a caller that plays the path over
-    /// a duration passes the duration times its frame rate.
-    pub min_points: usize,
-    /// The most grid points a [`Continuation`] may lay; a path that needs
-    /// more is refused.
+    /// How many grid points a [`Continuation`] walks over its whole path
+    /// where the chain is behind the goal. A chain that has fallen behind
+    /// catches up by at most one cap per grid point, so a caller that plays
+    /// the path over a duration passes the duration times its frame rate.
+    /// Where the chain is on target the continuation walks the coarser grid
+    /// the spacings need, so a dense catch-up grid costs nothing there.
+    pub catch_up_points: usize,
+    /// The most grid points a [`Continuation`] may lay, for its coarse grid
+    /// and for [`Options::catch_up_points`]; a path that needs more is
+    /// refused.
     pub max_points: usize,
 }
 
@@ -67,7 +71,7 @@ impl Default for Options {
             iterations: 20,
             position_spacing: 0.01,
             rotation_spacing: 0.05,
-            min_points: 1,
+            catch_up_points: 1,
             max_points: 10_000,
         }
     }
@@ -85,7 +89,7 @@ impl Options {
             iterations: self.iterations,
             position_spacing: positive(self.position_spacing, d.position_spacing),
             rotation_spacing: positive(self.rotation_spacing, d.rotation_spacing),
-            min_points: self.min_points.max(1),
+            catch_up_points: self.catch_up_points.max(1),
             max_points: if self.max_points == 0 {
                 d.max_points
             } else {
@@ -237,8 +241,8 @@ fn goal_distance(a: &Goal, b: &Goal) -> (f64, f64) {
 
 /// How many equal parts a [`Continuation`] first measures its path in.
 const MEASURE: usize = 64;
-/// Every this many grid points a [`Continuation`] keeps the joints, so a
-/// seek back walks at most this many points again.
+/// Every this many grid steps of its walk a [`Continuation`] keeps where it
+/// is, so a seek back walks at most this many steps again.
 const CHECKPOINT: usize = 64;
 /// How many halvings a too-long grid step must survive, still too long, to
 /// count as a jump in the path rather than fast motion.
@@ -247,53 +251,98 @@ const JUMP_DEPTH: usize = 48;
 /// A chain following a path of goals from joints that meet its start.
 ///
 /// The path is a function of a parameter from 0 to 1. The continuation lays
-/// a grid of equal parameter steps over it: at least
-/// [`Options::min_points`], and fine enough that the goal moves at most
-/// [`Options::position_spacing`] and turns at most
+/// a coarse grid of equal parameter steps over it, fine enough that the goal
+/// moves at most [`Options::position_spacing`] and turns at most
 /// [`Options::rotation_spacing`] between neighbouring grid points, except
-/// across a jump (a step that stays too long however finely it is halved),
-/// which takes one grid step. Each grid point is solved with one [`track`]
-/// call from the one before, so a chain that falls behind (out of reach, or
-/// after a jump) catches up by up to a cap per grid point. The joints at a
-/// parameter are one more call from the grid point at or before it. The
-/// grid depends on the path and the options alone, so the joints at a
-/// parameter do not depend on which parameters were asked for before:
-/// sampling at any rate, or seeking, gives the same answer. The
-/// continuation walks on from the last grid point it reached, and keeps the
-/// joints at every 64th grid point, from which a seek back walks again.
+/// across a jump (a step that stays too long however finely it is halved).
+/// Each coarse interval is also split into equal fine steps, enough that
+/// the fine steps number at least [`Options::catch_up_points`] over the
+/// path, each again within the spacings except across a jump.
+///
+/// The continuation walks the grid from the start with one [`track`] call
+/// per grid step, each from the answer before. A coarse interval is walked
+/// in its fine steps when the answer at its start is not
+/// [`Status::OnTarget`], or when it holds a jump, where the chain is sure to
+/// fall behind; otherwise it is one step. A chain that falls behind (out of
+/// reach, or after a jump) so catches up by up to a cap per fine step, and
+/// a chain on target pays one call per coarse step. The joints at a
+/// parameter are one more call from the grid point the walk reaches at or
+/// before it.
+///
+/// The grid depends on the path and the options alone, and whether an
+/// interval is walked finely depends on the walk up to its start alone, so
+/// the joints at a parameter do not depend on which parameters were asked
+/// for before: sampling at any rate, or seeking, gives the same answer. The
+/// continuation walks on from the last grid point it reached, and keeps
+/// where its walk is every 64 grid steps, from which a seek back walks
+/// again.
 pub struct Continuation<F> {
     path: F,
+    /// The coarse grid's steps.
     points: usize,
+    /// The fine steps in each coarse interval.
+    split: usize,
+    /// The coarse intervals, by index, that hold a jump, in order.
+    jumps: Vec<usize>,
     options: Options,
-    /// The answers at grid points 0, 64, 128, … reached so far.
-    checkpoints: Vec<Tracked>,
-    /// The last grid point solved, and its answer.
+    /// Where the walk was after 0, 64, 128, … grid steps, as far as it went.
+    checkpoints: Vec<Walk>,
+    walk: Walk,
+}
+
+/// Where a [`Continuation`]'s walk is: all it needs to go on.
+#[derive(Clone)]
+struct Walk {
+    /// The grid point reached, in fine steps from the path's start.
     at: usize,
+    /// The grid steps walked to reach it.
+    steps: usize,
+    /// Whether the coarse interval `at` lies in, or starts, is walked in
+    /// fine steps.
+    fine: bool,
+    /// The answer at `at`.
     reached: Tracked,
 }
 
 impl<F: Fn(f64) -> Goal> Continuation<F> {
     /// A continuation of `chain` along `path` from `start`, the joints at the
     /// path's parameter 0. `None` when a goal sampled to lay the grid is not
-    /// finite, or when the grid would need more than
-    /// [`Options::max_points`] points.
+    /// finite, or when the coarse grid or [`Options::catch_up_points`] would
+    /// need more than [`Options::max_points`] points.
     pub fn new(chain: &Chain, path: F, start: &[f64], options: Options) -> Option<Self> {
         let options = options.checked();
-        let points = grid(&path, &options)?;
+        let (points, split, jumps) = grid(&path, &options)?;
         let reached = track(chain, &path(0.0), start, &options);
-        Some(Continuation {
+        let mut continuation = Continuation {
             path,
             points,
+            split,
+            jumps,
             options,
-            checkpoints: vec![reached.clone()],
-            at: 0,
-            reached,
-        })
+            checkpoints: Vec::new(),
+            walk: Walk {
+                at: 0,
+                steps: 0,
+                fine: false,
+                reached,
+            },
+        };
+        continuation.walk.fine = continuation.fine_from(0, &continuation.walk.reached);
+        continuation.checkpoints.push(continuation.walk.clone());
+        Some(continuation)
     }
 
-    /// The number of grid steps from parameter 0 to 1.
+    /// The number of coarse grid steps from parameter 0 to 1.
     pub fn points(&self) -> usize {
         self.points
+    }
+
+    /// Whether the coarse interval starting at fine grid point `at` is
+    /// walked in fine steps, given the answer there.
+    fn fine_from(&self, at: usize, reached: &Tracked) -> bool {
+        self.split > 1
+            && (reached.status != Status::OnTarget
+                || self.jumps.binary_search(&(at / self.split)).is_ok())
     }
 
     /// The joints at path parameter `s`, clamped to `[0, 1]` (a non-finite
@@ -305,39 +354,64 @@ impl<F: Fn(f64) -> Goal> Continuation<F> {
         } else {
             0.0
         };
-        let scaled = s * self.points as f64;
-        // A parameter within rounding of a grid point is that point.
-        let point = ((scaled + 1e-9).floor() as usize).min(self.points);
+        let fine_points = self.points * self.split;
+        let scaled = s * fine_points as f64;
+        // A parameter within rounding of a fine grid point is that point.
+        let point = ((scaled + 1e-9).floor() as usize).min(fine_points);
         let on_point = (scaled - point as f64).abs() <= 1e-9;
-        if point < self.at {
-            let checkpoint = point / CHECKPOINT;
-            self.at = checkpoint * CHECKPOINT;
-            self.reached = self.checkpoints[checkpoint].clone();
+        if point < self.walk.at {
+            let before = self.checkpoints.partition_point(|c| c.at <= point) - 1;
+            self.walk = self.checkpoints[before].clone();
         }
-        while self.at < point {
-            self.at += 1;
-            let goal = (self.path)(self.at as f64 / self.points as f64);
-            self.reached = track(chain, &goal, &self.reached.joints, &self.options);
-            if self.at.is_multiple_of(CHECKPOINT) && self.checkpoints.len() == self.at / CHECKPOINT
+        loop {
+            let next = self.walk.at + if self.walk.fine { 1 } else { self.split };
+            if next > point {
+                break;
+            }
+            let goal = (self.path)(next as f64 / fine_points as f64);
+            let reached = track(chain, &goal, &self.walk.reached.joints, &self.options);
+            let fine = if next.is_multiple_of(self.split) {
+                self.fine_from(next, &reached)
+            } else {
+                self.walk.fine
+            };
+            self.walk = Walk {
+                at: next,
+                steps: self.walk.steps + 1,
+                fine,
+                reached,
+            };
+            if self.walk.steps.is_multiple_of(CHECKPOINT)
+                && self.checkpoints.len() == self.walk.steps / CHECKPOINT
             {
-                self.checkpoints.push(self.reached.clone());
+                self.checkpoints.push(self.walk.clone());
             }
         }
-        if on_point {
-            self.reached.clone()
+        if on_point && point == self.walk.at {
+            self.walk.reached.clone()
         } else {
-            track(chain, &(self.path)(s), &self.reached.joints, &self.options)
+            track(
+                chain,
+                &(self.path)(s),
+                &self.walk.reached.joints,
+                &self.options,
+            )
         }
     }
 }
 
-/// The number of grid steps for `path`: at least [`Options::min_points`],
-/// with every step that is not a jump within the spacings. It measures
-/// [`MEASURE`] equal parts, sizes the grid by the fastest, then checks every
-/// step of that grid and refines it until none but jumps is too long.
-/// `None` when a sampled goal is not finite or the grid would need more
-/// than [`Options::max_points`].
-fn grid<F: Fn(f64) -> Goal>(path: &F, options: &Options) -> Option<usize> {
+/// The grid for `path`: the coarse grid's steps, the fine steps in each of
+/// its intervals, and the coarse intervals that hold a jump. Every coarse
+/// and fine step that is not a jump is within the spacings, and the fine
+/// steps number at least [`Options::catch_up_points`]. It measures
+/// [`MEASURE`] equal parts, sizes the coarse grid by the fastest, then
+/// checks every step of both grids and refines them until none but jumps is
+/// too long. `None` when a sampled goal is not finite or a grid would need
+/// more than [`Options::max_points`].
+fn grid<F: Fn(f64) -> Goal>(path: &F, options: &Options) -> Option<(usize, usize, Vec<usize>)> {
+    if options.catch_up_points > options.max_points {
+        return None;
+    }
     let goal = |s: f64| Some(path(s)).filter(goal_is_finite);
     // How long a step is, in spacings.
     let size = |a: &Goal, b: &Goal| {
@@ -382,18 +456,33 @@ fn grid<F: Fn(f64) -> Goal>(path: &F, options: &Options) -> Option<usize> {
         let wanted = (n as f64 * ratio).ceil();
         (wanted <= options.max_points as f64).then_some(wanted as usize)
     };
-    let mut n = sized(MEASURE, longest(MEASURE)?)?
-        .max(options.min_points)
-        .max(1);
+    let mut n = sized(MEASURE, longest(MEASURE)?)?.max(1);
     for _ in 0..8 {
         if n > options.max_points {
             return None;
         }
-        let ratio = longest(n)?;
-        if ratio <= 1.0 {
-            return Some(n);
+        let split = options.catch_up_points.div_ceil(n).max(1);
+        let coarse = longest(n)?;
+        let fine = if split > 1 { longest(n * split)? } else { 0.0 };
+        if coarse <= 1.0 && fine <= 1.0 {
+            // Every step still too long is a jump.
+            let jumps = (0..n)
+                .filter(|&k| {
+                    let (a, b) = (goal(k as f64 / n as f64), goal((k + 1) as f64 / n as f64));
+                    matches!((a, b), (Some(a), Some(b)) if size(&a, &b) > 1.0)
+                })
+                .collect();
+            return Some((n, split, jumps));
         }
-        n = sized(n, ratio)?.max(n + 1);
+        // A fine step too long, where the coarse ones fit, is a path that
+        // turns back within an interval: the coarse grid takes the fine
+        // grid's density.
+        n = if fine > 1.0 {
+            sized(n * split, fine)?
+        } else {
+            sized(n, coarse)?
+        }
+        .max(n + 1);
     }
     None
 }
