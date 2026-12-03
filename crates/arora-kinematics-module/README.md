@@ -105,12 +105,17 @@ from the previous answer instead:
   limits; the joints come back unchanged).
 - `tracking::Continuation` walks a path of goals (`tracking::line`, or any
   function of a parameter from 0 to 1) on a grid fixed in the path's
-  parameter: at least `options.min_points` points (a player passes duration
-  times frame rate, so a chain that fell behind catches up a cap per point),
-  and no step longer than 1 cm or 0.05 rad by default except across a jump.
-  The joints at a parameter do not depend on the rate it is sampled at or
-  on seeking. A path with a goal that is not finite, or that needs more
-  than `options.max_points` points, is refused.
+  parameter, in two levels. The coarse grid has no step longer than 1 cm or
+  0.05 rad by default except across a jump; each of its intervals splits
+  into fine steps that number at least `options.catch_up_points` over the
+  path (a player passes duration times frame rate, so a chain that fell
+  behind catches up a cap per fine step). An interval is walked in its fine
+  steps when the answer at its start is not on target, or when it holds a
+  jump; otherwise it is one call. A chain on target the whole way costs one
+  call per coarse step, however dense the catch-up grid. The joints at a
+  parameter do not depend on the rate it is sampled at or on seeking. A
+  path with a goal that is not finite, or that needs more than
+  `options.max_points` points, is refused.
 - `kinematics::solve_near(chain, goal, reference)` is the fresh solve for a
   key or a drag's release: it runs the restart search and, of the answers
   that reach the goal, returns the one nearest `reference` (a free-turning
