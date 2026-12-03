@@ -100,6 +100,14 @@ impl<'a> PlatformProblem<'a> {
         goal_is_finite(&Goal::Pose(*pose)) && valid_margins(&self.rod_margins(pose))
     }
 
+    /// A full-pose goal fixes all six variables. On the configured
+    /// assembly branch, only that pose can reach the exact target.
+    fn target_candidate(&self) -> Option<Vec<f64>> {
+        let coordinates = self.coordinates(self.goal);
+        (self.mechanism_accepts(self.goal) && self.mechanism_accepts(&self.pose(&coordinates)))
+            .then(|| coordinates.to_vec())
+    }
+
     fn errors(&self, pose: &Isometry3<f64>) -> (Vector3<f64>, Vector3<f64>) {
         let translation = pose.translation.vector - self.goal.translation.vector;
         let rotation = (pose.rotation * self.goal.rotation.inverse()).scaled_axis();
@@ -162,6 +170,10 @@ impl Problem for PlatformProblem<'_> {
         }
         translation.norm() <= solver.position_tolerance
             && rotation.norm() <= solver.rotation_tolerance
+    }
+
+    fn target_is_valid(&self) -> bool {
+        goal_is_finite(&Goal::Pose(*self.goal))
     }
 
     fn margins(&self, x: &[f64]) -> DVector<f64> {
@@ -249,11 +261,11 @@ impl Problem for PlatformProblem<'_> {
     }
 
     fn search(&self, _stalled: &[f64]) -> Option<Vec<f64>> {
-        // A full-pose goal fixes all six variables. On the configured
-        // assembly branch, only that pose can reach the exact target.
-        let coordinates = self.coordinates(self.goal);
-        (self.mechanism_accepts(self.goal) && self.mechanism_accepts(&self.pose(&coordinates)))
-            .then(|| coordinates.to_vec())
+        self.target_candidate()
+    }
+
+    fn refresh_alternate(&self, _cached: Option<&[f64]>) -> Option<Vec<f64>> {
+        self.target_candidate()
     }
 
     fn encode_state(&self, x: &[f64]) -> Vec<f64> {

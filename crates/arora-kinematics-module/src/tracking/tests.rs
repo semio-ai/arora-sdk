@@ -734,6 +734,29 @@ fn a_fresh_solve_returns_the_solution_nearest_the_reference() {
     assert_eq!(seen, [true, true], "both solutions were nearest somewhere");
 }
 
+#[test]
+fn a_stalled_serial_search_prefers_an_alternate_within_declared_limits() {
+    struct PositiveElbow;
+
+    impl MarginSource<[f64]> for PositiveElbow {
+        fn values(&self, joints: &[f64]) -> DVector<f64> {
+            DVector::from_element(1, joints[1])
+        }
+    }
+
+    let arm = planar();
+    let goal = Goal::Position(Vector3::new(0.6, 0.3, 0.0));
+    let reference = [0.9, -1.5];
+    let nearest = solve_near(&arm, &goal, &reference);
+    assert!(nearest.reached);
+    assert!(nearest.joints[1] < 0.0);
+    let problem = SerialProblem::new(&arm, &goal, &reference).with_margins(&PositiveElbow);
+    let allowed = problem.search(&reference).unwrap();
+    assert!(problem.converged(&allowed));
+    assert!(problem.is_valid(&allowed));
+    assert!(allowed[1] > 0.0);
+}
+
 /// A point in the plane drawn toward a target and kept within the unit
 /// disc by a margin.
 struct Disc {
@@ -2191,4 +2214,22 @@ fn tracker_searches_once_per_stall_and_never_moves_to_the_alternate() {
     let answer = track_problem(&problem, &[0.0], &options, &mut stall).unwrap();
     assert_eq!(answer.status, TrackStatus::Blocked);
     assert_eq!(problem.searches.get(), 2);
+}
+
+#[test]
+fn generic_tracking_rejects_non_finite_targets() {
+    let arm = planar();
+    let goal = Goal::Orientation(UnitQuaternion::new_unchecked(nalgebra::Quaternion::new(
+        1.0,
+        f64::NAN,
+        0.0,
+        0.0,
+    )));
+    let problem = SerialProblem::new(&arm, &goal, &[0.0, 0.0]);
+    let options = Options::default();
+    let mut stall = Stall::default();
+    assert!(track_problem(&problem, problem.start(), &options, &mut stall).is_none());
+    let serial = track(&arm, &goal, problem.start(), &options);
+    assert_eq!(serial.joints, [0.0, 0.0]);
+    assert_eq!(serial.status, Status::NoProgress);
 }

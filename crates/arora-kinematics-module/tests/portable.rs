@@ -173,6 +173,12 @@ fn platform_tracking_distinguishes_declared_limits_from_mechanical_reach() {
     let blocked = blocked.expect("mechanically reachable target is blocked by its declaration");
     assert!((blocked.translation.x - limit.0).abs() < 1e-7);
 
+    let moved_goal = Translation3::new(0.0025, 0.0, 0.0) * origin;
+    let problem = PlatformProblem::new(&platform, &moved_goal, &blocked).with_margins(&limit);
+    let answer = track_problem(&problem, problem.start(), &options, &mut stall).unwrap();
+    assert_eq!(answer.status, TrackStatus::Blocked);
+    assert!(problem.converged(&answer.alternate.unwrap().variables));
+
     let mut previous = origin;
     let mut stall = Stall::default();
     for _ in 0..8 {

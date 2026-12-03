@@ -554,6 +554,12 @@ pub trait Problem {
     /// Whether `x` meets the goal within the problem's tolerances.
     fn converged(&self, x: &[f64]) -> bool;
 
+    /// Whether the target is well-formed. Override this when an invalid
+    /// target can have a finite residual.
+    fn target_is_valid(&self) -> bool {
+        true
+    }
+
     /// The enforced margins at `x`, in a fixed row order.
     fn margins(&self, _x: &[f64]) -> DVector<f64> {
         DVector::zeros(0)
@@ -589,6 +595,13 @@ pub trait Problem {
     /// declared margins so it can explain why the goal was blocked.
     fn search(&self, _stalled: &[f64]) -> Option<Vec<f64>> {
         None
+    }
+
+    /// Refresh an alternate during the same stall, without running a
+    /// fresh search. The default decodes the saved candidate. A mechanism
+    /// with a unique closed-form candidate can check its current target.
+    fn refresh_alternate(&self, cached: Option<&[f64]>) -> Option<Vec<f64>> {
+        self.decode_state(cached?)
     }
 
     /// Encode variables in the stable state representation.
@@ -702,7 +715,8 @@ pub fn track_problem<P: Problem + ?Sized>(
     stall: &mut Stall,
 ) -> Option<ProblemTracked> {
     let options = options.checked();
-    if !problem.is_valid(start)
+    if !problem.target_is_valid()
+        || !problem.is_valid(start)
         || !(0..problem.variables()).all(|i| {
             let cap = problem.cap(i, &options);
             cap.is_finite() && cap > 0.0
@@ -726,14 +740,16 @@ pub fn track_problem<P: Problem + ?Sized>(
             TrackStatus::Lagging
         }
         Status::NoProgress => {
-            if !stall.searched && options.iterations > 0 {
-                stall.alternate = problem.search(&variables).map(|x| problem.encode_state(&x));
+            let candidate = if stall.searched {
+                problem.refresh_alternate(stall.alternate.as_deref())
+            } else if options.iterations > 0 {
                 stall.searched = true;
-            }
-            alternate = stall
-                .alternate
-                .as_deref()
-                .and_then(|state| problem.decode_state(state))
+                problem.search(&variables)
+            } else {
+                None
+            };
+            stall.alternate = candidate.as_deref().map(|x| problem.encode_state(x));
+            alternate = candidate
                 .filter(|x| {
                     within_bounds(problem, x)
                         && problem.converged(x)
@@ -843,6 +859,10 @@ impl Problem for SerialProblem<'_> {
         kinematics::converged(self.chain, x, self.goal)
     }
 
+    fn target_is_valid(&self) -> bool {
+        goal_is_finite(self.goal)
+    }
+
     fn margins(&self, x: &[f64]) -> DVector<f64> {
         self.extra
             .map_or_else(|| DVector::zeros(0), |extra| extra.values(x))
@@ -865,12 +885,22 @@ impl Problem for SerialProblem<'_> {
         if !goal_is_finite(self.goal) || (0..self.variables()).all(|i| self.chain.is_held(i)) {
             return None;
         }
-        let solution = kinematics::solve_near(self.chain, self.goal, stalled);
-        if solution.reached {
+        let acceptable = |q: &[f64]| self.is_valid(q);
+        let solution = if self.extra.is_some() {
+            kinematics::solve_near_preferring(self.chain, self.goal, stalled, acceptable)
+        } else {
+            kinematics::solve_near(self.chain, self.goal, stalled)
+        };
+        if solution.reached && acceptable(&solution.joints) {
             return Some(solution.joints);
         }
-        let key = self.solve_key(stalled)?;
-        (within_bounds(self, &key.joints) && self.converged(&key.joints)).then_some(key.joints)
+        let key = self
+            .solve_key(stalled)
+            .filter(|key| within_bounds(self, &key.joints) && self.converged(&key.joints));
+        match key {
+            Some(key) if !solution.reached || acceptable(&key.joints) => Some(key.joints),
+            _ => solution.reached.then_some(solution.joints),
+        }
     }
 }
 
@@ -1066,38 +1096,67 @@ fn candidate<P: Problem + ?Sized>(
     let n = x.len();
     // Solve for the smallest correction in the same scaled coordinates as
     // the residual step. Convert it back before applying it to the state.
-    let along = |rows: &[usize], gradients: &DMatrix<f64>, b: DVector<f64>| {
-        let a = DMatrix::from_fn(rows.len(), n, |r, c| {
+    let scaled_rows = |rows: &[usize], gradients: &DMatrix<f64>| {
+        DMatrix::from_fn(rows.len(), n, |r, c| {
             if frozen[c] {
                 0.0
             } else {
                 gradients[(rows[r], c)] * region.unit[c]
             }
-        });
-        let gram = &a * a.transpose() + DMatrix::identity(a.nrows(), a.nrows()) * 1e-12;
-        let y = gram.lu().solve(&b)?;
+        })
+    };
+    let multipliers = |a: &DMatrix<f64>, b: &DVector<f64>| {
+        let gram = a * a.transpose() + DMatrix::identity(a.nrows(), a.nrows()) * 1e-12;
+        gram.lu().solve(b)
+    };
+    let correction = |a: &DMatrix<f64>, y: DVector<f64>| {
         let mut correction = a.transpose() * y;
         for (i, value) in correction.iter_mut().enumerate() {
             *value *= region.unit[i];
         }
-        Some(correction)
+        correction
     };
     if let Some((g, gradients)) = margins {
-        // A step may not cross a margin to first order: where the margin's
-        // linearization would end below zero (or, for one already negative,
-        // below where it is), the step loses just enough along the margins'
-        // gradients to end on it. For a margin at zero that is the part of
-        // the step that pushes into it.
-        let predicted = g + gradients * &dq;
-        let rows: Vec<usize> = (0..g.len())
-            .filter(|&k| predicted[k] < g[k].min(0.0))
-            .collect();
-        if !rows.is_empty() {
-            let push = DVector::from_iterator(
-                rows.len(),
-                rows.iter().map(|&k| predicted[k] - g[k].min(0.0)),
-            );
-            dq -= along(&rows, gradients, push)?;
+        // Project the proposal onto the linearized half-spaces. A negative
+        // multiplier means enforcing that row as an equality would pull
+        // toward it, rather than away from a violation. Release that row
+        // so intersecting margins do not pin a feasible direction.
+        let desired = dq.clone();
+        let threshold = g.map(|value| value.min(0.0));
+        let original = g + gradients * &desired;
+        let mut active = Vec::new();
+        for _ in 0..(2 * g.len() + 1) {
+            let predicted = g + gradients * &dq;
+            let next = (0..g.len())
+                .filter(|row| !active.contains(row) && predicted[*row] < threshold[*row])
+                .max_by(|&a, &b| {
+                    (threshold[a] - predicted[a]).total_cmp(&(threshold[b] - predicted[b]))
+                });
+            let Some(next) = next else {
+                break;
+            };
+            active.push(next);
+            loop {
+                if active.is_empty() {
+                    dq.clone_from(&desired);
+                    break;
+                }
+                let a = scaled_rows(&active, gradients);
+                let b = DVector::from_iterator(
+                    active.len(),
+                    active.iter().map(|&k| threshold[k] - original[k]),
+                );
+                let y = multipliers(&a, &b)?;
+                if let Some(drop) = (0..y.len())
+                    .filter(|&i| y[i] < -1e-12)
+                    .min_by(|&a, &b| y[a].total_cmp(&y[b]))
+                {
+                    active.remove(drop);
+                } else {
+                    dq = &desired + correction(&a, y);
+                    break;
+                }
+            }
         }
     }
     let mut reach: f64 = 1.0;
@@ -1134,10 +1193,9 @@ fn candidate<P: Problem + ?Sized>(
             );
             let gradients = problem.margin_gradients(&point, &rows);
             let selected: Vec<_> = (0..rows.len()).collect();
-            let correction = along(&selected, &gradients, short)?;
-            point = (0..n)
-                .map(|i| within(point[i] + correction[i], i))
-                .collect();
+            let a = scaled_rows(&selected, &gradients);
+            let delta = correction(&a, multipliers(&a, &short)?);
+            point = (0..n).map(|i| within(point[i] + delta[i], i)).collect();
         }
     }
     let capped =
