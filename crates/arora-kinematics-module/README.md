@@ -92,23 +92,29 @@ nothing ties one frame's answer to the next. `tracking` solves each frame
 from the previous answer instead:
 
 - `tracking::track(chain, goal, previous, options)` takes one bounded step:
-  a stay-near damped least-squares solve within the joint limits that moves
-  no joint more than `options.max_step` (0.1 rad by default) and runs at most
-  20 iterations. It never restarts. It returns the joints, the remaining
-  error and a `Status`: `OnTarget`, `Lagging` (held back by the cap, a limit
-  or a singular pose; the next call continues) or `NoProgress` (nothing
-  moved and the goal is unmet).
+  a damped least-squares solve from `previous`, within the joint limits,
+  that moves no revolute joint more than `options.max_step` (0.1 rad by
+  default) and no prismatic joint more than `options.max_slide` (1 cm), in
+  at most 20 iterations. When its answer lies further than that, the joints
+  move straight toward it as far as the caps allow. It never restarts. It
+  returns the joints, the remaining error and a `Status`: `OnTarget`,
+  `Lagging` (the error fell, but the cap, a limit or a singular pose held
+  it back; the next call continues) or `NoProgress` (the error did not
+  fall: out of reach or pinned by limits; the joints stay as they were).
 - `tracking::Continuation` walks a path of goals (`tracking::line`, or any
   function of a parameter from 0 to 1) on a grid fixed in the path's
-  parameter, at most 1 cm or 0.05 rad apart by default. The joints at a
-  parameter do not depend on the rate it is sampled at or on seeking.
+  parameter, with no grid step longer than 1 cm or 0.05 rad by default. The
+  joints at a parameter do not depend on the rate it is sampled at or on
+  seeking. A path with a goal that is not finite is refused.
 - `kinematics::solve_near(chain, goal, reference)` is the fresh solve for a
   key or a drag's release: it runs the restart search and, of the answers
-  that reach the goal, returns the one nearest `reference`.
+  that reach the goal, returns the one nearest `reference` (a free-turning
+  joint measured the shorter way round, 0.1 m of slide counted as 1 rad).
 
-All three are pure functions of their inputs. The tests pin the continuity
-these give on a UR5-like arm, a leg with a mimic joint and an eight-joint
-arm on a prismatic lift.
+All three are pure functions of their inputs: one answer bit for bit on one
+platform (native and `wasm32` math libraries can differ in the last bit).
+The tests pin the continuity these give on a UR5-like arm, a leg with a
+mimic joint and an eight-joint arm on a prismatic lift.
 
 ## Validation and external models
 
