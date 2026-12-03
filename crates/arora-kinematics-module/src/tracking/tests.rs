@@ -792,6 +792,11 @@ fn the_core_slides_along_a_margin_without_crossing_it() {
     );
 }
 
+/// The tip's weighted error at `joints`, squared: what the solve lowers.
+fn weighted_error(chain: &Chain, goal: &Goal, joints: &[f64]) -> f64 {
+    kinematics::error(chain, &fk(chain, joints), goal).norm_squared()
+}
+
 /// Calls of [`track`] toward a goal that stays put, each from the last.
 fn settle(chain: &Chain, goal: &Goal, start: &[f64], calls: usize) -> Vec<Tracked> {
     let mut previous = start.to_vec();
@@ -851,8 +856,8 @@ fn no_progress_means_out_of_reach_or_pinned() {
         Translation3::new(2.0, 0.5, 0.6),
         tip.rotation,
     ));
-    let calls = settle(&arm, &far, &start, 80);
-    let held = &calls[60..];
+    let calls = settle(&arm, &far, &start, 120);
+    let held = &calls[100..];
     assert!(
         held.iter().all(|t| t.status == Status::NoProgress),
         "{:?}",
@@ -948,12 +953,11 @@ fn a_chain_at_a_limit_slides_along_it() {
 }
 
 #[test]
-fn lagging_moves_straight() {
-    // Nearly half a turn round the base: a long catch-up, a cap at a time.
-    // No joint wanders off and back: together they travel at most a quarter
-    // further than they end up moving, and no joint more than half as far
-    // again as its own move plus half a radian (the first calls aim at an
-    // answer that 20 iterations have not settled yet).
+fn a_far_catch_up_descends_without_wandering() {
+    // Half a turn round the base, nearly: a long catch-up, a cap at a time.
+    // Every call lowers the error, no call moves a joint past its cap, the
+    // chain arrives, and its path in joint space is at most 2.2 times the
+    // straight distance (a descent bends the arm out and back on the way).
     let arm = ur5();
     let home = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
     let tip = fk(&arm, &home);
@@ -963,26 +967,27 @@ fn lagging_moves_straight() {
         turn * tip.rotation,
     ));
     let calls = settle(&arm, &goal, &home, 80);
-    let mut travel = [0.0; 6];
-    let mut previous = &home;
-    for t in &calls {
-        for (k, v) in travel.iter_mut().enumerate() {
-            *v += (t.joints[k] - previous[k]).abs();
-        }
-        assert!(largest_change(previous, &t.joints) <= 0.1 + 1e-12);
-        previous = &t.joints;
+    let arrived = calls.iter().position(|t| t.status == Status::OnTarget);
+    assert!(arrived.is_some_and(|k| k <= 45), "arrived at {arrived:?}");
+    let mut joints = vec![home.clone()];
+    joints.extend(calls.iter().map(|t| t.joints.clone()));
+    let distance = |a: &[f64], b: &[f64]| -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let mut error = weighted_error(&arm, &goal, &home);
+    for pair in joints.windows(2) {
+        assert!(largest_change(&pair[0], &pair[1]) <= 0.1 + 1e-12);
+        let next = weighted_error(&arm, &goal, &pair[1]);
+        assert!(next <= error, "the error rose from {error} to {next}");
+        error = next;
     }
-    let net: Vec<f64> = (0..6).map(|k| (previous[k] - home[k]).abs()).collect();
-    for k in 0..6 {
-        assert!(
-            travel[k] <= 1.5 * net[k] + 0.5,
-            "joint {k}: travelled {} for {}",
-            travel[k],
-            net[k]
-        );
-    }
-    let (all, straight) = (travel.iter().sum::<f64>(), net.iter().sum::<f64>());
-    assert!(all <= 1.25 * straight, "travelled {all} for {straight}");
+    let path: f64 = joints.windows(2).map(|w| distance(&w[0], &w[1])).sum();
+    let straight = distance(joints.last().unwrap(), &home);
+    assert!(path <= 2.2 * straight, "path {path} for {straight}");
 }
 
 #[test]
@@ -1013,9 +1018,10 @@ fn out_of_range_options_take_their_defaults() {
         max_step: -1.0,
         max_slide: f64::NAN,
         iterations: 20,
-        min_step: -5.0,
         position_spacing: 0.0,
         rotation_spacing: f64::NEG_INFINITY,
+        min_points: 0,
+        max_points: 0,
     };
     assert_eq!(
         track(&arm, &goal, &start, &wild),
@@ -1244,6 +1250,443 @@ fn tracking_handles_direction_goals_and_tiny_chains() {
         &Options::default(),
     );
     assert_eq!(away.status, Status::NoProgress);
+}
+
+/// Whether a steepest-descent step, held at the limits and cut to the
+/// per-call caps (or any halving of it), lowers the weighted error at
+/// `joints` by the step's own progress fraction.
+fn descent_lowers(chain: &Chain, goal: &Goal, joints: &[f64]) -> bool {
+    let options = Options::default();
+    let (tip, j) = kinematics::jacobian(chain, joints, goal);
+    let e = kinematics::error(chain, &tip, goal);
+    let here = e.norm_squared();
+    let cap = |i: usize| match kinematics::dof_kind(chain, i) {
+        JointKind::Revolute => options.max_step,
+        JointKind::Prismatic => options.max_slide,
+    };
+    // Downhill: along Jᵀe, weighed by each joint's cap.
+    let down = j.tr_mul(&e);
+    let d: Vec<f64> = (0..chain.dof())
+        .map(|i| {
+            let lim = &chain.joints[i];
+            let v = down[i] * cap(i) / options.max_step;
+            if (joints[i] <= lim.min && v < 0.0) || (joints[i] >= lim.max && v > 0.0) {
+                0.0
+            } else {
+                v
+            }
+        })
+        .collect();
+    let most = (0..d.len())
+        .map(|i| d[i].abs() / cap(i))
+        .fold(0.0, f64::max);
+    if most == 0.0 {
+        return false;
+    }
+    let mut length = 1.0 / most;
+    for _ in 0..40 {
+        let q: Vec<f64> = (0..d.len())
+            .map(|i| (joints[i] + d[i] * length).clamp(chain.joints[i].min, chain.joints[i].max))
+            .collect();
+        if weighted_error(chain, goal, &q) <= here * (1.0 - 1e-9) {
+            return true;
+        }
+        length *= 0.5;
+    }
+    false
+}
+
+/// Calls toward a static goal: the error never rises, and a call returns
+/// no progress only where no capped steepest-descent step lowers the error.
+fn assert_descends(chain: &Chain, goal: &Goal, calls: &[Tracked], start: &[f64]) {
+    let mut error = weighted_error(chain, goal, start);
+    let mut previous = start.to_vec();
+    for t in calls {
+        let next = weighted_error(chain, goal, &t.joints);
+        assert!(next <= error, "the error rose from {error} to {next}");
+        if t.status == Status::NoProgress {
+            assert!(
+                !descent_lowers(chain, goal, &previous),
+                "no progress at {previous:?}, where steepest descent lowers the error"
+            );
+        }
+        error = next;
+        previous = t.joints.clone();
+    }
+}
+
+#[test]
+fn a_reachable_goal_in_another_basin_is_still_approached() {
+    let arm = ur5();
+    let start = [-0.352, -0.784, -0.506, -0.655, -2.044, -0.485];
+    let goal = Goal::Pose(fk(&arm, &[0.682, -1.044, 2.089, -2.118, 1.854, -0.013]));
+    let calls = settle(&arm, &goal, &start, 200);
+    assert_descends(&arm, &goal, &calls, &start);
+    assert_ne!(calls[0].status, Status::NoProgress);
+    let last = calls.last().unwrap();
+    assert!(last.status == Status::OnTarget || !descent_lowers(&arm, &goal, &last.joints));
+}
+
+#[test]
+fn static_goals_from_far_starts_are_descended_to_the_end() {
+    let mut rng = Rng(53);
+    for (name, chain, kind) in chains() {
+        let mut arrived = 0;
+        for _ in 0..20 {
+            let start = random_joints(&chain, &mut rng);
+            let goal = goal_of(kind, &fk(&chain, &random_joints(&chain, &mut rng)));
+            let calls = settle(&chain, &goal, &start, 150);
+            assert_descends(&chain, &goal, &calls, &start);
+            let last = calls.last().unwrap();
+            if last.status == Status::OnTarget {
+                arrived += 1;
+            } else {
+                assert!(
+                    !descent_lowers(&chain, &goal, &last.joints),
+                    "{name}: stopped at {last:?} where descent lowers the error"
+                );
+            }
+        }
+        eprintln!("{name}: {arrived} of 20 far static goals reached");
+    }
+}
+
+#[test]
+fn tracking_leaves_a_nearly_stretched_start() {
+    let arm = planar();
+    for (start, x) in [
+        ([0.0, 1e-9], 0.899),
+        ([0.0, -1e-9], 0.899),
+        ([0.0, 1e-12], 0.5),
+    ] {
+        let goal = Goal::Position(Vector3::new(x, 0.0, 0.0));
+        let calls = settle(&arm, &goal, &start, 30);
+        assert_eq!(
+            calls.last().unwrap().status,
+            Status::OnTarget,
+            "from {start:?}"
+        );
+        assert_descends(&arm, &goal, &calls, &start);
+    }
+}
+
+#[test]
+fn the_escape_takes_whichever_way_the_limits_allow() {
+    // Stretched, with the elbow able to bend one way only: each sign of the
+    // curvature direction is the only one that leaves.
+    for (min, max) in [(0.0, PI), (-PI, 0.0)] {
+        let mut arm = planar();
+        arm.joints[1].min = min;
+        arm.joints[1].max = max;
+        let goal = Goal::Position(Vector3::new(0.899, 0.0, 0.0));
+        let calls = settle(&arm, &goal, &[0.0, 0.0], 30);
+        assert_eq!(
+            calls.last().unwrap().status,
+            Status::OnTarget,
+            "elbow in [{min}, {max}]"
+        );
+    }
+}
+
+/// The plane outside the unit disc: an obstacle a point must go round.
+struct Obstacle {
+    target: [f64; 2],
+}
+
+impl Problem for Obstacle {
+    fn variables(&self) -> usize {
+        2
+    }
+
+    fn bounds(&self, _: usize) -> (f64, f64) {
+        (-10.0, 10.0)
+    }
+
+    fn cap(&self, _: usize, options: &Options) -> f64 {
+        options.max_step
+    }
+
+    fn residual(&self, x: &[f64]) -> DVector<f64> {
+        DVector::from_column_slice(&[x[0] - self.target[0], x[1] - self.target[1]])
+    }
+
+    fn linearize(&self, x: &[f64]) -> (DVector<f64>, DMatrix<f64>) {
+        (self.residual(x), DMatrix::identity(2, 2))
+    }
+
+    fn converged(&self, x: &[f64]) -> bool {
+        self.residual(x).norm() < 1e-9
+    }
+
+    fn margins(&self, x: &[f64]) -> Option<Margins> {
+        Some((
+            DVector::from_element(1, x[0] * x[0] + x[1] * x[1] - 1.0),
+            DMatrix::from_row_slice(1, 2, &[2.0 * x[0], 2.0 * x[1]]),
+        ))
+    }
+}
+
+#[test]
+fn the_core_slides_round_an_obstacle() {
+    // On top of the disc, drawn to a point beyond its far side: the straight
+    // way is blocked, so it slides round the edge, never inside, and then
+    // on to the point.
+    let obstacle = Obstacle {
+        target: [0.3, -2.0],
+    };
+    let options = Options::default();
+    let mut x = vec![0.0, 1.0];
+    let mut error = obstacle.residual(&x).norm();
+    for k in 0..80 {
+        let (next, status, _) = step(&obstacle, &x, &options);
+        if k == 0 {
+            assert_eq!(status, Status::Lagging);
+        }
+        assert!(largest_change(&x, &next) <= options.max_step + 1e-12);
+        assert!(
+            next[0] * next[0] + next[1] * next[1] - 1.0 >= 0.0,
+            "{next:?}"
+        );
+        let e = obstacle.residual(&next).norm();
+        assert!(e <= error);
+        (x, error) = (next, e);
+    }
+    assert!(largest_change(&x, &obstacle.target) < 1e-6, "{x:?}");
+}
+
+#[test]
+fn a_redundant_arm_keeps_its_posture_over_repeated_loops() {
+    // Out 10 cm and back, five times over: each cycle returns the joints to
+    // within 0.01 rad of where it began.
+    let arm = long_arm();
+    let mut rng = Rng(61);
+    let start = random_joints(&arm, &mut rng);
+    let tip = fk(&arm, &start);
+    let at = |s: f64| {
+        let mut p = tip;
+        p.translation.vector += Vector3::new(0.1, 0.05, -0.03) * s;
+        Goal::Pose(p)
+    };
+    let cycle: Vec<Goal> = (0..=30)
+        .map(|i| at(i as f64 / 30.0))
+        .chain((0..=30).rev().map(|i| at(i as f64 / 30.0)))
+        .collect();
+    let mut q = start.clone();
+    for k in 0..5 {
+        let frames = follow(&arm, &cycle, &q);
+        let end = &frames.last().unwrap().joints;
+        assert!(
+            largest_change(end, &q) < 0.01,
+            "cycle {k}: moved {}",
+            largest_change(end, &q)
+        );
+        q = end.clone();
+    }
+}
+
+#[test]
+fn checkpoints_agree_with_a_fresh_walk_on_a_reachable_path() {
+    let arm = ur5();
+    let start = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
+    let tip = fk(&arm, &start);
+    let to = Isometry3::from_parts(
+        Translation3::from(tip.translation.vector + Vector3::new(-0.15, 0.2, 0.1)),
+        UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 0.6) * tip.rotation,
+    );
+    let options = Options {
+        position_spacing: 0.001,
+        ..Options::default()
+    };
+    let path = || line(&Goal::Pose(tip), &Goal::Pose(to)).unwrap();
+    let mut seeking = Continuation::new(&arm, path(), &start, options).unwrap();
+    assert!(
+        seeking.points() > 4 * CHECKPOINT,
+        "{} points",
+        seeking.points()
+    );
+    let mut rng = Rng(71);
+    for _ in 0..45 {
+        let s = rng.next();
+        let mut fresh = Continuation::new(&arm, path(), &start, options).unwrap();
+        assert_eq!(seeking.at(&arm, s), fresh.at(&arm, s), "at {s}");
+    }
+}
+
+#[test]
+fn a_fresh_solve_weighs_slide_against_turn() {
+    // A slide along x carrying a 0.5 m link that turns about z: two answers
+    // for a point, one turning 0.74 rad, one sliding 0.36 m and not turning.
+    // Counting 0.1 m of slide as a radian, the turn is nearer.
+    let arm = chain(
+        vec![dof("slide", -1.0, 1.0, 0.0), dof("turn", -PI, PI, 0.0)],
+        vec![
+            moving(0, JointKind::Prismatic, X, 1.0),
+            revolute(1, Z),
+            fixed([0.5, 0.0, 0.0], 0.0),
+        ],
+    );
+    let goal = Goal::Position(Vector3::new(0.5 * 1.2f64.cos(), 0.5 * 1.2f64.sin(), 0.0));
+    let s = solve_near(&arm, &goal, &[0.0, PI - 1.2]);
+    assert!(s.reached);
+    assert!(
+        s.joints[0].abs() < 1e-4 && (s.joints[1] - 1.2).abs() < 1e-4,
+        "{:?}",
+        s.joints
+    );
+}
+
+#[test]
+fn a_fresh_solve_compares_free_joints_a_turn_apart() {
+    // Two free-turning joints. The reference is a turn round from where the
+    // seeds look; the nearest answer is a seed's, moved by a turn.
+    let arm = chain(
+        vec![
+            dof("shoulder", f64::NEG_INFINITY, f64::INFINITY, 0.0),
+            dof("elbow", f64::NEG_INFINITY, f64::INFINITY, 0.0),
+        ],
+        vec![
+            revolute(0, Z),
+            fixed([0.5, 0.0, 0.0], 0.0),
+            revolute(1, Z),
+            fixed([0.4, 0.0, 0.0], 0.0),
+        ],
+    );
+    let (x, y) = (0.6, 0.5);
+    let goal = Goal::Position(Vector3::new(x, y, 0.0));
+    let cos = (x * x + y * y - 0.25 - 0.16) / (2.0 * 0.5 * 0.4);
+    let branch = |e: f64| [y.atan2(x) - (0.4 * e.sin()).atan2(0.5 + 0.4 * e.cos()), e];
+    let (up, down) = (branch(cos.acos()), branch(-cos.acos()));
+    let turn = 2.0 * PI;
+    // Near the elbow-down answer, a turn round, with the elbow barely bent
+    // the other way.
+    let reference = [down[0] + turn, 0.05];
+    let distance = |a: &[f64; 2]| (a[0] + turn - reference[0]).hypot(a[1] - reference[1]);
+    assert!(distance(&down) < distance(&up));
+    let s = solve_near(&arm, &goal, &reference);
+    assert!(s.reached);
+    assert!(
+        (s.joints[0] - (down[0] + turn)).abs() < 1e-4 && (s.joints[1] - down[1]).abs() < 1e-4,
+        "{:?} not {:?}",
+        s.joints,
+        [down[0] + turn, down[1]]
+    );
+}
+
+#[test]
+fn a_chain_left_behind_catches_up_on_the_grid() {
+    // Out of reach and back: the toe's goal goes 40 cm past reach and
+    // returns by s = 0.75. With 60 grid points over the path the leg is on
+    // target again within 6 grid points of the goal's return.
+    let arm = leg();
+    let start = arm.defaults();
+    let home = fk(&arm, &start).translation.vector;
+    let out = Vector3::new(0.0, 0.0, -0.4);
+    let path =
+        move |s: f64| Goal::Position(home + out * (1.0 - ((s - 0.375) / 0.375).abs()).max(0.0));
+    let options = Options {
+        min_points: 60,
+        ..Options::default()
+    };
+    let mut c = Continuation::new(&arm, path, &start, options).unwrap();
+    let n = c.points();
+    let back = (0.75 * n as f64).ceil() as usize;
+    for k in back + 6..=n {
+        assert_eq!(
+            c.at(&arm, k as f64 / n as f64).status,
+            Status::OnTarget,
+            "at {k} of {n}"
+        );
+    }
+}
+
+#[test]
+fn a_jump_takes_one_grid_step_and_is_caught_up() {
+    let arm = leg();
+    let start = arm.defaults();
+    let home = fk(&arm, &start).translation.vector;
+    let jumped = move |s: f64| {
+        Goal::Position(if s < 0.5 {
+            home
+        } else {
+            home + Vector3::new(0.08, 0.0, 0.05)
+        })
+    };
+    let options = Options {
+        min_points: 60,
+        ..Options::default()
+    };
+    let mut c = Continuation::new(&arm, jumped, &start, options).unwrap();
+    assert!(c.points() <= 128, "{} points", c.points());
+    assert_eq!(c.at(&arm, 1.0).status, Status::OnTarget);
+    // A path that needs more points than allowed is refused.
+    let long = move |s: f64| Goal::Position(home + Vector3::new(1.0, 0.0, 0.0) * s);
+    let few = Options {
+        max_points: 50,
+        ..Options::default()
+    };
+    assert!(Continuation::new(&arm, long, &start, few).is_none());
+}
+
+/// The plane outside a thin ellipse, 2 m wide and 4 cm thick, centred on
+/// the origin: a wall a point must go round, never through.
+struct Wall {
+    target: [f64; 2],
+}
+
+impl Problem for Wall {
+    fn variables(&self) -> usize {
+        2
+    }
+
+    fn bounds(&self, _: usize) -> (f64, f64) {
+        (-10.0, 10.0)
+    }
+
+    fn cap(&self, _: usize, options: &Options) -> f64 {
+        options.max_step
+    }
+
+    fn residual(&self, x: &[f64]) -> DVector<f64> {
+        DVector::from_column_slice(&[x[0] - self.target[0], x[1] - self.target[1]])
+    }
+
+    fn linearize(&self, x: &[f64]) -> (DVector<f64>, DMatrix<f64>) {
+        (self.residual(x), DMatrix::identity(2, 2))
+    }
+
+    fn converged(&self, x: &[f64]) -> bool {
+        self.residual(x).norm() < 1e-9
+    }
+
+    fn margins(&self, x: &[f64]) -> Option<Margins> {
+        let b = 0.02;
+        Some((
+            DVector::from_element(1, x[0] * x[0] + (x[1] / b).powi(2) - 1.0),
+            DMatrix::from_row_slice(1, 2, &[2.0 * x[0], 2.0 * x[1] / (b * b)]),
+        ))
+    }
+}
+
+#[test]
+fn the_core_does_not_tunnel_through_a_thin_wall() {
+    // On top of the wall, drawn to a point below it: a step straight down
+    // would land clear of the wall on its far side. The step loses the part
+    // that pushes into the wall, so the point slides along the top instead
+    // and only ever passes below the wall's line beyond its end.
+    let wall = Wall {
+        target: [0.3, -0.5],
+    };
+    let options = Options::default();
+    let mut x = vec![0.0, 0.02];
+    for _ in 0..200 {
+        let (next, _, _) = step(&wall, &x, &options);
+        assert!(
+            next[1] >= 0.0 || next[0].abs() >= 1.0,
+            "went through the wall to {next:?}"
+        );
+        x = next;
+    }
+    assert!(x[0].abs() >= 1.0 || x[1] >= 0.0);
 }
 
 /// Native time per tracking call on each chain, in reach and out of reach.

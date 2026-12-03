@@ -1,10 +1,10 @@
 //! Inverse kinematics that follows a moving target continuously.
 //!
 //! [`track`] takes one bounded step from the previous answer toward a goal:
-//! a damped least-squares solve within the joint limits that moves no
-//! revolute joint further than [`Options::max_step`] and no prismatic joint
-//! further than [`Options::max_slide`], in at most [`Options::iterations`]
-//! iterations. It never restarts and draws no seeds, so a small move of the
+//! damped least-squares iterations within the joint limits, each accepted
+//! only if it lowers the error, that together move no revolute joint
+//! further than [`Options::max_step`] and no prismatic joint further than
+//! [`Options::max_slide`], in at most [`Options::iterations`] iterations. It never restarts and draws no seeds, so a small move of the
 //! goal is a small move of the joints wherever a nearby solution exists;
 //! where none does (out of reach, at a limit, through a singular pose) the
 //! joints lag behind the goal by at most the cap a call and say so
@@ -43,15 +43,20 @@ pub struct Options {
     /// The most damped least-squares iterations one call runs; the next call
     /// continues where it stopped.
     pub iterations: usize,
-    /// An iteration that moves no joint by more than this ends the call
-    /// (non-negative).
-    pub min_step: f64,
     /// The most a [`Continuation`]'s goal moves, in metres, between two
     /// points of its grid (positive).
     pub position_spacing: f64,
     /// The most a [`Continuation`]'s goal turns, in radians, between two
     /// points of its grid (positive).
     pub rotation_spacing: f64,
+    /// The fewest grid points a [`Continuation`] lays over its path, however
+    /// little the goal moves. A chain that has fallen behind catches up by
+    /// at most one cap per grid point, so a caller that plays the path over
+    /// a duration passes the duration times its frame rate.
+    pub min_points: usize,
+    /// The most grid points a [`Continuation`] may lay; a path that needs
+    /// more is refused.
+    pub max_points: usize,
 }
 
 impl Default for Options {
@@ -60,9 +65,10 @@ impl Default for Options {
             max_step: 0.1,
             max_slide: 0.01,
             iterations: 20,
-            min_step: 1e-6,
             position_spacing: 0.01,
             rotation_spacing: 0.05,
+            min_points: 1,
+            max_points: 10_000,
         }
     }
 }
@@ -73,20 +79,18 @@ impl Options {
     fn checked(&self) -> Options {
         let d = Options::default();
         let positive = |v: f64, default: f64| if v.is_finite() && v > 0.0 { v } else { default };
-        let non_negative = |v: f64, default: f64| {
-            if v.is_finite() && v >= 0.0 {
-                v
-            } else {
-                default
-            }
-        };
         Options {
             max_step: positive(self.max_step, d.max_step),
             max_slide: positive(self.max_slide, d.max_slide),
             iterations: self.iterations,
-            min_step: non_negative(self.min_step, d.min_step),
             position_spacing: positive(self.position_spacing, d.position_spacing),
             rotation_spacing: positive(self.rotation_spacing, d.rotation_spacing),
+            min_points: self.min_points.max(1),
+            max_points: if self.max_points == 0 {
+                d.max_points
+            } else {
+                self.max_points
+            },
         }
     }
 }
@@ -97,16 +101,16 @@ impl Options {
 pub enum Status {
     /// Within the chain's tolerances.
     OnTarget,
-    /// Not within tolerance, and the call brought the error down (by at
-    /// least a thousandth of its square): it was held back by the per-call
-    /// cap, the iteration budget, a joint limit or a singular pose, and the
-    /// next call continues toward the goal.
+    /// Not within tolerance, and the call lowered the error (each move it
+    /// took lowered the error squared by at least a millionth). The per-call
+    /// cap, the iteration budget, a limit or a singular pose held it back;
+    /// the next call continues.
     Lagging,
-    /// Not within tolerance, and the call did not bring the error down: from
-    /// here no small move brings the tip nearer (the goal is out of reach,
-    /// or limits pin the joints), or the goal is not finite. The joints stay
-    /// where they are or barely move. A caller that wants an answer
-    /// elsewhere asks for one with [`kinematics::solve_near`].
+    /// Not within tolerance, and no move the call could take lowered the
+    /// error: the goal is out of reach from here, limits pin the joints, or
+    /// the goal is not finite. The joints are returned exactly as they came.
+    /// A caller that wants an answer elsewhere asks for one with
+    /// [`kinematics::solve_near`].
     NoProgress,
 }
 
@@ -131,26 +135,22 @@ pub struct Tracked {
 /// first: a missing or non-finite joint takes its default, every joint is
 /// clamped to its limits). A held joint stays where `previous` has it.
 ///
-/// Each iteration is a damped least-squares step on the tip's weighted
-/// error squared, with every joint within its limits. It starts from
-/// `previous` and takes the least motion that serves (a minimum-norm step,
-/// where a prismatic joint's cap counts as a revolute one's), so of nearly
-/// equal answers it stays near the one it had; it adds no pull toward
-/// `previous` that could hold the tip off a goal it can reach. A
-/// joint at a limit that the step would push past drops out of the
-/// iteration and the others take up the motion, so the chain slides along
-/// the limit. The iterations themselves are not capped. When the call's answer lies further from `previous` than the
-/// caps ([`Options::max_step`], [`Options::max_slide`]), the joints move
-/// along the straight line toward it as far as the first cap allows: a
-/// chain far from its goal moves straight toward the answer, a cap at a
-/// time, and the next call aims at the same answer again. Where the
-/// error's gradient vanishes short of the goal (a stretched, singular
-/// pose), a step along the direction of the error's most negative
-/// curvature lets the descent leave it. A call that would lower the error
-/// squared by less than a thousandth returns `previous` unchanged. The call stops at the chain's
-/// tolerances, when an iteration moves no joint more than
-/// [`Options::min_step`], at the cap, or after [`Options::iterations`]
-/// iterations. A goal that is not finite moves nothing.
+/// The call runs damped least-squares iterations on the tip's weighted
+/// error, in joint units where a prismatic joint's cap counts as a revolute
+/// one's. A joint at a limit that a step would push past is held for that
+/// iteration, so the others slide the chain along the limit. A step is
+/// accepted only if it lowers the error squared, by at least a millionth
+/// and by at least a quarter of what its linear model predicts; otherwise
+/// the damping rises, turning it toward a shorter
+/// steepest-descent step, and it is tried again. When a step would take a
+/// joint further from `previous` than its cap ([`Options::max_step`],
+/// [`Options::max_slide`]), the step is shortened along its own direction
+/// to reach the cap, and the call ends there. When no step lowers the
+/// error short of the goal (a saddle, such as a stretched chain asked to
+/// bend), one step along the error's most negative curvature is tried
+/// under the same rules. The call ends at the chain's tolerances, at a cap,
+/// when no step is accepted, or after [`Options::iterations`] iterations.
+/// A goal that is not finite moves nothing.
 pub fn track(chain: &Chain, goal: &Goal, previous: &[f64], options: &Options) -> Tracked {
     let start = chain.sanitize(previous);
     let (joints, status, iterations) = if goal_is_finite(goal) {
@@ -237,23 +237,28 @@ fn goal_distance(a: &Goal, b: &Goal) -> (f64, f64) {
 
 /// How many equal parts a [`Continuation`] first measures its path in.
 const MEASURE: usize = 64;
-/// The most grid points a [`Continuation`] lays on one path.
-const MOST_POINTS: usize = 100_000;
 /// Every this many grid points a [`Continuation`] keeps the joints, so a
 /// seek back walks at most this many points again.
 const CHECKPOINT: usize = 64;
+/// How many halvings a too-long grid step must survive, still too long, to
+/// count as a jump in the path rather than fast motion.
+const JUMP_DEPTH: usize = 48;
 
 /// A chain following a path of goals from joints that meet its start.
 ///
 /// The path is a function of a parameter from 0 to 1. The continuation lays
-/// a grid of equal parameter steps over it, fine enough that the goal moves
-/// at most [`Options::position_spacing`] and turns at most
-/// [`Options::rotation_spacing`] between any two neighbouring grid points
-/// (up to 100,000 points), and solves each grid point with one [`track`]
-/// call from the one before. The joints at a parameter are one more call
-/// from the grid point at or before it. The grid depends on the path alone,
-/// so the joints at a parameter do not depend on which parameters were asked
-/// for before: sampling at any rate, or seeking, gives the same answer. The
+/// a grid of equal parameter steps over it: at least
+/// [`Options::min_points`], and fine enough that the goal moves at most
+/// [`Options::position_spacing`] and turns at most
+/// [`Options::rotation_spacing`] between neighbouring grid points, except
+/// across a jump (a step that stays too long however finely it is halved),
+/// which takes one grid step. Each grid point is solved with one [`track`]
+/// call from the one before, so a chain that falls behind (out of reach, or
+/// after a jump) catches up by up to a cap per grid point. The joints at a
+/// parameter are one more call from the grid point at or before it. The
+/// grid depends on the path and the options alone, so the joints at a
+/// parameter do not depend on which parameters were asked for before:
+/// sampling at any rate, or seeking, gives the same answer. The
 /// continuation walks on from the last grid point it reached, and keeps the
 /// joints at every 64th grid point, from which a seek back walks again.
 pub struct Continuation<F> {
@@ -270,7 +275,8 @@ pub struct Continuation<F> {
 impl<F: Fn(f64) -> Goal> Continuation<F> {
     /// A continuation of `chain` along `path` from `start`, the joints at the
     /// path's parameter 0. `None` when a goal sampled to lay the grid is not
-    /// finite.
+    /// finite, or when the grid would need more than
+    /// [`Options::max_points`] points.
     pub fn new(chain: &Chain, path: F, start: &[f64], options: Options) -> Option<Self> {
         let options = options.checked();
         let points = grid(&path, &options)?;
@@ -292,8 +298,7 @@ impl<F: Fn(f64) -> Goal> Continuation<F> {
 
     /// The joints at path parameter `s`, clamped to `[0, 1]` (a non-finite
     /// `s` is 0). Where the path's goal is not finite, the joints stay at
-    /// the grid point before it and the status is
-    /// [`Status::NoProgress`].
+    /// the grid point before it and the status is [`Status::NoProgress`].
     pub fn at(&mut self, chain: &Chain, s: f64) -> Tracked {
         let s = if s.is_finite() {
             s.clamp(0.0, 1.0)
@@ -326,45 +331,71 @@ impl<F: Fn(f64) -> Goal> Continuation<F> {
     }
 }
 
-/// The number of grid steps that keep every step of `path`'s goal within
-/// the spacings, or `None` when a sampled goal is not finite. It measures
+/// The number of grid steps for `path`: at least [`Options::min_points`],
+/// with every step that is not a jump within the spacings. It measures
 /// [`MEASURE`] equal parts, sizes the grid by the fastest, then checks every
-/// step of that grid and refines it until none is too long.
+/// step of that grid and refines it until none but jumps is too long.
+/// `None` when a sampled goal is not finite or the grid would need more
+/// than [`Options::max_points`].
 fn grid<F: Fn(f64) -> Goal>(path: &F, options: &Options) -> Option<usize> {
-    // The most any of `parts` equal steps moves, as a fraction of the
-    // spacings; `None` on a goal that is not finite.
-    let longest = |parts: usize| -> Option<f64> {
-        let mut last = path(0.0);
-        if !goal_is_finite(&last) {
-            return None;
-        }
-        let mut most: f64 = 0.0;
-        for k in 1..=parts {
-            let next = path(k as f64 / parts as f64);
-            if !goal_is_finite(&next) {
-                return None;
+    let goal = |s: f64| Some(path(s)).filter(goal_is_finite);
+    // How long a step is, in spacings.
+    let size = |a: &Goal, b: &Goal| {
+        let (p, r) = goal_distance(a, b);
+        (p / options.position_spacing).max(r / options.rotation_spacing)
+    };
+    // Whether the step from `a` to `b` stays too long however finely it is
+    // halved, following its longer half.
+    let jump = |mut a: f64, mut b: f64| -> Option<bool> {
+        let (mut ga, mut gb) = (goal(a)?, goal(b)?);
+        for _ in 0..JUMP_DEPTH {
+            if size(&ga, &gb) <= 1.0 {
+                return Some(false);
             }
-            let (p, r) = goal_distance(&last, &next);
-            most = most
-                .max(p / options.position_spacing)
-                .max(r / options.rotation_spacing);
+            let m = 0.5 * (a + b);
+            let gm = goal(m)?;
+            if size(&ga, &gm) >= size(&gm, &gb) {
+                (b, gb) = (m, gm);
+            } else {
+                (a, ga) = (m, gm);
+            }
+        }
+        Some(true)
+    };
+    // The longest step that is not a jump, in spacings, over `n` steps.
+    let longest = |n: usize| -> Option<f64> {
+        let mut last = goal(0.0)?;
+        let mut most: f64 = 0.0;
+        for k in 1..=n {
+            let next = goal(k as f64 / n as f64)?;
+            let length = size(&last, &next);
+            if length > most
+                && !(length > 1.0 && jump((k - 1) as f64 / n as f64, k as f64 / n as f64)?)
+            {
+                most = length;
+            }
             last = next;
         }
         Some(most)
     };
-    let sized = |parts: usize, ratio: f64| -> usize {
-        ((parts as f64 * ratio).ceil().min(MOST_POINTS as f64) as usize).max(1)
+    let sized = |n: usize, ratio: f64| -> Option<usize> {
+        let wanted = (n as f64 * ratio).ceil();
+        (wanted <= options.max_points as f64).then_some(wanted as usize)
     };
-    let mut points = sized(MEASURE, longest(MEASURE)?);
+    let mut n = sized(MEASURE, longest(MEASURE)?)?
+        .max(options.min_points)
+        .max(1);
     for _ in 0..8 {
-        let ratio = longest(points)?;
-        if ratio <= 1.0 || points == MOST_POINTS {
-            return Some(points);
+        if n > options.max_points {
+            return None;
         }
-        points = sized(points, ratio).max(points + 1);
+        let ratio = longest(n)?;
+        if ratio <= 1.0 {
+            return Some(n);
+        }
+        n = sized(n, ratio)?.max(n + 1);
     }
-    longest(points)?;
-    Some(points)
+    None
 }
 
 /// Margins' values and their gradients, one row per margin.
@@ -439,12 +470,31 @@ impl Problem for SerialProblem<'_> {
     }
 }
 
-/// The error's gradient, relative to the error and the Jacobian's size,
-/// under which it counts as vanished and [`escape`] probes the joints.
-const VANISHING: f64 = 1e-8;
-/// The least fall in the error squared, as a fraction of where the call
-/// started, for a call to count as progress.
-const PROGRESS: f64 = 1e-3;
+/// The least fall in the error squared, as a fraction of where it was, for
+/// a move to be accepted.
+const PROGRESS: f64 = 1e-9;
+/// The least share of the decrease its linear model predicts that a damped
+/// step must achieve to be accepted.
+const AGREEMENT: f64 = 0.25;
+/// How many times an iteration raises its damping to bring a step that
+/// overshoots the caps within reach of them.
+const FIT: usize = 6;
+/// How many dampings one iteration tries before it counts as stalled.
+const TRIALS: usize = 12;
+/// How many Newton steps bring a step that ends outside a margin back in.
+const RESTORE_STEPS: usize = 4;
+/// How far inside a margin a restored step aims, in the margin's own
+/// units, so rounding does not leave it just outside.
+const HAIR: f64 = 1e-12;
+
+/// Where a call may go: the bounds, and the per-call cap box around its
+/// start.
+struct Region {
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+    start: Vec<f64>,
+    caps: Vec<f64>,
+}
 
 /// The tracking step over any [`Problem`] (see [`track`] for what it does).
 /// Returns the variables, the status and the iterations run.
@@ -468,16 +518,23 @@ pub(crate) fn step<P: Problem>(
     // one, so a metre of slide and a radian of turn weigh what their caps
     // say they are worth.
     let unit: Vec<f64> = caps.iter().map(|c| c / options.max_step).collect();
+    let region = Region {
+        lo,
+        hi,
+        start: x0.clone(),
+        caps,
+    };
     let squared = |x: &[f64]| problem.residual(x).norm_squared();
     let start_error = squared(&x0);
     let mut x = x0.clone();
-    let mut margins = problem.margins(&x);
+    let mut e = start_error;
     let mut lambda = 1e-3;
     let mut iterations = 0;
-    while iterations < options.iterations && !problem.converged(&x) {
+    let mut escaped = false;
+    while iterations < options.iterations {
         iterations += 1;
+        let margins = problem.margins(&x);
         let (r, mut j) = problem.linearize(&x);
-        let c = squared(&x);
         for (i, mut column) in j.column_iter_mut().enumerate() {
             column *= unit[i];
         }
@@ -486,141 +543,210 @@ pub(crate) fn step<P: Problem>(
         let gradient = j.tr_mul(&r);
         let frozen: Vec<bool> = (0..n)
             .map(|i| {
-                lo[i] >= hi[i]
-                    || (x[i] <= lo[i] + 1e-12 && gradient[i] > 0.0)
-                    || (x[i] >= hi[i] - 1e-12 && gradient[i] < 0.0)
+                region.lo[i] >= region.hi[i]
+                    || (x[i] <= region.lo[i] + 1e-12 && gradient[i] > 0.0)
+                    || (x[i] >= region.hi[i] - 1e-12 && gradient[i] < 0.0)
             })
             .collect();
         for (i, _) in frozen.iter().enumerate().filter(|(_, f)| **f) {
             j.column_mut(i).fill(0.0);
         }
-        // Where the gradient vanishes short of the goal the descent cannot
-        // leave by itself.
         let rhs = -j.tr_mul(&r);
-        let stalled = rhs.norm() <= VANISHING * r.norm() * j.norm().max(1.0);
         let jtj = j.tr_mul(&j);
-        let mut moved = None;
-        if rhs.amax() > 0.0 {
-            for _ in 0..8 {
-                let damped = &jtj + DMatrix::identity(n, n) * (lambda * lambda);
-                let Some(mut dq) = damped.cholesky().map(|c| c.solve(&rhs)) else {
+        let lowers = |candidate: &[f64]| {
+            let after = squared(candidate);
+            (after <= e * (1.0 - PROGRESS)).then_some(after)
+        };
+        let mut accepted = None;
+        let mut fitted = 0;
+        for _ in 0..TRIALS {
+            let damped = &jtj + DMatrix::identity(n, n) * (lambda * lambda);
+            if let Some(dz) = damped.cholesky().map(|c| c.solve(&rhs)) {
+                let dq = DVector::from_iterator(
+                    n,
+                    (0..n).map(|i| if frozen[i] { 0.0 } else { dz[i] * unit[i] }),
+                );
+                // A step far beyond the room left under the caps is damped
+                // until it roughly fits, so the cap acts as a trust region
+                // rather than cutting a step aimed far away.
+                if fitted < FIT && overshoot(&x, &dq, &region) > 2.0 {
+                    fitted += 1;
                     lambda *= 4.0;
                     continue;
-                };
-                for i in 0..n {
-                    dq[i] = if frozen[i] { 0.0 } else { dq[i] * unit[i] };
                 }
-                let candidate = match &margins {
-                    Some(at) => within_margins(problem, &x, dq, at, &frozen, &lo, &hi),
-                    None => Some((clamp(&x, &dq, &lo, &hi), None)),
-                };
-                let Some((candidate, candidate_margins)) = candidate else {
-                    lambda *= 4.0;
-                    continue;
-                };
-                if squared(&candidate) < c {
-                    moved = Some(largest_change(&candidate, &x));
-                    x = candidate;
-                    margins = candidate_margins;
-                    lambda = (lambda / 3.0).max(1e-6);
-                    break;
+                if let Some((candidate, capped)) =
+                    candidate(problem, &x, dq, &margins, &frozen, &region)
+                {
+                    // What the linear model expects the move to gain: a move
+                    // that gains much less than that left the region where
+                    // the model holds, and a more damped step is tried.
+                    let moved =
+                        DVector::from_iterator(n, (0..n).map(|i| (candidate[i] - x[i]) / unit[i]));
+                    let expected = e - (&r + &j * moved).norm_squared();
+                    if let Some(after) =
+                        lowers(&candidate).filter(|after| e - after >= AGREEMENT * expected)
+                    {
+                        accepted = Some((candidate, after, capped));
+                        lambda = (lambda / 3.0).max(1e-6);
+                        break;
+                    }
                 }
-                lambda *= 4.0;
             }
+            lambda *= 4.0;
         }
-        match moved {
-            Some(step) if step > options.min_step => {}
-            Some(_) => break,
-            None if !stalled => break,
-            None => match escape(problem, &x, &x0, (&caps, &unit), (&lo, &hi), &margins) {
-                Some(better) => {
-                    x = better;
-                    margins = problem.margins(&x);
-                }
-                None => break,
-            },
+        if accepted.is_none() && !escaped {
+            escaped = true;
+            accepted = escape(problem, &x, &unit, &margins, &region, &lowers);
         }
-    }
-    // The call's whole move, cut back along its own direction to the caps
-    // when it leaves them, and halved further while that point would not
-    // lower the error or would cross a margin.
-    let (capped, mut scale) = cap_scale(&x0, &x, &caps);
-    if capped {
-        let along =
-            |t: f64| -> Vec<f64> { x0.iter().zip(&x).map(|(a, b)| a + (b - a) * t).collect() };
-        let start_margins = problem.margins(&x0);
-        let mut found = None;
-        for _ in 0..12 {
-            let y = along(scale);
-            let inside = match (&start_margins, problem.margins(&y)) {
-                (Some(before), Some(after)) => kept(&after.0, &before.0),
-                (None, _) => true,
-                (Some(_), None) => false,
-            };
-            if inside && squared(&y) < start_error {
-                found = Some(y);
-                break;
-            }
-            scale *= 0.5;
+        let Some((next, after, capped)) = accepted else {
+            break;
+        };
+        x = next;
+        e = after;
+        if capped || problem.converged(&x) {
+            break;
         }
-        x = found.unwrap_or_else(|| x0.clone());
     }
     if problem.converged(&x) {
         (x, Status::OnTarget, iterations)
-    } else if squared(&x) < start_error * (1.0 - PROGRESS) {
+    } else if e <= start_error * (1.0 - PROGRESS) {
         (x, Status::Lagging, iterations)
     } else {
-        // Too little gained to be worth a move: the joints hold, so a goal
-        // that stays put leaves them exactly where they are.
         (x0, Status::NoProgress, iterations)
     }
 }
 
-/// The largest change of any variable between `a` and `b`.
-fn largest_change(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
+/// How many times over the room left under the caps the step `dq` from
+/// `x` reaches, for its furthest-reaching variable (at most 1 when it fits).
+fn overshoot(x: &[f64], dq: &DVector<f64>, region: &Region) -> f64 {
+    (0..x.len())
+        .map(|i| {
+            let room = if dq[i] > 0.0 {
+                region.start[i] + region.caps[i] - x[i]
+            } else {
+                x[i] - (region.start[i] - region.caps[i])
+            };
+            if dq[i] == 0.0 {
+                0.0
+            } else {
+                dq[i].abs() / room.max(1e-300)
+            }
+        })
         .fold(0.0, f64::max)
 }
 
-/// Whether the move from `x0` to `x` leaves the caps, and the fraction of
-/// it that reaches the first cap (1 when it does not leave them).
-fn cap_scale(x0: &[f64], x: &[f64], caps: &[f64]) -> (bool, f64) {
-    let scale = x0
-        .iter()
-        .zip(x)
-        .zip(caps)
-        .map(|((a, b), cap)| {
-            let d = (b - a).abs();
-            if d > *cap {
-                cap / d
+/// The point one step `dq` from `x` reaches, and whether it reached a cap:
+/// `dq` cut back where it would cross a margin to first order, the step
+/// shortened along its direction to stay within the caps around the call's
+/// start, the result clamped to the bounds and brought back inside any
+/// margin it crosses. `None` when it cannot be kept within the margins
+/// (one already negative may not fall further).
+fn candidate<P: Problem>(
+    problem: &P,
+    x: &[f64],
+    mut dq: DVector<f64>,
+    margins: &Option<Margins>,
+    frozen: &[bool],
+    region: &Region,
+) -> Option<(Vec<f64>, bool)> {
+    let n = x.len();
+    let free = |rows: &[usize], gradients: &DMatrix<f64>| {
+        DMatrix::from_fn(rows.len(), n, |r, c| {
+            if frozen[c] {
+                0.0
             } else {
-                1.0
+                gradients[(rows[r], c)]
             }
         })
-        .fold(1.0, f64::min);
-    (scale < 1.0, scale)
+    };
+    // Least-squares solve of `a aᵀ y = b`, then `aᵀ y`: the smallest move
+    // that changes the rows of `a` by `b`.
+    let along = |a: &DMatrix<f64>, b: DVector<f64>| {
+        let gram = a * a.transpose() + DMatrix::identity(a.nrows(), a.nrows()) * 1e-12;
+        gram.lu().solve(&b).map(|y| a.transpose() * y)
+    };
+    if let Some((g, gradients)) = margins {
+        // A step may not cross a margin to first order: where the margin's
+        // linearization would end below zero (or, for one already negative,
+        // below where it is), the step loses just enough along the margins'
+        // gradients to end on it. For a margin at zero that is the part of
+        // the step that pushes into it.
+        let predicted = g + gradients * &dq;
+        let rows: Vec<usize> = (0..g.len())
+            .filter(|&k| predicted[k] < g[k].min(0.0))
+            .collect();
+        if !rows.is_empty() {
+            let a = free(&rows, gradients);
+            let push = DVector::from_iterator(
+                rows.len(),
+                rows.iter().map(|&k| predicted[k] - g[k].min(0.0)),
+            );
+            dq -= along(&a, push)?;
+        }
+    }
+    let mut reach: f64 = 1.0;
+    for i in 0..n {
+        let to = x[i] + dq[i] - region.start[i];
+        if to.abs() > region.caps[i] && dq[i] != 0.0 {
+            let room = region.caps[i] * to.signum() - (x[i] - region.start[i]);
+            reach = reach.min((room / dq[i]).max(0.0));
+        }
+    }
+    let within = |v: f64, i: usize| {
+        v.clamp(region.lo[i], region.hi[i]).clamp(
+            region.start[i] - region.caps[i],
+            region.start[i] + region.caps[i],
+        )
+    };
+    let mut point: Vec<f64> = (0..n).map(|i| within(x[i] + dq[i] * reach, i)).collect();
+    if let Some((g, _)) = margins {
+        let kept = |at: &DVector<f64>| at.iter().zip(g.iter()).all(|(a, b)| *a >= b.min(0.0));
+        let mut at = problem.margins(&point)?;
+        for _ in 0..RESTORE_STEPS {
+            if kept(&at.0) {
+                break;
+            }
+            let rows: Vec<usize> = (0..at.0.len())
+                .filter(|&k| at.0[k] < g[k].min(0.0))
+                .collect();
+            let short = DVector::from_iterator(
+                rows.len(),
+                rows.iter().map(|&k| g[k].min(0.0) + HAIR - at.0[k]),
+            );
+            let correction = along(&free(&rows, &at.1), short)?;
+            point = (0..n)
+                .map(|i| within(point[i] + correction[i], i))
+                .collect();
+            at = problem.margins(&point)?;
+        }
+        if !kept(&at.0) {
+            return None;
+        }
+    }
+    let capped =
+        (0..n).any(|i| (point[i] - region.start[i]).abs() >= region.caps[i] * (1.0 - 1e-12));
+    Some((point, capped))
 }
 
-/// Where the error's gradient vanishes short of the goal (a saddle, such
-/// as a stretched chain asked to bend): the direction of most negative
-/// curvature of the error squared, from a central-difference Hessian over
-/// the free variables (in the solve's units, `unit`), tried both ways at
-/// the cap and then at halves of it, within the bounds, the caps and the
-/// margins. The first length at which a way lowers the error gives the
-/// better of the two ways; `None` at a true minimum or when no length
-/// lowers it.
+/// When no damped step lowers the error short of the goal (a saddle, such
+/// as a stretched chain asked to bend): a step along the direction of most
+/// negative curvature of the error squared, from a central-difference
+/// Hessian over the free variables (in the solve's units, `unit`). It is
+/// tried both ways at the revolute cap and then at halves of it, under the
+/// same rules as any step ([`candidate`], `lowers`); at the first length
+/// where a way is accepted, the better way is returned with its error and
+/// whether it reached a cap. `None` at a true minimum or when no length
+/// is accepted.
 fn escape<P: Problem>(
     problem: &P,
     x: &[f64],
-    x0: &[f64],
-    (caps, unit): (&[f64], &[f64]),
-    (lo, hi): (&[f64], &[f64]),
+    unit: &[f64],
     margins: &Option<Margins>,
-) -> Option<Vec<f64>> {
+    region: &Region,
+    lowers: &dyn Fn(&[f64]) -> Option<f64>,
+) -> Option<(Vec<f64>, f64, bool)> {
     let n = x.len();
-    let free: Vec<usize> = (0..n).filter(|&i| lo[i] < hi[i]).collect();
+    let free: Vec<usize> = (0..n).filter(|&i| region.lo[i] < region.hi[i]).collect();
     let gradient = |y: &[f64]| {
         let (r, j) = problem.linearize(y);
         j.tr_mul(&r)
@@ -637,8 +763,7 @@ fn escape<P: Problem>(
             hessian[(r, c)] = column[k] * unit[k];
         }
     }
-    let symmetric = (&hessian + hessian.transpose()) * 0.5;
-    let eigen = symmetric.symmetric_eigen();
+    let eigen = ((&hessian + hessian.transpose()) * 0.5).symmetric_eigen();
     let (lowest, value) =
         eigen
             .eigenvalues
@@ -646,131 +771,47 @@ fn escape<P: Problem>(
             .enumerate()
             .fold(
                 (0, f64::INFINITY),
-                |best, (k, v)| if *v < best.1 { (k, *v) } else { best },
+                |best, (k, v)| {
+                    if *v < best.1 {
+                        (k, *v)
+                    } else {
+                        best
+                    }
+                },
             );
     if value.is_nan() || value >= 0.0 {
         return None;
     }
     let direction = eigen.eigenvectors.column(lowest);
-    let here = problem.residual(x).norm_squared();
-    let mut length = caps
+    let none = vec![false; n];
+    let mut length = region
+        .caps
         .iter()
         .zip(unit)
         .map(|(c, u)| c / u)
         .fold(f64::INFINITY, f64::min);
-    for _ in 0..8 {
-        let mut best: Option<(Vec<f64>, f64)> = None;
+    for _ in 0..12 {
+        let mut best: Option<(Vec<f64>, f64, bool)> = None;
         for sign in [1.0, -1.0] {
-            let mut y = x.to_vec();
+            let mut dq = DVector::zeros(n);
             for (r, &i) in free.iter().enumerate() {
-                y[i] = (y[i] + sign * length * direction[r] * unit[i])
-                    .clamp(lo[i], hi[i])
-                    .clamp(x0[i] - caps[i], x0[i] + caps[i]);
+                dq[i] = sign * length * direction[r] * unit[i];
             }
-            if let Some(at) = margins {
-                match problem.margins(&y) {
-                    Some(m) if kept(&m.0, &at.0) => {}
-                    _ => continue,
+            if let Some((point, capped)) = candidate(problem, x, dq, margins, &none, region) {
+                if let Some(after) = lowers(&point) {
+                    if best.as_ref().is_none_or(|(_, b, _)| after < *b) {
+                        best = Some((point, after, capped));
+                    }
                 }
             }
-            let e = problem.residual(&y).norm_squared();
-            if e < here && best.as_ref().is_none_or(|(_, b)| e < *b) {
-                best = Some((y, e));
-            }
         }
-        if let Some((y, _)) = best {
-            return Some(y);
+        if best.is_some() {
+            return best;
         }
         length *= 0.5;
     }
     None
 }
-
-/// `x + dq`, clamped to the bounds.
-fn clamp(x: &[f64], dq: &DVector<f64>, lo: &[f64], hi: &[f64]) -> Vec<f64> {
-    x.iter()
-        .enumerate()
-        .map(|(i, v)| (v + dq[i]).clamp(lo[i], hi[i]))
-        .collect()
-}
-
-/// Whether margins `after` are each non-negative, or for one negative
-/// `before`, no lower than it was.
-fn kept(after: &DVector<f64>, before: &DVector<f64>) -> bool {
-    after
-        .iter()
-        .zip(before.iter())
-        .all(|(a, b)| *a >= b.min(0.0))
-}
-
-/// The step `dq` from `x` kept within the margins: where it ends outside
-/// one, a few Newton steps along the violated margins' gradients bring it
-/// back a hair inside, which takes out the part of the step that pushed
-/// into them and keeps the part along their boundary; failing that, the
-/// step is halved until no margin ends below zero (or below where it
-/// started, for one already negative).
-/// Returns the new point and its margins, or `None` when no halving keeps
-/// them.
-fn within_margins<P: Problem>(
-    problem: &P,
-    x: &[f64],
-    mut dq: DVector<f64>,
-    (g, _): &Margins,
-    frozen: &[bool],
-    lo: &[f64],
-    hi: &[f64],
-) -> Option<(Vec<f64>, Option<Margins>)> {
-    let n = x.len();
-    let free = |rows: &[usize], gradients: &DMatrix<f64>| {
-        DMatrix::from_fn(rows.len(), n, |r, c| {
-            if frozen[c] {
-                0.0
-            } else {
-                gradients[(rows[r], c)]
-            }
-        })
-    };
-    for _ in 0..12 {
-        let mut candidate = clamp(x, &dq, lo, hi);
-        let mut at = problem.margins(&candidate)?;
-        for _ in 0..RESTORE_STEPS {
-            if kept(&at.0, g) {
-                return Some((candidate, Some(at)));
-            }
-            let rows: Vec<usize> = (0..at.0.len())
-                .filter(|&k| at.0[k] < g[k].min(0.0))
-                .collect();
-            let a = free(&rows, &at.1);
-            let short = DVector::from_iterator(
-                rows.len(),
-                rows.iter().map(|&k| g[k].min(0.0) + HAIR - at.0[k]),
-            );
-            let gram = &a * a.transpose() + DMatrix::identity(rows.len(), rows.len()) * 1e-12;
-            let Some(y) = gram.lu().solve(&short) else {
-                break;
-            };
-            let correction = a.transpose() * y;
-            candidate = candidate
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (v + correction[i]).clamp(lo[i], hi[i]))
-                .collect();
-            at = problem.margins(&candidate)?;
-        }
-        if kept(&at.0, g) {
-            return Some((candidate, Some(at)));
-        }
-        dq *= 0.5;
-    }
-    None
-}
-
-/// How many Newton steps [`within_margins`] takes to bring a step that ends
-/// outside a margin back inside.
-const RESTORE_STEPS: usize = 4;
-/// How far inside a margin [`within_margins`] aims when it restores a step,
-/// in the margin's own units, so rounding does not leave it just outside.
-const HAIR: f64 = 1e-12;
 
 #[cfg(test)]
 mod tests;
