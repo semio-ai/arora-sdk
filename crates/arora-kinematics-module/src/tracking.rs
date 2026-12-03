@@ -55,7 +55,11 @@ pub struct Options {
     /// catches up by at most one cap per grid point, so a caller that plays
     /// the path over a duration passes the duration times its frame rate.
     /// Where the chain is on target the continuation walks the coarser grid
-    /// the spacings need, so a dense catch-up grid costs nothing there.
+    /// the spacings need, so a dense catch-up grid costs nothing there. At
+    /// the default of 1 there is no fine grid: a chain catches up a cap per
+    /// coarse step, and a goal that moves out and back between two coarse
+    /// points is not followed. A caller that wants either sets it, typically
+    /// to the path's duration times a frame rate.
     pub catch_up_points: usize,
     /// The most grid points a [`Continuation`] may lay, for its coarse grid
     /// and for [`Options::catch_up_points`]; a path that needs more is
