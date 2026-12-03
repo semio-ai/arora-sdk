@@ -100,9 +100,8 @@ mod tests {
     use super::*;
     use crate::chain::Dof;
 
-    #[test]
-    fn c4_stewart_swept_bounds_enclose_translating_and_rotating_rod() {
-        let mut rod = Rod {
+    fn test_rod(length: f64, anchor: Vector3<f64>) -> Rod {
+        Rod {
             motor: Dof {
                 id: "motor".into(),
                 name: "Motor".into(),
@@ -112,11 +111,41 @@ mod tests {
             },
             frame: Isometry3::identity(),
             axis: Vector3::z_axis(),
-            horn: Vector3::new(1.0, 0.0, 0.0),
-            length: 1.0,
-            anchor: Vector3::new(0.2, -0.3, 0.1),
+            horn: Vector3::x(),
+            length,
+            anchor,
             branch: 1.0,
-        };
+        }
+    }
+
+    #[test]
+    fn a_swept_rod_accounts_for_anchor_motion_from_rotation_alone() {
+        let rod = test_rod(3.0_f64.sqrt(), Vector3::x());
+        let centre = Isometry3::translation(0.0, 1.0, 0.0);
+        let rotation = 0.02;
+        let bounds = rod.sweep_margins(&centre, 0.0, rotation).unwrap();
+        let endpoint = Isometry3::from_parts(
+            centre.translation,
+            UnitQuaternion::from_axis_angle(&Vector3::z_axis(), rotation),
+        );
+        let (_, ratio) = rod.solution(&endpoint);
+        assert!(bounds[0] <= 1.0 - ratio.abs(), "{bounds:?}, ratio {ratio}");
+    }
+
+    #[test]
+    fn a_swept_rod_accounts_for_change_in_the_rod_length_equation() {
+        let rod = test_rod(2.0_f64.sqrt(), Vector3::zeros());
+        let centre = Isometry3::translation(1.0, 0.0, 0.0);
+        let translation = 0.01;
+        let bounds = rod.sweep_margins(&centre, translation, 0.0).unwrap();
+        let endpoint = Translation3::new(translation, 0.0, 0.0) * centre;
+        let (_, ratio) = rod.solution(&endpoint);
+        assert!(bounds[0] <= 1.0 - ratio.abs(), "{bounds:?}, ratio {ratio}");
+    }
+
+    #[test]
+    fn stewart_swept_bounds_enclose_translating_and_rotating_rod() {
+        let mut rod = test_rod(1.0, Vector3::new(0.2, -0.3, 0.1));
         let centre = Isometry3::translation(0.8, 0.3, 0.0);
         let translation = Vector3::new(0.01, -0.01, 0.015);
         let rotation = Vector3::new(0.02, 0.005, -0.015);

@@ -144,6 +144,26 @@ impl Problem for PlatformProblem<'_> {
         }
     }
 
+    fn coupled_step_fraction(
+        &self,
+        start: &[f64],
+        from: &[f64],
+        delta: &[f64],
+        options: &Options,
+    ) -> f64 {
+        // The projection's iteration budget is calibrated for its per-axis
+        // search. The public tracking adapter uses the pose's norm caps.
+        if self.projecting {
+            return 1.0;
+        }
+        let reach = |range: std::ops::Range<usize>, cap| {
+            let offset = Vector3::from_column_slice(&from[range.clone()])
+                - Vector3::from_column_slice(&start[range.clone()]);
+            ball_step_fraction(offset, Vector3::from_column_slice(&delta[range]), cap)
+        };
+        reach(0..3, options.max_slide).min(reach(3..6, options.max_step))
+    }
+
     fn residual(&self, x: &[f64]) -> DVector<f64> {
         let (translation, rotation) = self.errors(&self.pose(x));
         self.pack_residual(translation, rotation)
@@ -285,6 +305,30 @@ impl Problem for PlatformProblem<'_> {
         self.mechanism_accepts(&pose)
             .then(|| self.coordinates(&pose).to_vec())
     }
+}
+
+/// The part of a step starting inside a ball that stays within its radius.
+fn ball_step_fraction(offset: Vector3<f64>, delta: Vector3<f64>, cap: f64) -> f64 {
+    let norm = |v: Vector3<f64>| v.x.hypot(v.y).hypot(v.z);
+    if norm(offset + delta) <= cap {
+        return 1.0;
+    }
+    let length = norm(delta);
+    if length == 0.0 {
+        return 1.0;
+    }
+    let offset = offset / cap;
+    let along = offset.dot(&(delta / length));
+    let slack = (1.0 - offset.norm_squared()).max(0.0);
+    let root = (along * along + slack).sqrt();
+    // The equivalent forms avoid cancelling nearly equal roots on the
+    // side of the sphere where the step points out.
+    let distance = if along > 0.0 {
+        slack / (root + along)
+    } else {
+        root - along
+    };
+    (distance * (cap / length)).min(1.0)
 }
 
 /// The derivative of an increment to the chart's rotation vector,

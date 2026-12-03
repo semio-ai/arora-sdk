@@ -46,10 +46,10 @@ pub use platform::PlatformProblem;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
     /// The most a revolute joint may turn in one call of [`track`], in
-    /// radians (positive).
+    /// radians (positive). Also the cap on a platform's rotation angle.
     pub max_step: f64,
     /// The most a prismatic joint may slide in one call of [`track`], in
-    /// metres (positive).
+    /// metres (positive). Also the cap on a platform's translation norm.
     pub max_slide: f64,
     /// The most damped least-squares iterations one call runs; the next call
     /// continues where it stopped.
@@ -547,6 +547,21 @@ pub trait Problem {
     fn bounds(&self, i: usize) -> (f64, f64);
     /// The most variable `i` may move in one call, finite and positive.
     fn cap(&self, i: usize, options: &Options) -> f64;
+
+    /// The fraction of `delta` that can be taken from `from` under any
+    /// coupled caps around the call's `start`. The solver applies this
+    /// in addition to the individual variable caps. `from` is within the
+    /// caps and the returned fraction is in `[0, 1]`.
+    fn coupled_step_fraction(
+        &self,
+        _start: &[f64],
+        _from: &[f64],
+        _delta: &[f64],
+        _options: &Options,
+    ) -> f64 {
+        1.0
+    }
+
     /// The residual at `x`: what the variables should bring to zero.
     fn residual(&self, x: &[f64]) -> DVector<f64>;
     /// The residual and its Jacobian over the variables at `x`.
@@ -929,6 +944,7 @@ struct Region {
     start: Vec<f64>,
     caps: Vec<f64>,
     unit: Vec<f64>,
+    options: Options,
 }
 
 /// The tracking step over any [`Problem`] (see [`track`] for what it does).
@@ -961,6 +977,7 @@ fn step<P: Problem + ?Sized>(
         start: x0.clone(),
         caps,
         unit,
+        options,
     };
     let unit = &region.unit;
     let squared = |x: &[f64]| problem.residual(x).norm_squared();
@@ -1167,6 +1184,12 @@ fn candidate<P: Problem + ?Sized>(
             reach = reach.min((room / dq[i]).max(0.0));
         }
     }
+    let coupled = |from: &[f64], delta: &[f64]| {
+        problem.coupled_step_fraction(&region.start, from, delta, &region.options)
+    };
+    let coupled_reach = coupled(x, dq.as_slice());
+    let mut coupled_cap = coupled_reach < 1.0 && coupled_reach <= reach;
+    reach = reach.min(coupled_reach);
     let within = |v: f64, i: usize| {
         v.clamp(region.lo[i], region.hi[i]).clamp(
             region.start[i] - region.caps[i],
@@ -1195,11 +1218,15 @@ fn candidate<P: Problem + ?Sized>(
             let selected: Vec<_> = (0..rows.len()).collect();
             let a = scaled_rows(&selected, &gradients);
             let delta = correction(&a, multipliers(&a, &short)?);
-            point = (0..n).map(|i| within(point[i] + delta[i], i)).collect();
+            let reach = coupled(&point, delta.as_slice());
+            coupled_cap |= reach < 1.0;
+            point = (0..n)
+                .map(|i| within(point[i] + reach * delta[i], i))
+                .collect();
         }
     }
-    let capped =
-        (0..n).any(|i| (point[i] - region.start[i]).abs() >= region.caps[i] * (1.0 - 1e-12));
+    let capped = coupled_cap
+        || (0..n).any(|i| (point[i] - region.start[i]).abs() >= region.caps[i] * (1.0 - 1e-12));
     Some((point, capped))
 }
 

@@ -9,14 +9,16 @@ use arora_kinematics_module::{
     serial::{self, Serial},
     stewart::{Stewart, StewartSpec},
     tracking::{
-        track_problem, MarginSource, Options, PlatformProblem, Problem, Stall, TrackStatus,
+        continue_step, track_problem, Alternate, ContinuationOptions, DiscontinuityMode,
+        MarginSource, Options, PlatformProblem, Problem, ProblemTracked, Stall, TrackStatus,
+        TransitionConstraints, TransitionState,
     },
 };
 use arora_types::{
     data::{Key, StateChange},
     value::Value,
 };
-use nalgebra::{DVector, Isometry3, Translation3, UnitQuaternion};
+use nalgebra::{DVector, Isometry3, Translation3, UnitQuaternion, Vector3};
 use serde_json::{json, Value as Json};
 use std::time::Duration;
 
@@ -193,6 +195,60 @@ fn platform_tracking_distinguishes_declared_limits_from_mechanical_reach() {
         }
     }
     panic!("mechanically reachable target should track with no enforced declaration");
+}
+
+#[test]
+fn platform_tracking_and_lag_cap_translation_and_rotation_by_norm() {
+    let platform = platform();
+    let origin = platform.zero;
+    let mut goal = Translation3::new(0.002, 0.002, 0.002) * origin;
+    goal.rotation = UnitQuaternion::from_scaled_axis(Vector3::repeat(0.1)) * origin.rotation;
+    let problem = PlatformProblem::new(&platform, &goal, &origin);
+    let options = Options {
+        max_slide: 0.001,
+        max_step: 0.05,
+        ..Options::default()
+    };
+    let check = |variables: &[f64]| {
+        let pose = problem.pose(variables);
+        let distance = (pose.translation.vector - origin.translation.vector).norm();
+        let angle = pose.rotation.angle_to(&origin.rotation);
+        assert!(distance <= options.max_slide + 1e-12, "{distance}");
+        assert!(angle <= options.max_step + 1e-12, "{angle}");
+        assert!(distance > options.max_slide * 0.5, "{distance}");
+        assert!(angle > options.max_step * 0.5, "{angle}");
+    };
+
+    let tracked =
+        track_problem(&problem, problem.start(), &options, &mut Stall::default()).unwrap();
+    assert_eq!(tracked.status, TrackStatus::Lagging);
+    check(&tracked.variables);
+
+    let alternate = problem.coordinates(&goal);
+    assert!(problem.motors(&alternate).is_some());
+    let lagged = continue_step(
+        &problem,
+        problem.start(),
+        ProblemTracked {
+            variables: problem.start().to_vec(),
+            status: TrackStatus::Blocked,
+            iterations: 0,
+            alternate: Some(Alternate {
+                variables: alternate.to_vec(),
+                within_limits: true,
+            }),
+        },
+        &options,
+        ContinuationOptions {
+            discontinuity: DiscontinuityMode::Lag,
+            ..ContinuationOptions::default()
+        },
+        &mut TransitionState::default(),
+        TransitionConstraints::default(),
+    )
+    .unwrap();
+    assert_eq!(lagged.status, TrackStatus::Lagging);
+    check(&lagged.variables);
 }
 
 #[test]

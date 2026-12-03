@@ -816,6 +816,54 @@ fn the_core_slides_along_a_margin_without_crossing_it() {
     );
 }
 
+#[test]
+fn tracking_releases_a_margin_that_does_not_bind_the_projected_step() {
+    struct Wedge;
+
+    impl Problem for Wedge {
+        fn variables(&self) -> usize {
+            2
+        }
+
+        fn bounds(&self, _: usize) -> (f64, f64) {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        }
+
+        fn cap(&self, _: usize, options: &Options) -> f64 {
+            options.max_step
+        }
+
+        fn residual(&self, x: &[f64]) -> DVector<f64> {
+            DVector::from_column_slice(&[x[0] + 1.0, x[1] + 2.0])
+        }
+
+        fn linearize(&self, x: &[f64]) -> (DVector<f64>, DMatrix<f64>) {
+            (self.residual(x), DMatrix::identity(2, 2))
+        }
+
+        fn converged(&self, x: &[f64]) -> bool {
+            self.residual(x).norm() < 1e-9
+        }
+
+        fn margins(&self, x: &[f64]) -> DVector<f64> {
+            DVector::from_column_slice(&[4.0 * x[0], x[0] + x[1]])
+        }
+    }
+
+    // The first row has the largest raw violation, but the nearest point
+    // on the second row alone satisfies it strictly.
+    let options = Options {
+        max_step: 1.0,
+        iterations: 1,
+        ..Options::default()
+    };
+    let result = track_problem(&Wedge, &[0.0, 0.0], &options, &mut Stall::default()).unwrap();
+    assert_eq!(result.status, TrackStatus::Lagging);
+    assert!(Wedge.is_valid(&result.variables));
+    assert!((result.variables[0] - 0.5).abs() < 1e-5, "{result:?}");
+    assert!((result.variables[1] + 0.5).abs() < 1e-5, "{result:?}");
+}
+
 /// The tip's weighted error at `joints`, squared: what the solve lowers.
 fn weighted_error(chain: &Chain, goal: &Goal, joints: &[f64]) -> f64 {
     kinematics::error(chain, &fk(chain, joints), goal).norm_squared()

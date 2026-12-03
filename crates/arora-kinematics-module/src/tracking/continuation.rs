@@ -154,6 +154,13 @@ pub fn continue_step<P: Problem + ?Sized>(
                         fraction = fraction.min(problem.cap(i, &options) / distance);
                     }
                 }
+                let delta: Vec<_> = alternate
+                    .iter()
+                    .zip(start)
+                    .map(|(to, from)| to - from)
+                    .collect();
+                fraction =
+                    fraction.min(problem.coupled_step_fraction(start, start, &delta, &options));
                 finished = fraction >= 1.0;
                 transition = Some(interpolate(start, &alternate, fraction));
             }
@@ -653,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn c4_jump_sweeps_between_feasible_endpoints_and_filters_only_when_enforcing() {
+    fn jump_sweeps_between_feasible_endpoints_and_filters_only_when_enforcing() {
         let problem = Folded {
             target: 1.0,
             max: 1.0,
@@ -700,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn c4_reports_uncertified_guards_and_preserves_mechanism_when_reporting_declared_rows() {
+    fn reports_uncertified_guards_and_preserves_mechanism_when_reporting_declared_rows() {
         let problem = Folded {
             target: 1.0,
             max: 0.5,
@@ -742,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn c4_stop_short_preserves_the_local_answer_and_lag_walks_the_certified_prefix() {
+    fn stop_short_preserves_the_local_answer_and_lag_walks_the_certified_prefix() {
         let problem = Folded {
             target: 1.0,
             max: 1.0,
@@ -808,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn c4_grid_checkpoints_keep_lag_destination_across_a_new_target_and_seeks() {
+    fn grid_checkpoints_keep_lag_destination_across_a_new_target_and_seeks() {
         let path = |s| {
             let target = if s < 0.1 {
                 -1.0
