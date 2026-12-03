@@ -92,20 +92,25 @@ nothing ties one frame's answer to the next. `tracking` solves each frame
 from the previous answer instead:
 
 - `tracking::track(chain, goal, previous, options)` takes one bounded step:
-  a damped least-squares solve from `previous`, within the joint limits,
-  that moves no revolute joint more than `options.max_step` (0.1 rad by
-  default) and no prismatic joint more than `options.max_slide` (1 cm), in
-  at most 20 iterations. When its answer lies further than that, the joints
-  move straight toward it as far as the caps allow. It never restarts. It
-  returns the joints, the remaining error and a `Status`: `OnTarget`,
-  `Lagging` (the error fell, but the cap, a limit or a singular pose held
-  it back; the next call continues) or `NoProgress` (the error did not
-  fall: out of reach or pinned by limits; the joints stay as they were).
+  damped least-squares iterations from `previous`, within the joint limits,
+  each accepted only if it lowers the error. Together they move no revolute
+  joint more than `options.max_step` (0.1 rad by default) and no prismatic
+  joint more than `options.max_slide` (1 cm); a step that would pass a cap
+  is shortened along its direction to reach it, and the call ends there.
+  Where no step lowers the error short of the goal (a stretched, singular
+  pose), one step along the error's most negative curvature is tried. It
+  never restarts. It returns the joints, the remaining error and a
+  `Status`: `OnTarget`, `Lagging` (the error fell; the next call continues)
+  or `NoProgress` (nothing lowered the error: out of reach, or pinned by
+  limits; the joints come back unchanged).
 - `tracking::Continuation` walks a path of goals (`tracking::line`, or any
   function of a parameter from 0 to 1) on a grid fixed in the path's
-  parameter, with no grid step longer than 1 cm or 0.05 rad by default. The
-  joints at a parameter do not depend on the rate it is sampled at or on
-  seeking. A path with a goal that is not finite is refused.
+  parameter: at least `options.min_points` points (a player passes duration
+  times frame rate, so a chain that fell behind catches up a cap per point),
+  and no step longer than 1 cm or 0.05 rad by default except across a jump.
+  The joints at a parameter do not depend on the rate it is sampled at or
+  on seeking. A path with a goal that is not finite, or that needs more
+  than `options.max_points` points, is refused.
 - `kinematics::solve_near(chain, goal, reference)` is the fresh solve for a
   key or a drag's release: it runs the restart search and, of the answers
   that reach the goal, returns the one nearest `reference` (a free-turning
