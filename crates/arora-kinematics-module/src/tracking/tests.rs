@@ -765,11 +765,12 @@ impl Problem for Disc {
         self.residual(x).norm() < 1e-9
     }
 
-    fn margins(&self, x: &[f64]) -> Option<Margins> {
-        Some((
-            DVector::from_element(1, 1.0 - x[0] * x[0] - x[1] * x[1]),
-            DMatrix::from_row_slice(1, 2, &[-2.0 * x[0], -2.0 * x[1]]),
-        ))
+    fn margins(&self, x: &[f64]) -> DVector<f64> {
+        DVector::from_column_slice(&[1.0 - x[0] * x[0] - x[1] * x[1]])
+    }
+
+    fn margin_gradients(&self, x: &[f64], rows: &[usize]) -> DMatrix<f64> {
+        DMatrix::from_row_slice(rows.len(), 2, &[-2.0 * x[0], -2.0 * x[1]])
     }
 }
 
@@ -1175,12 +1176,17 @@ impl Problem for Lens {
         self.residual(x).norm() < 1e-9
     }
 
-    fn margins(&self, x: &[f64]) -> Option<Margins> {
+    fn margins(&self, x: &[f64]) -> DVector<f64> {
         let (a, b) = (x[0] + 0.5, x[0] - 0.5);
-        Some((
-            DVector::from_column_slice(&[1.0 - a * a - x[1] * x[1], 1.0 - b * b - x[1] * x[1]]),
-            DMatrix::from_row_slice(2, 2, &[-2.0 * a, -2.0 * x[1], -2.0 * b, -2.0 * x[1]]),
-        ))
+        DVector::from_column_slice(&[1.0 - a * a - x[1] * x[1], 1.0 - b * b - x[1] * x[1]])
+    }
+
+    fn margin_gradients(&self, x: &[f64], rows: &[usize]) -> DMatrix<f64> {
+        let (a, b) = (x[0] + 0.5, x[0] - 0.5);
+        DMatrix::from_fn(rows.len(), 2, |r, c| {
+            let center = if rows[r] == 0 { a } else { b };
+            [-2.0 * center, -2.0 * x[1]][c]
+        })
     }
 }
 
@@ -1195,7 +1201,7 @@ fn the_core_keeps_two_margins_at_once() {
     for _ in 0..40 {
         let (next, _, _) = step(&lens, &x, &options);
         assert!(largest_change(&x, &next) <= options.max_step + 1e-12);
-        let (m, _) = lens.margins(&next).unwrap();
+        let m = lens.margins(&next);
         assert!(m.iter().all(|v| *v >= 0.0), "{next:?}");
         x = next;
     }
@@ -1422,11 +1428,12 @@ impl Problem for Obstacle {
         self.residual(x).norm() < 1e-9
     }
 
-    fn margins(&self, x: &[f64]) -> Option<Margins> {
-        Some((
-            DVector::from_element(1, x[0] * x[0] + x[1] * x[1] - 1.0),
-            DMatrix::from_row_slice(1, 2, &[2.0 * x[0], 2.0 * x[1]]),
-        ))
+    fn margins(&self, x: &[f64]) -> DVector<f64> {
+        DVector::from_column_slice(&[x[0] * x[0] + x[1] * x[1] - 1.0])
+    }
+
+    fn margin_gradients(&self, x: &[f64], rows: &[usize]) -> DMatrix<f64> {
+        DMatrix::from_row_slice(rows.len(), 2, &[2.0 * x[0], 2.0 * x[1]])
     }
 }
 
@@ -1662,12 +1669,14 @@ impl Problem for Wall {
         self.residual(x).norm() < 1e-9
     }
 
-    fn margins(&self, x: &[f64]) -> Option<Margins> {
+    fn margins(&self, x: &[f64]) -> DVector<f64> {
         let b = 0.02;
-        Some((
-            DVector::from_element(1, x[0] * x[0] + (x[1] / b).powi(2) - 1.0),
-            DMatrix::from_row_slice(1, 2, &[2.0 * x[0], 2.0 * x[1] / (b * b)]),
-        ))
+        DVector::from_column_slice(&[x[0] * x[0] + (x[1] / b).powi(2) - 1.0])
+    }
+
+    fn margin_gradients(&self, x: &[f64], rows: &[usize]) -> DMatrix<f64> {
+        let b = 0.02;
+        DMatrix::from_row_slice(rows.len(), 2, &[2.0 * x[0], 2.0 * x[1] / (b * b)])
     }
 }
 
@@ -2099,4 +2108,87 @@ fn a_jump_out_and_back_within_a_coarse_interval_is_followed() {
     );
     eprintln!("{n} coarse steps of {split}; worst position error {worst:.2e} m");
     assert!(worst <= solver().position_tolerance, "{worst} m");
+}
+
+struct StalledLine {
+    searches: std::cell::Cell<usize>,
+    goal: f64,
+}
+
+impl Problem for StalledLine {
+    fn variables(&self) -> usize {
+        1
+    }
+
+    fn bounds(&self, _: usize) -> (f64, f64) {
+        (-2.0, 2.0)
+    }
+
+    fn cap(&self, _: usize, options: &Options) -> f64 {
+        options.max_step
+    }
+
+    fn residual(&self, x: &[f64]) -> DVector<f64> {
+        DVector::from_element(1, x[0] - self.goal)
+    }
+
+    fn linearize(&self, x: &[f64]) -> (DVector<f64>, DMatrix<f64>) {
+        (self.residual(x), DMatrix::identity(1, 1))
+    }
+
+    fn converged(&self, x: &[f64]) -> bool {
+        (x[0] - self.goal).abs() < 1e-8
+    }
+
+    fn margins(&self, x: &[f64]) -> DVector<f64> {
+        DVector::from_element(1, -x[0])
+    }
+
+    fn mechanism_margins(&self, _: &[f64]) -> DVector<f64> {
+        DVector::zeros(0)
+    }
+
+    fn search(&self, _: &[f64]) -> Option<Vec<f64>> {
+        self.searches.set(self.searches.get() + 1);
+        Some(vec![self.goal])
+    }
+}
+
+#[test]
+fn tracker_searches_once_per_stall_and_never_moves_to_the_alternate() {
+    let mut problem = StalledLine {
+        searches: 0.into(),
+        goal: 1.0,
+    };
+    let options = Options::default();
+    let mut stall = Stall::default();
+    for _ in 0..3 {
+        let answer = track_problem(&problem, &[0.0], &options, &mut stall).unwrap();
+        assert_eq!(answer.variables, [0.0]);
+        assert_eq!(answer.status, TrackStatus::Blocked);
+        assert_eq!(
+            answer.alternate,
+            Some(Alternate {
+                variables: vec![1.0],
+                within_limits: false,
+            })
+        );
+    }
+    assert_eq!(problem.searches.get(), 1);
+
+    problem.goal = 1.5;
+    let answer = track_problem(&problem, &[0.0], &options, &mut stall).unwrap();
+    assert_eq!(answer.status, TrackStatus::AtEdge);
+    assert!(answer.alternate.is_none());
+    assert_eq!(problem.searches.get(), 1);
+
+    problem.goal = -0.5;
+    let answer = track_problem(&problem, &[0.0], &options, &mut stall).unwrap();
+    assert_eq!(answer.status, TrackStatus::Lagging);
+    assert_eq!(problem.searches.get(), 1);
+
+    problem.goal = 1.0;
+    let answer = track_problem(&problem, &[0.0], &options, &mut stall).unwrap();
+    assert_eq!(answer.status, TrackStatus::Blocked);
+    assert_eq!(problem.searches.get(), 2);
 }
