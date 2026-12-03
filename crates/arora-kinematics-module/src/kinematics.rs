@@ -248,7 +248,7 @@ fn forward(chain: &Chain, q: &[f64], mut frames: Option<&mut Vec<JointFrame>>) -
 /// the rotation vector taking the tip's orientation to the goal's, or the
 /// difference between the direction to a looked-at point and the aim axis,
 /// each turn weighed by the solver's rotation weight.
-fn error(chain: &Chain, tip: &Isometry3<f64>, goal: &Goal) -> DVector<f64> {
+pub(crate) fn error(chain: &Chain, tip: &Isometry3<f64>, goal: &Goal) -> DVector<f64> {
     let w = chain.solver.rotation_weight;
     let turn = |to: &UnitQuaternion<f64>| (to * tip.rotation.inverse()).scaled_axis() * w;
     match goal {
@@ -299,7 +299,7 @@ pub fn residual(chain: &Chain, joints: &[f64], goal: &Goal) -> (f64, f64) {
 
 /// The Jacobian of [`error`]'s quantity (what the tip has, of what the goal
 /// sets) over the joints.
-fn jacobian(chain: &Chain, q: &[f64], goal: &Goal) -> (Isometry3<f64>, DMatrix<f64>) {
+pub(crate) fn jacobian(chain: &Chain, q: &[f64], goal: &Goal) -> (Isometry3<f64>, DMatrix<f64>) {
     let mut frames = Vec::new();
     let tip = forward(chain, q, Some(&mut frames));
     let w = chain.solver.rotation_weight;
@@ -351,7 +351,7 @@ fn jacobian(chain: &Chain, q: &[f64], goal: &Goal) -> (Isometry3<f64>, DMatrix<f
     (tip, j)
 }
 
-fn converged(chain: &Chain, q: &[f64], goal: &Goal) -> bool {
+pub(crate) fn converged(chain: &Chain, q: &[f64], goal: &Goal) -> bool {
     let (p, r) = residual(chain, q, goal);
     reached(chain, p, r)
 }
@@ -418,9 +418,18 @@ fn descend(chain: &Chain, mut q: Vec<f64>, goal: &Goal) -> Vec<f64> {
     q
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has drawn the restart seeds ([`seeds`]):
+    /// what tests count to show a solve ran no restart search.
+    pub(crate) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The fixed sequence of restart seeds: a linear congruential generator over
 /// each joint's range (a joint with no limits draws from one turn either way).
 fn seeds(chain: &Chain) -> Vec<Vec<f64>> {
+    #[cfg(test)]
+    SEARCHES.with(|s| s.set(s.get() + 1));
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next = || {
         state = state
@@ -500,6 +509,67 @@ pub fn ik(chain: &Chain, goal: &Goal, start: &[f64]) -> Solution {
             }
         }
     }
+    let (position_error, rotation_error) = residual(chain, &best, goal);
+    Solution {
+        reached: reached(chain, position_error, rotation_error),
+        joints: best,
+        position_error,
+        rotation_error,
+    }
+}
+
+/// Solve afresh for joints that reach `goal`, choosing among the answers
+/// the one nearest `reference`: for the moments a fresh solution is wanted,
+/// such as a key or the release of a drag, where the next frames continue
+/// from it ([`crate::tracking`]).
+///
+/// It descends from `reference`, from the defaults, from the middle of the
+/// ranges and from the fixed sequence of seeds [`ik`] restarts from, and
+/// keeps every answer. Of those that reach the goal it returns the one
+/// nearest `reference` (Euclidean distance over the joint vector); when none
+/// reaches, the one with the least weighted error, the earliest of equals.
+/// A held joint stays where `reference` has it. It runs every descent, so it
+/// costs several times what [`ik`] does on a goal its start reaches.
+pub fn solve_near(chain: &Chain, goal: &Goal, reference: &[f64]) -> Solution {
+    let reference = chain.sanitize(reference);
+    let cost = |q: &[f64]| {
+        let (p, r) = residual(chain, q, goal);
+        p * p + (r * chain.solver.rotation_weight).powi(2)
+    };
+    let distance = |q: &[f64]| -> f64 {
+        q.iter()
+            .zip(&reference)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum()
+    };
+    let starts = [reference.clone(), chain.defaults()]
+        .into_iter()
+        .chain(seeds(chain));
+    // The nearest answer that reaches, and the least-error answer overall.
+    let mut nearest: Option<(Vec<f64>, f64)> = None;
+    let mut closest: Option<(Vec<f64>, f64)> = None;
+    for mut seed in starts {
+        for (i, v) in seed.iter_mut().enumerate() {
+            if chain.is_held(i) {
+                *v = reference[i];
+            }
+        }
+        let q = descend(chain, seed, goal);
+        if converged(chain, &q, goal) {
+            let d = distance(&q);
+            if nearest.as_ref().is_none_or(|(_, best)| d < *best) {
+                nearest = Some((q.clone(), d));
+            }
+        }
+        let c = cost(&q);
+        if closest.as_ref().is_none_or(|(_, best)| c < best - 1e-15) {
+            closest = Some((q, c));
+        }
+    }
+    let best = nearest
+        .or(closest)
+        .map(|(q, _)| q)
+        .expect("at least the reference is tried");
     let (position_error, rotation_error) = residual(chain, &best, goal);
     Solution {
         reached: reached(chain, position_error, rotation_error),
