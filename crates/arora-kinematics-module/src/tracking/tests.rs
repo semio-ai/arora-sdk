@@ -259,17 +259,30 @@ fn short_lines(chain: &Chain, kind: Target, count: usize, rng: &mut Rng) -> Vec<
 }
 
 /// Each frame of `goals` tracked from the one before, the first from
-/// `start`.
+/// `start`; every answer is checked to lie within the joint limits.
 fn follow(chain: &Chain, goals: &[Goal], start: &[f64]) -> Vec<Tracked> {
     let mut previous = start.to_vec();
     goals
         .iter()
         .map(|goal| {
             let t = track(chain, goal, &previous, &Options::default());
+            assert_within_limits(chain, &t.joints);
             previous = t.joints.clone();
             t
         })
         .collect()
+}
+
+fn assert_within_limits(chain: &Chain, joints: &[f64]) {
+    for (q, j) in joints.iter().zip(&chain.joints) {
+        assert!(
+            *q >= j.min && *q <= j.max,
+            "{} at {q} outside [{}, {}]",
+            j.name,
+            j.min,
+            j.max
+        );
+    }
 }
 
 /// The smallest singular value of the weighted Jacobian at `joints`.
@@ -283,10 +296,71 @@ fn smallest_singular_value(chain: &Chain, joints: &[f64], goal: &Goal) -> f64 {
 /// then needs at most 1 / SINGULAR radians of joint motion to follow.
 const SINGULAR: f64 = 0.03;
 
+/// The most a frame's joint step may differ from the least-squares step
+/// `J⁺ Δgoal`, as a fraction of that step's size.
+const LEAST_SQUARES: f64 = 0.15;
+
 /// The continuity constant pinned for lines that stay reachable and away
 /// from singular poses and limits: no joint moves more than this many
-/// radians per metre of weighted goal step in one frame.
+/// radians per metre of weighted goal step in one frame. The filters nearly
+/// imply it (a smallest singular value of 0.03 allows about 33 rad/m to
+/// follow the line exactly), so it catches jumps between solutions, not a
+/// poor way of following the line; [`follows_least_squares`] checks that.
 const CONTINUITY: f64 = 30.0;
+
+/// Whether each frame's joint step stays close to the least-squares step
+/// that follows the goal's move, `J⁺ Δgoal` (in the solve's own joint
+/// units, where a prismatic joint's cap counts as a revolute one's), on
+/// frames on target, away from singular poses and where that step stays
+/// within the limits: the largest relative difference found.
+fn follows_least_squares(chain: &Chain, goals: &[Goal], frames: &[Tracked]) -> f64 {
+    let options = Options::default();
+    let unit: Vec<f64> = (0..chain.dof())
+        .map(|i| match kinematics::dof_kind(chain, i) {
+            JointKind::Revolute => 1.0,
+            JointKind::Prismatic => options.max_slide / options.max_step,
+        })
+        .collect();
+    let mut worst: f64 = 0.0;
+    for i in 1..frames.len() {
+        let (before, after) = (&frames[i - 1], &frames[i]);
+        if before.status != Status::OnTarget
+            || after.status != Status::OnTarget
+            || smallest_singular_value(chain, &before.joints, &goals[i]) < SINGULAR
+        {
+            continue;
+        }
+        let was = match goals[i - 1] {
+            Goal::Pose(p) => p,
+            Goal::Position(p) => {
+                Isometry3::from_parts(Translation3::from(p), UnitQuaternion::identity())
+            }
+            _ => continue,
+        };
+        let moved = kinematics::error(chain, &was, &goals[i]);
+        let (_, mut j) = kinematics::jacobian(chain, &before.joints, &goals[i]);
+        for (k, mut column) in j.column_iter_mut().enumerate() {
+            column *= unit[k];
+        }
+        let scaled = j.pseudo_inverse(1e-12).unwrap() * moved;
+        let expected =
+            DVector::from_iterator(chain.dof(), (0..chain.dof()).map(|k| scaled[k] * unit[k]));
+        let step = DVector::from_iterator(
+            chain.dof(),
+            (0..chain.dof()).map(|k| after.joints[k] - before.joints[k]),
+        );
+        // Where the least-squares step would cross a limit, the tracker
+        // rightly holds that joint and moves the others instead.
+        let crosses = (0..chain.dof()).any(|k| {
+            let q = before.joints[k] + expected[k];
+            q <= chain.joints[k].min || q >= chain.joints[k].max
+        });
+        if expected.norm() > 1e-9 && !crosses {
+            worst = worst.max((step - &expected).norm() / expected.norm());
+        }
+    }
+    worst
+}
 
 /// The largest per-frame ratio of joint step to weighted goal step along
 /// `frames`, when every frame is on target, away from a singular pose by
@@ -318,13 +392,20 @@ fn tracking_is_continuous_on_reachable_lines() {
     let mut rng = Rng(7);
     for (name, chain, kind) in chains() {
         let mut ratios = Vec::new();
+        let mut least_squares: f64 = 0.0;
         for line in short_lines(&chain, kind, 40, &mut rng) {
             let goals = line.goals();
             let frames = follow(&chain, &goals, &line.start);
             if let Some(ratio) = continuity(&chain, &goals, &frames) {
                 ratios.push(ratio);
             }
+            least_squares = least_squares.max(follows_least_squares(&chain, &goals, &frames));
         }
+        eprintln!("{name}: largest relative difference from J⁺Δgoal {least_squares:.3}");
+        assert!(
+            least_squares <= LEAST_SQUARES,
+            "{name}: a frame's step differs from J⁺Δgoal by {least_squares:.3} of it"
+        );
         let worst = ratios.iter().cloned().fold(0.0, f64::max);
         eprintln!(
             "{name}: {} of 40 lines qualify; largest joint step per weighted goal step {worst:.2} rad/m",
@@ -469,7 +550,11 @@ fn tracking_never_jumps_and_says_it_lags() {
             let step = largest_change(previous, &frame.joints);
             assert!(step <= cap + 1e-12, "{name}: a frame moved {step} rad");
             if step >= cap - 1e-9 {
-                assert_eq!(frame.status, Status::Lagging, "{name}: a capped frame");
+                assert_eq!(
+                    frame.status,
+                    Status::Lagging,
+                    "{name}: a capped frame {frame:?} from {previous:?}"
+                );
             }
             if frame.status == Status::Lagging {
                 lagging += 1;
@@ -497,7 +582,7 @@ fn tracking_runs_no_restart_search() {
         for line in short_lines(&chain, kind, 5, &mut rng) {
             follow(&chain, &line.goals(), &line.start);
             let path = super::line(&line.from, &line.to).unwrap();
-            let mut c = Continuation::new(&chain, path, &line.start, Options::default());
+            let mut c = Continuation::new(&chain, path, &line.start, Options::default()).unwrap();
             c.at(&chain, 1.0);
         }
     }
@@ -525,7 +610,8 @@ fn continuation_does_not_depend_on_the_sampling_rate() {
                 line(&from, &to).unwrap(),
                 &start,
                 Options::default(),
-            );
+            )
+            .unwrap();
             (0..=rate)
                 .map(|k| c.at(&chain, k as f64 / rate as f64).joints)
                 .collect::<Vec<_>>()
@@ -548,7 +634,8 @@ fn continuation_does_not_depend_on_the_sampling_rate() {
             line(&from, &to).unwrap(),
             &start,
             Options::default(),
-        );
+        )
+        .unwrap();
         assert!(
             largest_change(&seek.at(&chain, 0.7).joints, &b[42]) <= 1e-9,
             "{name}: seek forward"
@@ -569,7 +656,16 @@ fn tracking_reaches_what_is_reachable_from_nearby() {
         for _ in 0..100 {
             let answer = random_joints(&chain, &mut rng);
             let goal = goal_of(kind, &fk(&chain, &answer));
-            let start: Vec<f64> = answer.iter().map(|q| q + rng.range(-0.05, 0.05)).collect();
+            // Within half a call's cap of the answer: 0.05 rad, or 5 mm of slide.
+            let start: Vec<f64> = (0..chain.dof())
+                .map(|i| {
+                    let near = match kinematics::dof_kind(&chain, i) {
+                        JointKind::Revolute => 0.05,
+                        JointKind::Prismatic => 0.005,
+                    };
+                    answer[i] + rng.range(-near, near)
+                })
+                .collect();
             let t = track(&chain, &goal, &start, &Options::default());
             if t.status != Status::OnTarget {
                 missed.push((t.position_error, t.rotation_error, t.iterations));
@@ -653,6 +749,10 @@ impl Problem for Disc {
         (-10.0, 10.0)
     }
 
+    fn cap(&self, _: usize, options: &Options) -> f64 {
+        options.max_step
+    }
+
     fn residual(&self, x: &[f64]) -> DVector<f64> {
         DVector::from_column_slice(&[x[0] - self.target[0], x[1] - self.target[1]])
     }
@@ -690,6 +790,460 @@ fn the_core_slides_along_a_margin_without_crossing_it() {
         (x[0] - closest.x).abs() < 1e-3 && (x[1] - closest.y).abs() < 1e-3,
         "{x:?}"
     );
+}
+
+/// Calls of [`track`] toward a goal that stays put, each from the last.
+fn settle(chain: &Chain, goal: &Goal, start: &[f64], calls: usize) -> Vec<Tracked> {
+    let mut previous = start.to_vec();
+    (0..calls)
+        .map(|_| {
+            let t = track(chain, goal, &previous, &Options::default());
+            assert_within_limits(chain, &t.joints);
+            previous = t.joints.clone();
+            t
+        })
+        .collect()
+}
+
+#[test]
+fn tracking_leaves_a_stretched_singular_start() {
+    // Fully stretched, the error's gradient over the joints is exactly zero
+    // for a goal straight inward; a nearby solution exists.
+    let arm = planar();
+    let goal = Goal::Position(Vector3::new(0.899, 0.0, 0.0));
+    let calls = settle(&arm, &goal, &[0.0, 0.0], 10);
+    assert!(
+        calls.iter().all(|t| t.status != Status::NoProgress),
+        "{calls:?}"
+    );
+    assert_eq!(calls.last().unwrap().status, Status::OnTarget);
+}
+
+#[test]
+fn tracking_reaches_a_goal_beside_a_singular_pose() {
+    // The UR5 at its zero pose is stretched out; a goal 1 cm inward at the
+    // same orientation has a solution about 0.26 rad away.
+    let arm = ur5();
+    let zero = vec![0.0; 6];
+    let tip = fk(&arm, &zero);
+    let p = tip.translation.vector;
+    let inward = -Vector3::new(p.x, p.y, 0.0).normalize() * 0.01;
+    let goal = Goal::Pose(Isometry3::from_parts(
+        Translation3::from(p + inward),
+        tip.rotation,
+    ));
+    let calls = settle(&arm, &goal, &zero, 6);
+    let first_on = calls.iter().position(|t| t.status == Status::OnTarget);
+    assert!(first_on.is_some_and(|k| k <= 4), "{calls:?}");
+    for t in &calls[..first_on.unwrap()] {
+        assert_eq!(t.status, Status::Lagging, "{t:?}");
+    }
+}
+
+#[test]
+fn no_progress_means_out_of_reach_or_pinned() {
+    // Out of reach and static: the chain settles at the closest pose, then
+    // holds it exactly and says it makes no progress.
+    let arm = long_arm();
+    let start = arm.defaults();
+    let tip = fk(&arm, &start);
+    let far = Goal::Pose(Isometry3::from_parts(
+        Translation3::new(2.0, 0.5, 0.6),
+        tip.rotation,
+    ));
+    let calls = settle(&arm, &far, &start, 80);
+    let held = &calls[60..];
+    assert!(
+        held.iter().all(|t| t.status == Status::NoProgress),
+        "{:?}",
+        held[0]
+    );
+    assert!(
+        held.iter().all(|t| t.joints == held[0].joints),
+        "the posture drifts"
+    );
+    // Pinned by a limit: the leg's toe asked above what the knee allows.
+    let leg = leg();
+    let up = Goal::Position(Vector3::new(0.05, 0.0, -0.05));
+    let start = solve_near(
+        &leg,
+        &Goal::Position(Vector3::new(0.05, 0.0, -0.35)),
+        &leg.defaults(),
+    )
+    .joints;
+    let calls = settle(&leg, &up, &start, 60);
+    assert_eq!(calls.last().unwrap().status, Status::NoProgress);
+    // Lagging only while the error falls.
+    for pair in calls.windows(2) {
+        if pair[1].status == Status::Lagging {
+            let e = |t: &Tracked| t.position_error;
+            assert!(e(&pair[1]) < e(&pair[0]), "{pair:?}");
+        }
+    }
+}
+
+#[test]
+fn a_redundant_arm_holds_its_posture_on_a_static_goal() {
+    // Reached, then left alone: no drift between calls.
+    let arm = long_arm();
+    let mut rng = Rng(41);
+    let answer = random_joints(&arm, &mut rng);
+    let goal = Goal::Pose(fk(&arm, &answer));
+    let start: Vec<f64> = answer.iter().map(|q| q + 0.002).collect();
+    let calls = settle(&arm, &goal, &start, 40);
+    let settled = calls
+        .iter()
+        .position(|t| t.status == Status::OnTarget)
+        .unwrap();
+    assert!(calls[settled..]
+        .iter()
+        .all(|t| t.joints == calls[settled].joints));
+    // Nudged back and forth around it, it returns to where it was.
+    let nudge = |dx: f64| {
+        let mut p = fk(&arm, &answer);
+        p.translation.vector.x += dx;
+        Goal::Pose(p)
+    };
+    let mut q = calls[settled].joints.clone();
+    for k in 0..40 {
+        let g = nudge(if k % 2 == 0 { 0.004 } else { -0.004 });
+        q = track(&arm, &g, &q, &Options::default()).joints;
+    }
+    let back = settle(&arm, &goal, &q, 5).pop().unwrap();
+    assert!(
+        largest_change(&back.joints, &calls[settled].joints) < 0.01,
+        "{:?}",
+        back.joints
+    );
+}
+
+#[test]
+fn a_chain_at_a_limit_slides_along_it() {
+    // The elbow may bend at most 0.5 rad; the goal wants more. The shoulder
+    // still turns the tip as near the goal as the bent elbow allows.
+    let mut arm = planar();
+    arm.joints[1].min = 0.0;
+    arm.joints[1].max = 0.5;
+    let reach = (0.5f64 + 0.4 * 0.5f64.cos()).hypot(0.4 * 0.5f64.sin());
+    let goal = Goal::Position(Vector3::new(0.0, 0.6, 0.0));
+    let calls = settle(&arm, &goal, &[1.0, 0.4], 30);
+    let last = calls.last().unwrap();
+    assert_eq!(last.joints[1], 0.5);
+    assert!(
+        (last.position_error - (reach - 0.6)).abs() < 1e-6,
+        "{last:?}"
+    );
+    assert_eq!(last.status, Status::NoProgress);
+    // Every call that moves reduces the error, at the limit as before it.
+    for pair in calls.windows(2) {
+        if pair[1].joints != pair[0].joints {
+            assert!(pair[1].position_error < pair[0].position_error, "{pair:?}");
+        }
+    }
+    let settled = calls
+        .iter()
+        .position(|t| t.status == Status::NoProgress)
+        .unwrap();
+    assert!(settled <= 8, "slides slowly: {settled} calls");
+}
+
+#[test]
+fn lagging_moves_straight() {
+    // Nearly half a turn round the base: a long catch-up, a cap at a time.
+    // No joint wanders off and back: together they travel at most a quarter
+    // further than they end up moving, and no joint more than half as far
+    // again as its own move plus half a radian (the first calls aim at an
+    // answer that 20 iterations have not settled yet).
+    let arm = ur5();
+    let home = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
+    let tip = fk(&arm, &home);
+    let turn = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 3.0);
+    let goal = Goal::Pose(Isometry3::from_parts(
+        Translation3::from(turn * tip.translation.vector),
+        turn * tip.rotation,
+    ));
+    let calls = settle(&arm, &goal, &home, 80);
+    let mut travel = [0.0; 6];
+    let mut previous = &home;
+    for t in &calls {
+        for (k, v) in travel.iter_mut().enumerate() {
+            *v += (t.joints[k] - previous[k]).abs();
+        }
+        assert!(largest_change(previous, &t.joints) <= 0.1 + 1e-12);
+        previous = &t.joints;
+    }
+    let net: Vec<f64> = (0..6).map(|k| (previous[k] - home[k]).abs()).collect();
+    for k in 0..6 {
+        assert!(
+            travel[k] <= 1.5 * net[k] + 0.5,
+            "joint {k}: travelled {} for {}",
+            travel[k],
+            net[k]
+        );
+    }
+    let (all, straight) = (travel.iter().sum::<f64>(), net.iter().sum::<f64>());
+    assert!(all <= 1.25 * straight, "travelled {all} for {straight}");
+}
+
+#[test]
+fn a_prismatic_joint_has_its_own_cap() {
+    let arm = long_arm();
+    let start = arm.defaults();
+    let mut target = arm.defaults();
+    target[0] = 0.0;
+    target[3] = 0.4;
+    let goal = Goal::Pose(fk(&arm, &target));
+    let options = Options::default();
+    let mut previous = start.clone();
+    for t in settle(&arm, &goal, &start, 40) {
+        assert!((t.joints[0] - previous[0]).abs() <= options.max_slide + 1e-12);
+        for (k, was) in previous.iter().enumerate().skip(1) {
+            assert!((t.joints[k] - was).abs() <= options.max_step + 1e-12);
+        }
+        previous = t.joints;
+    }
+}
+
+#[test]
+fn out_of_range_options_take_their_defaults() {
+    let arm = ur5();
+    let goal = Goal::Pose(fk(&arm, &[0.3, -1.0, 1.2, 0.1, 1.4, 0.2]));
+    let start = [0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
+    let wild = Options {
+        max_step: -1.0,
+        max_slide: f64::NAN,
+        iterations: 20,
+        min_step: -5.0,
+        position_spacing: 0.0,
+        rotation_spacing: f64::NEG_INFINITY,
+    };
+    assert_eq!(
+        track(&arm, &goal, &start, &wild),
+        track(&arm, &goal, &start, &Options::default())
+    );
+    let none = Options {
+        iterations: 0,
+        ..Options::default()
+    };
+    assert_eq!(track(&arm, &goal, &start, &none).joints, start);
+    let path = line(&Goal::Pose(fk(&arm, &start)), &goal).unwrap();
+    let mut c = Continuation::new(&arm, path, &start, wild).unwrap();
+    c.at(&arm, 0.5);
+}
+
+#[test]
+fn the_grid_keeps_every_step_within_the_spacing() {
+    let arm = leg();
+    let path = |s: f64| Goal::Position(Vector3::new(0.3 + 0.5 * s * s * s, 0.2, 0.0));
+    let options = Options::default();
+    let c = Continuation::new(&arm, path, &arm.defaults(), options).unwrap();
+    let n = c.points();
+    let mut longest: f64 = 0.0;
+    for k in 1..=n {
+        let (p, _) = goal_distance(&path((k - 1) as f64 / n as f64), &path(k as f64 / n as f64));
+        longest = longest.max(p);
+    }
+    assert!(
+        longest <= options.position_spacing,
+        "{longest} over {n} points"
+    );
+}
+
+#[test]
+fn goals_that_are_not_finite_move_nothing() {
+    let arm = leg();
+    let start = arm.defaults();
+    let from = fk(&arm, &start).translation.vector;
+    let to = from + Vector3::new(0.0, 0.0, 0.5);
+    // A grid sample that is not finite refuses the path.
+    let holed = move |s: f64| {
+        Goal::Position(if s == 0.5 {
+            Vector3::repeat(f64::NAN)
+        } else {
+            from.lerp(&to, s)
+        })
+    };
+    assert!(Continuation::new(&arm, holed, &start, Options::default()).is_none());
+    // One the grid misses stops the joints where they are.
+    let at = 0.123_456;
+    let pitted = move |s: f64| {
+        Goal::Position(if s == at {
+            Vector3::repeat(f64::NAN)
+        } else {
+            from.lerp(&to, s)
+        })
+    };
+    let mut c = Continuation::new(&arm, pitted, &start, Options::default()).unwrap();
+    let before = c.at(&arm, (at * c.points() as f64).floor() / c.points() as f64);
+    let there = c.at(&arm, at);
+    assert_eq!(there.joints, before.joints);
+    assert_eq!(there.status, Status::NoProgress);
+    let t = track(
+        &arm,
+        &Goal::Position(Vector3::new(f64::NAN, 0.0, 0.0)),
+        &start,
+        &Options::default(),
+    );
+    assert_eq!((t.joints, t.status), (start, Status::NoProgress));
+}
+
+#[test]
+fn seeking_back_starts_from_a_checkpoint_and_agrees_with_a_fresh_walk() {
+    let arm = leg();
+    let start = arm.defaults();
+    let from = fk(&arm, &start).translation.vector;
+    let to = from + Vector3::new(2.0, 0.5, 0.3);
+    let path = || line(&Goal::Position(from), &Goal::Position(to)).unwrap();
+    let mut walked = Continuation::new(&arm, path(), &start, Options::default()).unwrap();
+    assert!(walked.points() > 2 * CHECKPOINT);
+    walked.at(&arm, 1.0);
+    assert_eq!(walked.checkpoints.len(), walked.points() / CHECKPOINT + 1);
+    for s in [0.8, 0.1, 0.55] {
+        let back = walked.at(&arm, s);
+        let mut fresh = Continuation::new(&arm, path(), &start, Options::default()).unwrap();
+        assert_eq!(back, fresh.at(&arm, s));
+    }
+    // A seek back walks again from the checkpoint at or before it: at most
+    // a checkpoint's spacing of grid points, plus the step off the grid.
+    let walks = std::cell::Cell::new(0usize);
+    let counted = |s: f64| {
+        walks.set(walks.get() + 1);
+        path()(s)
+    };
+    let mut c = Continuation::new(&arm, counted, &start, Options::default()).unwrap();
+    c.at(&arm, 1.0);
+    walks.set(0);
+    c.at(&arm, 0.7);
+    assert!(0.7 * c.points() as f64 > 2.0 * CHECKPOINT as f64);
+    assert!(walks.get() <= CHECKPOINT + 1, "{} goals", walks.get());
+}
+
+#[test]
+fn a_fresh_solve_measures_free_joints_by_the_shorter_way_round() {
+    // A joint that turns without limits: 0.1 and 0.1 + 2π are one pose.
+    let arm = chain(
+        vec![dof("spin", f64::NEG_INFINITY, f64::INFINITY, 0.0)],
+        vec![revolute(0, Z), fixed([1.0, 0.0, 0.0], 0.0)],
+    );
+    let goal = Goal::Position(Vector3::new(0.1f64.cos(), 0.1f64.sin(), 0.0));
+    let turn = 2.0 * PI;
+    let s = solve_near(&arm, &goal, &[turn + 0.05]);
+    assert!(s.reached);
+    assert!((s.joints[0] - (turn + 0.1)).abs() < 1e-4, "{:?}", s.joints);
+    let s = solve_near(&arm, &goal, &[-turn - 0.3]);
+    assert!((s.joints[0] - (0.1 - turn)).abs() < 1e-4, "{:?}", s.joints);
+}
+
+/// The plane's lens where two unit discs, centred half a metre either side
+/// of the origin, overlap.
+struct Lens {
+    target: [f64; 2],
+}
+
+impl Problem for Lens {
+    fn variables(&self) -> usize {
+        2
+    }
+
+    fn bounds(&self, _: usize) -> (f64, f64) {
+        (-10.0, 10.0)
+    }
+
+    fn cap(&self, _: usize, options: &Options) -> f64 {
+        options.max_step
+    }
+
+    fn residual(&self, x: &[f64]) -> DVector<f64> {
+        DVector::from_column_slice(&[x[0] - self.target[0], x[1] - self.target[1]])
+    }
+
+    fn linearize(&self, x: &[f64]) -> (DVector<f64>, DMatrix<f64>) {
+        (self.residual(x), DMatrix::identity(2, 2))
+    }
+
+    fn converged(&self, x: &[f64]) -> bool {
+        self.residual(x).norm() < 1e-9
+    }
+
+    fn margins(&self, x: &[f64]) -> Option<Margins> {
+        let (a, b) = (x[0] + 0.5, x[0] - 0.5);
+        Some((
+            DVector::from_column_slice(&[1.0 - a * a - x[1] * x[1], 1.0 - b * b - x[1] * x[1]]),
+            DMatrix::from_row_slice(2, 2, &[-2.0 * a, -2.0 * x[1], -2.0 * b, -2.0 * x[1]]),
+        ))
+    }
+}
+
+#[test]
+fn the_core_keeps_two_margins_at_once() {
+    // Drawn straight up and a little right from inside the lens: it slides
+    // along one disc's edge into the lens's upper corner, where both
+    // margins hold it.
+    let lens = Lens { target: [0.3, 2.0] };
+    let options = Options::default();
+    let mut x = vec![0.1, -0.2];
+    for _ in 0..40 {
+        let (next, _, _) = step(&lens, &x, &options);
+        assert!(largest_change(&x, &next) <= options.max_step + 1e-12);
+        let (m, _) = lens.margins(&next).unwrap();
+        assert!(m.iter().all(|v| *v >= 0.0), "{next:?}");
+        x = next;
+    }
+    let corner = [0.0, 0.75f64.sqrt()];
+    assert!(largest_change(&x, &corner) < 1e-4, "{x:?}");
+    assert_eq!(step(&lens, &x, &options).1, Status::NoProgress);
+}
+
+#[test]
+fn tracking_handles_direction_goals_and_tiny_chains() {
+    // A look-at: the UR5's tool axis follows a point along a line.
+    let arm = ur5();
+    let home = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
+    let tip = fk(&arm, &home);
+    let aim = Vector3::z();
+    let ahead = tip.translation.vector + tip.rotation * aim * 0.5;
+    let goals: Vec<Goal> = (0..=FRAMES)
+        .map(|i| Goal::Direction {
+            point: ahead + Vector3::new(0.0, 0.2, 0.0) * (i as f64 / FRAMES as f64),
+            aim,
+        })
+        .collect();
+    let frames = follow(&arm, &goals, &home);
+    assert!(frames.iter().all(|t| t.status == Status::OnTarget));
+    assert!(frames
+        .windows(2)
+        .all(|w| largest_change(&w[0].joints, &w[1].joints) < 0.02));
+    // One joint: a link swung round its circle.
+    let one = chain(
+        vec![dof("swing", -PI, PI, 0.0)],
+        vec![revolute(0, Z), fixed([0.3, 0.0, 0.0], 0.0)],
+    );
+    let goals: Vec<Goal> = (0..=FRAMES)
+        .map(|i| {
+            let a = 1.2 * i as f64 / FRAMES as f64;
+            Goal::Position(Vector3::new(0.3 * a.cos(), 0.3 * a.sin(), 0.0))
+        })
+        .collect();
+    let frames = follow(&one, &goals, &[0.0]);
+    assert!(frames.iter().all(|t| t.status == Status::OnTarget));
+    assert!((frames.last().unwrap().joints[0] - 1.2).abs() < 1e-4);
+    // No joints: nothing moves, and the status says whether the fixed tip
+    // meets the goal.
+    let none = chain(Vec::new(), vec![fixed([0.3, 0.0, 0.0], 0.0)]);
+    let here = track(
+        &none,
+        &Goal::Position(Vector3::new(0.3, 0.0, 0.0)),
+        &[],
+        &Options::default(),
+    );
+    assert_eq!((here.joints.len(), here.status), (0, Status::OnTarget));
+    let away = track(
+        &none,
+        &Goal::Position(Vector3::new(0.0, 0.3, 0.0)),
+        &[],
+        &Options::default(),
+    );
+    assert_eq!(away.status, Status::NoProgress);
 }
 
 /// Native time per tracking call on each chain, in reach and out of reach.
