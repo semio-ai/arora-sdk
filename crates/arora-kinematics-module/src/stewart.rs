@@ -57,6 +57,8 @@ use crate::tracking::{track_problem, MarginSource, Options, PlatformProblem, Sta
 
 mod sweep;
 
+type ProjectionPredicate<'a> = &'a dyn Fn(&Isometry3<f64>) -> bool;
+
 /// A Stewart platform as a rig file names it: every node by its `RobotData`
 /// id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,7 +459,7 @@ impl Stewart {
         request: &Isometry3<f64>,
         from: &Isometry3<f64>,
         extra: Option<&dyn MarginSource<Isometry3<f64>>>,
-        accept: Option<&dyn Fn(&Isometry3<f64>) -> bool>,
+        accept: Option<ProjectionPredicate<'_>>,
     ) -> Option<(Isometry3<f64>, Vec<f64>, bool)> {
         if !finite_pose(from) || !finite_pose(request) || !self.distance(from, request).is_finite()
         {
