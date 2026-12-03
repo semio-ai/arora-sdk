@@ -2024,8 +2024,7 @@ fn a_mixed_walk_does_not_depend_on_the_sampling_rate_or_seeking() {
 
 /// The six-joint arm's tip at `start`, held for a 10-second path but for one
 /// excursion of 5 cm along x and back, shaped by `away` (0 at rest, 1 at
-/// the far end), which lies between two of the samples the grid is first
-/// measured at.
+/// the far end).
 fn excursion(arm: &Chain, start: &[f64], away: fn(f64) -> f64) -> impl Fn(f64) -> Goal {
     let tip = fk(arm, start);
     move |s: f64| {
@@ -2061,11 +2060,26 @@ fn worst_error_at_1200_frames(away: fn(f64) -> f64, settle: usize) -> (f64, usiz
 
 #[test]
 fn a_goal_out_and_back_within_a_coarse_interval_is_followed() {
-    // Out over 9 ms of the 10 seconds and back over as many, between two
-    // measuring samples: the coarse grid sees a goal that never moves.
+    // Out over 75 ms of the 10 seconds and back over as many: whether the
+    // grid's measure samples it or not, the tip follows it.
     let (worst, n, split) =
         worst_error_at_1200_frames(|s| (1.0 - ((s - 0.5078) / 0.0075).abs()).max(0.0), 0);
     eprintln!("{n} coarse steps of {split}; worst position error {worst:.2e} m");
+    assert!(worst <= solver().position_tolerance, "{worst} m");
+}
+
+#[test]
+fn a_smooth_move_out_and_back_within_one_coarse_interval_is_followed() {
+    // 4 cm out and back within 7 ms, between two of the 128 measuring
+    // samples, so the whole path is one coarse interval; no fine step is
+    // longer than the spacing, so only the distance from the interval's
+    // start shows that one call from there cannot follow it.
+    let (worst, n, split) = worst_error_at_1200_frames(
+        |s| 0.8 * (1.0 - ((s - 0.503_906_25) / 0.0035).abs()).max(0.0),
+        0,
+    );
+    eprintln!("{n} coarse steps of {split}; worst position error {worst:.2e} m");
+    assert_eq!((n, split), (1, 1200));
     assert!(worst <= solver().position_tolerance, "{worst} m");
 }
 

@@ -112,7 +112,11 @@ from the previous answer instead:
   behind catches up a cap per fine step). An interval is walked in its fine
   steps when the answer at its start is not on target, or when the goal at
   one of its fine points strays further than the spacings from the goal at
-  its start (a turn out and back, or a jump); otherwise it is one call. A chain on target the whole way costs one
+  its start (a turn out and back, or a jump); otherwise it is one call. At
+  the default `catch_up_points` of 1 there is no fine grid, so a goal that
+  moves out and back between two coarse points is not followed and a chain
+  catches up only a cap per coarse step; a caller that wants either sets
+  it, typically to the path's duration times a frame rate. A chain on target the whole way costs one
   call per coarse step, however dense the catch-up grid. The joints at a
   parameter do not depend on the rate it is sampled at or on seeking. A
   path with a goal that is not finite, or that needs more than
