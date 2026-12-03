@@ -1,21 +1,30 @@
 use std::f64::consts::PI;
 
-use nalgebra::Isometry3;
+use nalgebra::{Isometry3, Vector3};
 
 use super::{Rod, Stewart};
 
 impl Stewart {
-    /// Lower bounds on the rod and motor margins for every pose within the
-    /// given translation and rotation distances of a centre pose.
+    /// Lower bounds on rod and motor margins along a segment in a linear
+    /// translation and rotation-vector chart. The centre is the segment's
+    /// midpoint, and the radii bound its pose motion from that midpoint.
+    /// Half the rotation-vector change also bounds the angular radius.
     pub(crate) fn sweep_lower_bounds(
         &self,
         centre: &Isometry3<f64>,
         translation_radius: f64,
         rotation_radius: f64,
+        from: &Isometry3<f64>,
+        to: &Isometry3<f64>,
     ) -> Option<Vec<f64>> {
         let mut margins = Vec::with_capacity(3 * self.rods.len());
         for rod in &self.rods {
-            margins.extend(rod.sweep_margins(centre, translation_radius, rotation_radius)?);
+            margins.extend(rod.sweep_margins(
+                centre,
+                translation_radius,
+                rotation_radius,
+                Some([from, to]),
+            )?);
         }
         Some(margins)
     }
@@ -27,6 +36,7 @@ impl Rod {
         centre: &Isometry3<f64>,
         translation_radius: f64,
         rotation_radius: f64,
+        segment: Option<[&Isometry3<f64>; 2]>,
     ) -> Option<[f64; 3]> {
         let q = self
             .frame
@@ -57,17 +67,14 @@ impl Rod {
         let ratio_low = ratio - ratio_motion;
         let ratio_high = ratio + ratio_motion;
         let reach = 1.0 - ratio_low.abs().max(ratio_high.abs());
-        if reach < 0.0 {
-            return None;
-        }
 
         // The coefficient disk bounds the change of atan2. acos decreases
         // across the ratio interval, so the selected branch gives both
         // endpoints of the motor angle interval before wrapping.
         let phase = b.atan2(a);
         let phase_motion = (coefficient_motion / radius).asin() + padding;
-        let branch_low = self.branch * ratio_high.acos();
-        let branch_high = self.branch * ratio_low.acos();
+        let branch_low = self.branch * ratio_high.clamp(-1.0, 1.0).acos();
+        let branch_high = self.branch * ratio_low.clamp(-1.0, 1.0).acos();
         let mut lower = phase - phase_motion + branch_low.min(branch_high);
         let mut upper = phase + phase_motion + branch_low.max(branch_high);
         if !lower.is_finite() || !upper.is_finite() {
@@ -76,7 +83,8 @@ impl Rod {
         let turns = ((lower + PI) / (2.0 * PI)).floor();
         lower -= turns * 2.0 * PI;
         upper -= turns * 2.0 * PI;
-        if upper >= PI {
+        let wraps = upper >= PI;
+        if wraps {
             (lower, upper) = (-PI, PI);
         }
         let lower = if self.motor.min == f64::NEG_INFINITY {
@@ -89,13 +97,81 @@ impl Rod {
         } else {
             self.motor.max - upper
         };
-        Some([reach, lower, upper])
+        let mut bounds = [reach, lower, upper];
+        if let Some([from, to]) = segment.filter(|_| bounds.iter().any(|&bound| bound < 0.0)) {
+            let motor_anchor = |pose: &Isometry3<f64>| {
+                self.frame
+                    .inverse_transform_point(&pose.transform_point(&self.anchor.into()))
+                    .coords
+            };
+            let from_anchor = motor_anchor(from);
+            let chord = motor_anchor(to) - from_anchor;
+            // Along a linear rotation-vector segment, the second derivative
+            // of the rotation matrix exponential is bounded by the squared
+            // rotation-vector change. The velocity differs from its mean
+            // (the chord) by at most half that acceleration bound.
+            let velocity_error =
+                2.0 * self.anchor.norm() * rotation_radius.powi(2) + padding * (1.0 + q.norm());
+            let moving_inward = |horn: Vector3<f64>, sign: f64| {
+                let radial = q - horn;
+                let rate_error =
+                    anchor_motion * chord.norm() + (radial.norm() + anchor_motion) * velocity_error;
+                sign * radial.dot(&chord) > rate_error
+            };
+            let (from_angle, from_ratio) = self.solution(from);
+            let cross = self.axis.cross(&across);
+            if reach < 0.0 {
+                // Project the two coefficients onto their unit direction at
+                // the start. This lower-bounds their norm and is exact at
+                // the start. Each resulting inequality is a squared distance
+                // from the anchor to a fixed point on the horn's circle.
+                let a = from_anchor.dot(&across);
+                let b = from_anchor.dot(&cross);
+                let r = a.hypot(b);
+                if r > 0.0 {
+                    let projection = (a * across + b * cross) / r;
+                    let lower_ok = ratio_low >= -1.0
+                        || (from_ratio >= -1.0 && moving_inward(along - projection, 1.0));
+                    let upper_ok = ratio_high <= 1.0
+                        || (from_ratio <= 1.0 && moving_inward(along + projection, -1.0));
+                    if lower_ok && upper_ok {
+                        bounds[0] = 0.0;
+                    }
+                }
+            }
+            if !wraps {
+                let phase = phase - turns * 2.0 * PI;
+                let (branch_min, branch_max) = if self.branch > 0.0 {
+                    (0.0, PI)
+                } else {
+                    (-PI, 0.0)
+                };
+                for (row, limit, direction) in [(1, self.motor.min, 1.0), (2, self.motor.max, -1.0)]
+                {
+                    let relative = limit - phase;
+                    if bounds[row] < 0.0
+                        && direction * (from_angle - limit) >= 0.0
+                        && relative - phase_motion >= branch_min
+                        && relative + phase_motion <= branch_max
+                    {
+                        // On this branch, the sign of the squared rod length
+                        // error at the limiting motor angle determines which
+                        // side of the limit contains the solution.
+                        let horn = along + across * limit.cos() + cross * limit.sin();
+                        if moving_inward(horn, -direction * self.branch) {
+                            bounds[row] = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        Some(bounds)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use nalgebra::{Translation3, UnitQuaternion, Vector3};
+    use nalgebra::{Translation3, UnitQuaternion};
 
     use super::*;
     use crate::chain::Dof;
@@ -123,7 +199,7 @@ mod tests {
         let rod = test_rod(3.0_f64.sqrt(), Vector3::x());
         let centre = Isometry3::translation(0.0, 1.0, 0.0);
         let rotation = 0.02;
-        let bounds = rod.sweep_margins(&centre, 0.0, rotation).unwrap();
+        let bounds = rod.sweep_margins(&centre, 0.0, rotation, None).unwrap();
         let endpoint = Isometry3::from_parts(
             centre.translation,
             UnitQuaternion::from_axis_angle(&Vector3::z_axis(), rotation),
@@ -137,10 +213,24 @@ mod tests {
         let rod = test_rod(2.0_f64.sqrt(), Vector3::zeros());
         let centre = Isometry3::translation(1.0, 0.0, 0.0);
         let translation = 0.01;
-        let bounds = rod.sweep_margins(&centre, translation, 0.0).unwrap();
+        let bounds = rod.sweep_margins(&centre, translation, 0.0, None).unwrap();
         let endpoint = Translation3::new(translation, 0.0, 0.0) * centre;
         let (_, ratio) = rod.solution(&endpoint);
         assert!(bounds[0] <= 1.0 - ratio.abs(), "{bounds:?}, ratio {ratio}");
+    }
+
+    #[test]
+    fn sweep_can_retreat_from_exact_rod_reach() {
+        let rod = test_rod(1.0, Vector3::zeros());
+        let from = Isometry3::translation(2.0, 0.0, 0.0);
+        let to = Isometry3::translation(1.96, 0.0, 0.0);
+        let mid = Isometry3::translation(1.98, 0.0, 0.0);
+        assert_eq!(rod.solution(&from).1, 1.0);
+
+        let bounds = rod
+            .sweep_margins(&mid, 0.02, 0.0, Some([&from, &to]))
+            .unwrap();
+        assert!(bounds.iter().all(|&bound| bound >= 0.0), "{bounds:?}");
     }
 
     #[test]
@@ -150,7 +240,7 @@ mod tests {
         let translation = Vector3::new(0.01, -0.01, 0.015);
         let rotation = Vector3::new(0.02, 0.005, -0.015);
         let bounds = rod
-            .sweep_margins(&centre, translation.norm(), rotation.norm())
+            .sweep_margins(&centre, translation.norm(), rotation.norm(), None)
             .unwrap();
         assert!(bounds.iter().all(|v| *v > 0.0));
         for sample in -20..=20 {
@@ -170,11 +260,11 @@ mod tests {
                 .zip(bounds)
                 .all(|(&actual, lower)| actual >= lower));
         }
-        assert!(rod.sweep_margins(&centre, 2.0, 0.0).is_none());
+        assert!(rod.sweep_margins(&centre, 2.0, 0.0, None).is_none());
 
         rod.length = 5.0_f64.sqrt();
         let seam = Isometry3::translation(0.8, 1.3, -0.1);
-        let margins = rod.sweep_margins(&seam, 0.000_1, 0.0).unwrap();
+        let margins = rod.sweep_margins(&seam, 0.000_1, 0.0, None).unwrap();
         assert!(margins[1] < 0.0 && margins[2] < 0.0);
     }
 }

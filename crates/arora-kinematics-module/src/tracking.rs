@@ -589,7 +589,8 @@ pub trait Problem {
 
     /// Certified lower bounds for the mechanism margins across the
     /// coordinate segment. `None` means the segment cannot be certified
-    /// by this method.
+    /// by this method. The sweep can query the same segment in either
+    /// direction and use the tighter bound for each row.
     fn mechanism_sweep_lower_bounds(&self, _from: &[f64], _to: &[f64]) -> Option<DVector<f64>> {
         None
     }

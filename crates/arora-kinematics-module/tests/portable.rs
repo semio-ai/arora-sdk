@@ -198,6 +198,49 @@ fn platform_tracking_distinguishes_declared_limits_from_mechanical_reach() {
 }
 
 #[test]
+fn platform_transition_can_retreat_from_the_mechanical_edge() {
+    let platform = platform();
+    let origin = platform.zero;
+    let outside = Translation3::new(0.0, 0.0, 0.05) * origin;
+    let options = Options::default();
+    let mut pose = origin;
+    let mut stall = Stall::default();
+    let mut transition = TransitionState::default();
+    let mut step = |pose, target| {
+        let problem = PlatformProblem::new(&platform, target, &pose);
+        let sample = transition
+            .step(
+                &problem,
+                problem.start(),
+                &options,
+                ContinuationOptions::default(),
+                &mut stall,
+                TransitionConstraints::default(),
+            )
+            .unwrap();
+        assert!(problem.motors(&sample.variables).is_some());
+        (problem.pose(&sample.variables), sample)
+    };
+    for _ in 0..40 {
+        (pose, _) = step(pose, &outside);
+    }
+    assert!(pose.translation.z - origin.translation.z > 0.02);
+    let edge = PlatformProblem::new(&platform, &outside, &pose);
+    assert!(edge.mechanism_margins(edge.start()).min() < 1e-7);
+
+    let (retreat, first) = step(pose, &origin);
+    assert!(!first.held_by_mechanism, "{first:?}");
+    assert!(!first.uncertified_sweep, "{first:?}");
+    assert!(retreat.translation.z < pose.translation.z);
+    pose = retreat;
+    for _ in 0..39 {
+        (pose, _) = step(pose, &origin);
+    }
+    assert!((pose.translation.vector - origin.translation.vector).norm() < 1e-6);
+    assert!(pose.rotation.angle_to(&origin.rotation) < 1e-6);
+}
+
+#[test]
 fn platform_tracking_and_lag_cap_translation_and_rotation_by_norm() {
     let platform = platform();
     let origin = platform.zero;

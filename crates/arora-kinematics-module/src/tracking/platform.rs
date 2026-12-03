@@ -228,6 +228,8 @@ impl Problem for PlatformProblem<'_> {
                 &self.pose(&midpoint),
                 translation.norm() * 0.5,
                 rotation.norm() * 0.5,
+                &self.pose(from),
+                &self.pose(to),
             )
             .map(DVector::from_vec)
     }

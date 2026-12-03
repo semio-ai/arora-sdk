@@ -105,7 +105,8 @@ pub type DeclaredMargins<'a> = dyn Fn(&[f64]) -> DVector<f64> + 'a;
 
 /// Lower bounds on every margin across the linear variable segment from
 /// the first state to the second. Row order must match the source. Return
-/// `None` when this bound cannot be calculated.
+/// `None` when this bound cannot be calculated. The sweep may query either
+/// endpoint first and use the tighter bound for each row.
 pub type SweepBounds<'a> = dyn Fn(&[f64], &[f64]) -> Option<DVector<f64>> + 'a;
 
 #[derive(Clone, Copy, Default)]
@@ -284,6 +285,31 @@ fn interpolate(from: &[f64], to: &[f64], fraction: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Both calls bound the same interval, even when the bound is based on
+/// distance travelled from its first endpoint. A reverse bound can
+/// certify a departure from contact without relaxing the margin.
+fn certify_bounds(
+    from: &[f64],
+    to: &[f64],
+    rows: usize,
+    ignore: impl Fn(usize) -> bool,
+    bounds: impl Fn(&[f64], &[f64]) -> Option<DVector<f64>>,
+) -> bool {
+    let forward = bounds(from, to).filter(|values| values.len() == rows);
+    let valid = |values: Option<&DVector<f64>>, row| {
+        values.is_some_and(|values| {
+            let lower: f64 = values[row];
+            lower.is_finite() && lower >= 0.0
+        })
+    };
+    let certified = |row| ignore(row) || valid(forward.as_ref(), row);
+    if (0..rows).all(certified) {
+        return true;
+    }
+    let reverse = bounds(to, from).filter(|values| values.len() == rows);
+    (0..rows).all(|row| certified(row) || valid(reverse.as_ref(), row))
+}
+
 struct PointCheck {
     mechanism: bool,
     declared: Vec<bool>,
@@ -372,17 +398,18 @@ impl<P: Problem + ?Sized> Sweep<'_, P> {
         let keep = self.limits == LimitsMode::KeepWithinLimits;
         let certified_mechanism = end.mechanism
             && (self.mechanism_rows == 0
-                || self
-                    .constraints
-                    .mechanism_lower_bounds
-                    .map_or_else(
-                        || self.problem.mechanism_sweep_lower_bounds(from, to),
-                        |bounds| bounds(from, to),
-                    )
-                    .is_some_and(|bounds| {
-                        bounds.len() == self.mechanism_rows
-                            && bounds.iter().all(|&v| v.is_finite() && v >= 0.0)
-                    }));
+                || certify_bounds(
+                    from,
+                    to,
+                    self.mechanism_rows,
+                    |_| false,
+                    |from, to| {
+                        self.constraints.mechanism_lower_bounds.map_or_else(
+                            || self.problem.mechanism_sweep_lower_bounds(from, to),
+                            |bounds| bounds(from, to),
+                        )
+                    },
+                ));
         if certified_mechanism && !keep {
             self.record(end);
         }
@@ -394,12 +421,13 @@ impl<P: Problem + ?Sized> Sweep<'_, P> {
                     .constraints
                     .declared_lower_bounds
                     .is_some_and(|bounds| {
-                        bounds(from, to).is_some_and(|bounds| {
-                            bounds.len() == self.violated.len()
-                                && bounds.iter().zip(&self.violated).all(|(&lower, &seen)| {
-                                    (!keep && seen) || (lower.is_finite() && lower >= 0.0)
-                                })
-                        })
+                        certify_bounds(
+                            from,
+                            to,
+                            self.violated.len(),
+                            |row| !keep && self.violated[row],
+                            bounds,
+                        )
                     });
 
         if certified_mechanism && certified_declared {
@@ -588,12 +616,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, collections::BTreeMap};
 
-    use nalgebra::{DMatrix, Vector3};
+    use nalgebra::{DMatrix, Matrix4, Translation3, Vector3};
 
     use super::*;
-    use crate::tracking::Alternate;
+    use crate::{
+        clearance::{Clearance, ClearanceSpec, LinkMotion, LinkTransforms},
+        tracking::Alternate,
+    };
 
     struct Folded<'a> {
         target: f64,
@@ -657,6 +688,116 @@ mod tests {
             0.0
         };
         Some(DVector::from_element(1, nearest - 0.25))
+    }
+
+    #[test]
+    fn sweep_can_retreat_from_an_exact_declared_limit() {
+        let problem = Folded {
+            target: 0.5,
+            max: 1.0,
+            searches: None,
+        };
+        let declared = |x: &[f64]| DVector::from_element(1, x[0]);
+        let bound = |from: &[f64], to: &[f64]| {
+            Some(DVector::from_element(1, from[0] - (to[0] - from[0]).abs()))
+        };
+        let constraints = TransitionConstraints {
+            declared: Some(&declared),
+            declared_lower_bounds: Some(&bound),
+            ..TransitionConstraints::default()
+        };
+        let sweep = |from, to| {
+            constrain_step(
+                &problem,
+                &[from],
+                &[to],
+                LimitsMode::KeepWithinLimits,
+                constraints,
+            )
+            .unwrap()
+        };
+        let at_limit = sweep(0.5, 0.0);
+        assert_eq!(at_limit.variables, [0.0]);
+        assert!(!at_limit.held_by_limits);
+        assert_eq!(declared(&at_limit.variables)[0], 0.0);
+        let returned = sweep(at_limit.variables[0], 0.5);
+        assert_eq!(returned.variables, [0.5]);
+        assert!(!returned.held_by_limits);
+        assert!(!returned.uncertified_sweep);
+    }
+
+    #[test]
+    fn sweep_can_retreat_from_clearance_but_cannot_cross_it() {
+        let problem = Folded {
+            target: 0.75,
+            max: 1.0,
+            searches: None,
+        };
+        let spec: ClearanceSpec = serde_json::from_str(
+            r#"{
+                "shapes": [
+                    {"link":"fixed","shape":{"kind":"sphere","radius":0.125}},
+                    {"link":"moving","shape":{"kind":"sphere","radius":0.125}}
+                ],
+                "pairs": [{"links":["fixed","moving"],"gap":0.125}]
+            }"#,
+        )
+        .unwrap();
+        let transforms = |x: f64| -> LinkTransforms {
+            BTreeMap::from([
+                ("fixed".into(), Matrix4::identity()),
+                (
+                    "moving".into(),
+                    Translation3::new(x, 0.0, 0.0).to_homogeneous(),
+                ),
+            ])
+        };
+        let clearance = Clearance::prepare(&spec, &[], &transforms(0.75)).unwrap();
+        let declared = |x: &[f64]| clearance.evaluate(&transforms(x[0])).unwrap();
+        let bound = |from: &[f64], to: &[f64]| {
+            let motion = BTreeMap::from([
+                ("fixed".into(), LinkMotion::default()),
+                (
+                    "moving".into(),
+                    LinkMotion {
+                        translation: (to[0] - from[0]).abs(),
+                        rotation: 0.0,
+                    },
+                ),
+            ]);
+            clearance
+                .swept_lower_bounds(&transforms(from[0]), &motion)
+                .ok()
+        };
+        let constraints = TransitionConstraints {
+            declared: Some(&declared),
+            declared_lower_bounds: Some(&bound),
+            ..TransitionConstraints::default()
+        };
+        let sweep = |from, to| {
+            constrain_step(
+                &problem,
+                &[from],
+                &[to],
+                LimitsMode::KeepWithinLimits,
+                constraints,
+            )
+            .unwrap()
+        };
+        let edge = sweep(0.75, 0.375);
+        assert_eq!(edge.variables, [0.375]);
+        assert_eq!(declared(&edge.variables)[0], 0.0);
+        let returned = sweep(edge.variables[0], 0.75);
+        assert_eq!(returned.variables, [0.75]);
+        assert!(!returned.held_by_limits);
+        assert!(!returned.uncertified_sweep);
+
+        let other_side = -0.375;
+        assert_eq!(declared(&[other_side])[0], 0.0);
+        let crossed = sweep(edge.variables[0], other_side);
+        assert_eq!(crossed.variables, edge.variables);
+        assert!(crossed.held_by_limits);
+        assert_eq!(crossed.violated_margins, [0]);
     }
 
     #[test]
