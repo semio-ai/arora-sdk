@@ -1730,3 +1730,56 @@ fn tracking_timing() {
         summary(name, "", us, 500.0);
     }
 }
+
+#[test]
+fn a_chain_with_every_joint_held_does_not_move() {
+    let arm = planar().holding(&["shoulder".into(), "elbow".into()]);
+    let start = vec![0.3, -0.4];
+    let there = Goal::Pose(fk(&arm, &start));
+    let elsewhere = Goal::Position(fk(&arm, &[1.0, 0.5]).translation.vector);
+
+    let missed = track(&arm, &elsewhere, &start, &Options::default());
+    assert_eq!(missed.joints, start);
+    assert_eq!(missed.status, Status::NoProgress);
+    assert_eq!(missed.iterations, 0);
+    assert!(missed.position_error > 0.1);
+    assert_eq!(missed, track(&arm, &elsewhere, &start, &Options::default()));
+
+    let met = track(&arm, &there, &start, &Options::default());
+    assert_eq!(met.joints, start);
+    assert_eq!(met.status, Status::OnTarget);
+}
+
+#[test]
+fn a_continuation_over_a_chain_with_every_joint_held_stays_put() {
+    let arm = planar().holding(&["shoulder".into(), "elbow".into()]);
+    let start = vec![0.3, -0.4];
+    let from = fk(&arm, &start).translation.vector;
+    let to = fk(&arm, &[1.0, 0.5]).translation.vector;
+    let path = |s: f64| Goal::Position(from + (to - from) * s);
+    let mut walk = Continuation::new(&arm, path, &start, Options::default()).unwrap();
+    for s in [0.0, 0.4, 1.0, 0.2] {
+        let at = walk.at(&arm, s);
+        assert_eq!(at.joints, start);
+        assert_eq!(
+            at.status,
+            if s == 0.0 {
+                Status::OnTarget
+            } else {
+                Status::NoProgress
+            }
+        );
+    }
+}
+
+#[test]
+fn a_fresh_solve_with_every_joint_held_returns_the_reference() {
+    let arm = planar().holding(&["shoulder".into(), "elbow".into()]);
+    let reference = vec![0.3, -0.4];
+    let goal = Goal::Position(fk(&arm, &[1.0, 0.5]).translation.vector);
+    let solution = solve_near(&arm, &goal, &reference);
+    assert_eq!(solution.joints, reference);
+    assert!(!solution.reached);
+    assert!(solution.position_error > 0.1);
+    assert_eq!(solution, solve_near(&arm, &goal, &reference));
+}

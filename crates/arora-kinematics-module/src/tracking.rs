@@ -510,7 +510,9 @@ pub(crate) fn step<P: Problem>(
     if problem.converged(&x0) {
         return (x0, Status::OnTarget, 0);
     }
-    if n == 0 {
+    // With no free variable (no joints, or every one held) nothing can move,
+    // and the solve below has nothing to work on.
+    if (0..n).all(|i| lo[i] >= hi[i]) {
         return (x0, Status::NoProgress, 0);
     }
     let caps: Vec<f64> = (0..n).map(|i| problem.cap(i, &options)).collect();
