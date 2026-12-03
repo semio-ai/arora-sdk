@@ -54,6 +54,8 @@ use crate::chain::{chain_from_gltf, fixed_isometry, glb_json, Chain, Dof, Solver
 use crate::kinematics::{self, pose_from, pose_to_array, Goal, Solution};
 use crate::mechanism::{Answer, Info, Kind, Mechanism};
 
+mod sweep;
+
 /// A Stewart platform as a rig file names it: every node by its `RobotData`
 /// id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
