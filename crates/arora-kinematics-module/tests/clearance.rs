@@ -1,0 +1,71 @@
+use arora_kinematics_module::clearance::{
+    Clearance, ClearanceSpec, LinkPair, LinkShape, LinkTransforms, Shape,
+};
+use nalgebra::Translation3;
+
+fn transforms(a: f64, b: f64) -> LinkTransforms {
+    [
+        (
+            "a".to_owned(),
+            Translation3::new(a, 0.0, 0.0).to_homogeneous(),
+        ),
+        (
+            "b".to_owned(),
+            Translation3::new(b, 0.0, 0.0).to_homogeneous(),
+        ),
+    ]
+    .into_iter()
+    .collect()
+}
+
+#[test]
+fn public_clearance_reports_overlap_tangency_and_gap_breach() {
+    let spec = ClearanceSpec {
+        shapes: ["a", "b"]
+            .into_iter()
+            .map(|link| LinkShape {
+                link: link.to_owned(),
+                shape: Shape::Sphere { radius: 0.05 },
+                link_from_shape: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+            })
+            .collect(),
+        pairs: vec![LinkPair {
+            links: ["a".to_owned(), "b".to_owned()],
+            gap: 0.03,
+        }],
+    };
+    let rest = transforms(0.0, 0.2);
+    let clearance = Clearance::prepare(&spec, &[], &rest).expect("valid clearance declaration");
+    assert_eq!(clearance.pairs().len(), 1);
+    assert_eq!(
+        clearance.pair_breach(0, &transforms(0.0, 0.05)).unwrap(),
+        Some(true)
+    );
+    // Tangency breaches the prescribed gap, but has no overlap depth.
+    assert_eq!(
+        clearance
+            .pair_clearance(0, &transforms(0.0, 0.1))
+            .unwrap()
+            .margin,
+        -0.03
+    );
+    assert_eq!(
+        clearance.pair_breach(0, &transforms(0.0, 0.1)).unwrap(),
+        Some(false)
+    );
+    // The shapes are separated, but less than the required 0.03 m gap.
+    let within_gap = clearance
+        .pair_clearance(0, &transforms(0.0, 0.12))
+        .unwrap()
+        .margin;
+    assert!((within_gap - -0.01).abs() < 1e-9);
+    assert_eq!(
+        clearance.pair_breach(0, &transforms(0.0, 0.12)).unwrap(),
+        Some(false)
+    );
+}
