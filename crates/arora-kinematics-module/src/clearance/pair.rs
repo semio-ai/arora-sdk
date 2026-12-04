@@ -227,6 +227,20 @@ impl PreparedPair {
         frame_from_fixed: &Matrix4<f64>,
         cache: &mut PairCache,
     ) -> Result<()> {
+        self.validate(frame_from_moving, frame_from_fixed)?;
+        let count = self.moving.pieces.len() * self.fixed.pieces.len();
+        if cache.directions.len() != count {
+            cache.directions = vec![Vector3::zeros(); count];
+            cache.bounds = vec![f64::NEG_INFINITY; count];
+        }
+        Ok(())
+    }
+
+    fn validate(
+        &self,
+        frame_from_moving: &Matrix4<f64>,
+        frame_from_fixed: &Matrix4<f64>,
+    ) -> Result<()> {
         ensure!(
             !mirrored(frame_from_moving) && !mirrored(frame_from_fixed),
             "mirrored link pose: orientation-reversing transforms are not supported"
@@ -247,12 +261,160 @@ impl PreparedPair {
             (apart * apart).is_finite(),
             "link pair too far apart to measure"
         );
-        let count = self.moving.pieces.len() * self.fixed.pieces.len();
+        Ok(())
+    }
+
+    /// The number of fixed pieces, the length of [`Self::piece_margins`]'
+    /// readings.
+    pub fn fixed_pieces(&self) -> usize {
+        self.fixed.pieces.len()
+    }
+
+    /// One reading per fixed piece, in the order its [`LinkGeometry`] was
+    /// built: the moving link's separation from that piece, in metres, for a
+    /// constrained solver that keeps each reading above a margin. Each piece
+    /// pair is read along the separating direction `cache` holds for it, and
+    /// a piece's reading is the least over the moving pieces.
+    ///
+    /// - A positive reading is a lower bound on the separation: the gap
+    ///   between the two pieces' supporting planes normal to a direction,
+    ///   which no direction can place above the true separation. A stale or
+    ///   wrong cached direction can only make a reading smaller.
+    /// - A pair whose cached direction reads below `floor` is queried in full
+    ///   and its direction refreshed, so a reading below `floor` is the full
+    ///   query's lower bound, as tight as [`Self::distance`] for that piece.
+    ///   The exception is `reuse`: within it of the placement where the
+    ///   pair's direction was found (the largest entry of the difference of
+    ///   the moving link's placement in the fixed link's frame, in metres
+    ///   and rotation-matrix units), the direction is read without a query.
+    ///   Readings there are the separation along one fixed direction, which
+    ///   changes smoothly with the pose, so finite differences smaller than
+    ///   `reuse` see one function rather than the query's own variation
+    ///   between nearby poses. Zero disables it.
+    /// - When a full query finds the pieces in contact, the reading is the
+    ///   signed gap between their supporting planes along the pair's last
+    ///   direction (before any, along the line from the fixed piece's origin
+    ///   to the moving piece's), capped at zero. It is non-positive, varies
+    ///   with the pose and slopes out of contact, but it is not a
+    ///   penetration depth: it depends on that direction and can be far more
+    ///   negative than the depth.
+    /// - Readings depend only on the poses, `floor`, `reuse` and the cache's
+    ///   state.
+    ///
+    /// Returns an error for a non-finite `floor`, a negative or non-finite
+    /// `reuse`, `readings` of the wrong length, non-rigid or mirrored poses,
+    /// or a non-finite distance calculation.
+    pub fn piece_margins(
+        &self,
+        frame_from_moving: &Matrix4<f64>,
+        frame_from_fixed: &Matrix4<f64>,
+        floor: f64,
+        reuse: f64,
+        cache: &mut MarginCache,
+        readings: &mut [f64],
+    ) -> Result<()> {
+        ensure!(floor.is_finite(), "non-finite clearance floor {floor}");
+        ensure!(
+            reuse.is_finite() && reuse >= 0.0,
+            "invalid direction reuse distance {reuse}"
+        );
+        let fixed_count = self.fixed.pieces.len();
+        ensure!(
+            readings.len() == fixed_count,
+            "{} readings for {fixed_count} fixed pieces",
+            readings.len()
+        );
+        self.validate(frame_from_moving, frame_from_fixed)?;
+        let count = self.moving.pieces.len() * fixed_count;
         if cache.directions.len() != count {
             cache.directions = vec![Vector3::zeros(); count];
-            cache.bounds = vec![f64::NEG_INFINITY; count];
+            cache.found_at = vec![None; count];
+        }
+        let placement = rigid_inverse(frame_from_fixed) * frame_from_moving;
+        readings.fill(f64::INFINITY);
+        for (i, moving) in self.moving.pieces.iter().enumerate() {
+            let frame_from_a = frame_from_moving * moving.link_from_shape;
+            for (j, fixed) in self.fixed.pieces.iter().enumerate() {
+                let frame_from_b = frame_from_fixed * fixed.link_from_shape;
+                let index = i * fixed_count + j;
+                let direction = cache.directions[index];
+                let bound = bound_along(moving, &frame_from_a, fixed, &frame_from_b, direction);
+                let near = cache.found_at[index]
+                    .is_some_and(|at: Matrix4<f64>| (placement - at).amax() < reuse);
+                let reading = if bound >= floor || (near && bound.is_finite()) {
+                    cache.screened += 1;
+                    bound
+                } else {
+                    cache.queried += 1;
+                    let closest = placed_plane(
+                        &moving.collider,
+                        &frame_from_a,
+                        &fixed.collider,
+                        &frame_from_b,
+                    );
+                    ensure!(closest.margin.is_finite(), "non-finite link pair distance");
+                    cache.found_at[index] = Some(placement);
+                    if closest.margin > 0.0 {
+                        cache.directions[index] = closest.normal;
+                        closest.margin
+                    } else {
+                        // In contact: keep a direction that still slopes.
+                        if !bound.is_finite() {
+                            let between = frame_from_a.fixed_view::<3, 1>(0, 3)
+                                - frame_from_b.fixed_view::<3, 1>(0, 3);
+                            cache.directions[index] = if between.norm() > 0.0 {
+                                between
+                            } else {
+                                Vector3::x()
+                            };
+                        }
+                        let along = bound_along(
+                            moving,
+                            &frame_from_a,
+                            fixed,
+                            &frame_from_b,
+                            cache.directions[index],
+                        );
+                        ensure!(along.is_finite(), "non-finite link pair distance");
+                        along.min(0.0)
+                    }
+                };
+                readings[j] = readings[j].min(reading);
+            }
         }
         Ok(())
+    }
+}
+
+/// The inverse of a rigid transform.
+fn rigid_inverse(transform: &Matrix4<f64>) -> Matrix4<f64> {
+    let rotation = transform.fixed_view::<3, 3>(0, 0).transpose();
+    let translation = -(rotation * transform.fixed_view::<3, 1>(0, 3));
+    let mut inverse = Matrix4::identity();
+    inverse.fixed_view_mut::<3, 3>(0, 0).copy_from(&rotation);
+    inverse.fixed_view_mut::<3, 1>(0, 3).copy_from(&translation);
+    inverse
+}
+
+/// The separating direction of every piece pair of a [`PreparedPair`] that
+/// [`PreparedPair::piece_margins`] last refreshed, and the placement it was
+/// found at, owned by the caller. A default cache works with any pair; it
+/// is sized on first use, the only time a reading allocates.
+#[derive(Clone, Debug, Default)]
+pub struct MarginCache {
+    directions: Vec<Vector3<f64>>,
+    /// The moving link's placement in the fixed link's frame when each
+    /// direction was found.
+    found_at: Vec<Option<Matrix4<f64>>>,
+    screened: u64,
+    queried: u64,
+}
+
+impl MarginCache {
+    /// Of the piece-pair readings since the cache was made, how many came
+    /// from a cached direction and how many needed the full query.
+    pub fn counts(&self) -> (u64, u64) {
+        (self.screened, self.queried)
     }
 }
 
@@ -292,7 +454,7 @@ mod tests {
 
     use super::super::parity::{placed, Random};
     use super::super::{placed_plane, reference, Shape, GJK_TOLERANCE};
-    use super::{LinkGeometry, PairCache, PreparedPair};
+    use super::{LinkGeometry, MarginCache, PairCache, PreparedPair};
 
     /// Rounding in a distance at this scale, far below any tolerance.
     const ROUNDING: f64 = 1e-12;
@@ -718,5 +880,512 @@ mod tests {
             }
         }
         lower
+    }
+
+    /// A 192-point hull among seven 48-point hulls: one along each axis
+    /// direction but -Z, and one on a diagonal below.
+    fn hull_and_seven() -> PreparedPair {
+        let mut random = Random(0x0007_4E11);
+        let directions = [
+            Vector3::x(),
+            -Vector3::x(),
+            Vector3::y(),
+            -Vector3::y(),
+            Vector3::z(),
+            Vector3::new(1.0, 1.0, -1.0).normalize(),
+            Vector3::new(-1.0, -1.0, -1.0).normalize(),
+        ];
+        let around: Vec<_> = directions
+            .iter()
+            .map(|direction| {
+                (
+                    hull(&mut random, 48, 0.02),
+                    placed(random.rotation(), direction * 0.1),
+                )
+            })
+            .collect();
+        PreparedPair::new(
+            LinkGeometry::new([(hull(&mut random, 192, 0.035), Matrix4::identity())]).unwrap(),
+            LinkGeometry::new(around).unwrap(),
+        )
+    }
+
+    fn margin_scenes() -> [(&'static str, PreparedPair, f64); 2] {
+        [
+            ("cylinder against four plates", cylinder_and_plates(), 0.025),
+            ("192-point hull against seven hulls", hull_and_seven(), 0.08),
+        ]
+    }
+
+    /// Per fixed piece, the least uncached lower bound and the least upper
+    /// bound from parry or the reference GJK over the moving pieces.
+    fn piece_truths(pair: &PreparedPair, moving: &Matrix4<f64>) -> Vec<(f64, f64)> {
+        pair.fixed
+            .pieces
+            .iter()
+            .map(|b| {
+                let (mut lower, mut upper) = (f64::INFINITY, f64::INFINITY);
+                for a in &pair.moving.pieces {
+                    let frame_from_a = moving * a.link_from_shape;
+                    let new =
+                        placed_plane(&a.collider, &frame_from_a, &b.collider, &b.link_from_shape);
+                    let old = reference::separating_plane(
+                        &a.collider.shape,
+                        &frame_from_a,
+                        &b.collider.shape,
+                        &b.link_from_shape,
+                    );
+                    lower = lower.min(new.margin);
+                    upper = upper.min(new.distance_upper).min(old.distance_upper);
+                }
+                (lower, upper)
+            })
+            .collect()
+    }
+
+    /// Read the margins with no direction reuse and check every reading
+    /// against the uncached bounds for its piece.
+    fn check_margins(
+        pair: &PreparedPair,
+        moving: &Matrix4<f64>,
+        floor: f64,
+        cache: &mut MarginCache,
+        label: &str,
+    ) {
+        let mut readings = vec![0.0; pair.fixed_pieces()];
+        pair.piece_margins(
+            moving,
+            &Matrix4::identity(),
+            floor,
+            0.0,
+            cache,
+            &mut readings,
+        )
+        .unwrap();
+        for (index, (reading, (lower, upper))) in
+            readings.iter().zip(piece_truths(pair, moving)).enumerate()
+        {
+            let label = format!("{label} piece {index}, floor {floor}");
+            assert!(
+                reading.is_finite() && *reading <= upper.max(0.0) + ROUNDING,
+                "{label}: reading {reading} above upper bound {upper}"
+            );
+            if *reading < floor {
+                // From the full query: as tight as the uncached bound, or
+                // non-positive in contact.
+                assert!(
+                    if lower > 0.0 {
+                        (reading - lower).abs() <= GJK_TOLERANCE
+                    } else {
+                        *reading <= 0.0
+                    },
+                    "{label}: reading {reading} under the floor, uncached {lower}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn piece_margins_bound_each_piece_at_random_poses() {
+        let mut random = Random(0x0000_0B11);
+        for (name, pair, reach) in margin_scenes() {
+            let mut cache = MarginCache::default();
+            for case in 0..1500 {
+                let pose = random_pose(&mut random, reach);
+                for floor in [0.005, random.uniform(-0.01, 0.03), 0.0] {
+                    check_margins(&pair, &pose, floor, &mut cache, &format!("{name} {case}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn piece_margins_hold_with_a_poisoned_cache() {
+        let mut random = Random(0x0BAD_CA5F);
+        for (name, pair, reach) in margin_scenes() {
+            let mut cache = MarginCache::default();
+            let mut readings = vec![0.0; pair.fixed_pieces()];
+            for case in 0..800 {
+                let pose = random_pose(&mut random, reach);
+                pair.piece_margins(
+                    &pose,
+                    &Matrix4::identity(),
+                    0.005,
+                    0.0,
+                    &mut cache,
+                    &mut readings,
+                )
+                .unwrap();
+                for direction in &mut cache.directions {
+                    *direction = match random.next() % 7 {
+                        0 => random.unit(),
+                        1 => Vector3::zeros(),
+                        2 => Vector3::repeat(f64::NAN),
+                        3 => Vector3::new(f64::INFINITY, 0.0, 1.0),
+                        4 => random.unit() * 1e300,
+                        5 => *direction * 1e6,
+                        _ => random.unit() * 1e-300,
+                    };
+                }
+                for floor in [0.005, random.uniform(-0.01, 0.03)] {
+                    check_margins(&pair, &pose, floor, &mut cache, &format!("{name} {case}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn piece_margins_query_a_stale_direction_below_the_floor() {
+        // Directions cached far from the pose read low; under a floor above
+        // every separation, each piece is queried and reads its distance.
+        let pair = cylinder_and_plates();
+        let identity = Matrix4::identity();
+        let mut cache = MarginCache::default();
+        let mut readings = [0.0; 4];
+        let start = at([0.012, -0.01, 0.009]);
+        pair.piece_margins(&start, &identity, 1.0, 0.0, &mut cache, &mut readings)
+            .unwrap();
+        let pose = placed(
+            UnitQuaternion::from_scaled_axis(Vector3::new(0.05, -0.05, 0.3)),
+            Vector3::new(-0.008, 0.006, -0.006),
+        );
+        pair.piece_margins(&pose, &identity, 1.0, 0.0, &mut cache, &mut readings)
+            .unwrap();
+        for (reading, (lower, _)) in readings.iter().zip(piece_truths(&pair, &pose)) {
+            assert!(
+                lower > 0.0 && (reading - lower).abs() <= GJK_TOLERANCE,
+                "{reading}, uncached {lower}"
+            );
+        }
+        assert_eq!(cache.counts(), (0, 8));
+    }
+
+    #[test]
+    fn piece_margins_in_contact_are_non_positive_and_slope_with_depth() {
+        let identity = Matrix4::identity();
+        let mut readings = [0.0];
+        // Spheres 0.2 m apart at their centres and 0.1 in radius: the gap is
+        // `gap`, negative in contact. A fresh cache reads along the line
+        // between the centres, a carried one along its last direction.
+        let mut carried = MarginCache::default();
+        let mut last = f64::INFINITY;
+        for step in 0..=40 {
+            let gap = 0.02 - 0.001 * step as f64;
+            let pair = spheres(gap);
+            pair.piece_margins(
+                &identity,
+                &identity,
+                0.005,
+                0.0,
+                &mut carried,
+                &mut readings,
+            )
+            .unwrap();
+            let reading = readings[0];
+            assert!(reading < last, "gap {gap}: {reading} after {last}");
+            assert!(gap > 0.0 || reading <= 0.0, "gap {gap}: {reading}");
+            assert!(
+                (reading - gap).abs() <= GJK_TOLERANCE,
+                "gap {gap}: {reading}"
+            );
+            last = reading;
+            let mut fresh = MarginCache::default();
+            pair.piece_margins(&identity, &identity, 0.005, 0.0, &mut fresh, &mut readings)
+                .unwrap();
+            assert!(
+                (readings[0] - gap).abs() <= GJK_TOLERANCE,
+                "fresh, gap {gap}"
+            );
+        }
+        // Concentric pieces have no line between them and still read.
+        let pair = spheres(-0.2);
+        let mut fresh = MarginCache::default();
+        pair.piece_margins(&identity, &identity, 0.005, 0.0, &mut fresh, &mut readings)
+            .unwrap();
+        assert!((readings[0] + 0.2).abs() <= ROUNDING, "{}", readings[0]);
+        // A tilted cylinder pushed into the upper disc reads lower the deeper
+        // it goes, and higher on the way back out.
+        let pair = cylinder_and_plates();
+        let mut cache = MarginCache::default();
+        let mut readings = [0.0; 4];
+        let tilt = placed(
+            UnitQuaternion::from_scaled_axis(Vector3::new(0.0, 0.1, 0.0)),
+            Vector3::zeros(),
+        );
+        let depths: Vec<f64> = (0..=40).map(|step| 0.0005 * step as f64).collect();
+        for (inward, order) in [
+            (true, depths.clone()),
+            (false, depths.into_iter().rev().collect()),
+        ] {
+            let mut previous = None;
+            for depth in order {
+                let pose = tilt * at([0.0, 0.0, 0.012 + depth]);
+                pair.piece_margins(&pose, &identity, 0.005, 0.0, &mut cache, &mut readings)
+                    .unwrap();
+                let reading = readings[1];
+                let (lower, _) = piece_truths(&pair, &pose)[1];
+                assert!(lower > 0.0 || reading <= 0.0, "depth {depth}: {reading}");
+                if let Some(previous) = previous {
+                    assert!(
+                        if inward {
+                            reading < previous
+                        } else {
+                            reading > previous
+                        },
+                        "depth {depth}: {reading} after {previous}"
+                    );
+                }
+                previous = Some(reading);
+            }
+            assert!(inward == (previous.unwrap() < -0.01), "{previous:?}");
+        }
+    }
+
+    #[test]
+    fn piece_margins_reuse_a_direction_near_where_it_was_found() {
+        // Under a floor above the separation, every reading needs a query
+        // unless the pose is within `reuse` of where the direction was found.
+        let pair = cylinder_and_plates();
+        let identity = Matrix4::identity();
+        let mut readings = [0.0; 4];
+        let poses: Vec<_> = (0..50)
+            .map(|step| at([0.004 + 1e-8 * step as f64, -0.003, 0.002]))
+            .collect();
+        let mut reusing = MarginCache::default();
+        let mut querying = MarginCache::default();
+        let mut previous: Option<[f64; 4]> = None;
+        for pose in &poses {
+            pair.piece_margins(pose, &identity, 1.0, 1e-6, &mut reusing, &mut readings)
+                .unwrap();
+            // Along fixed directions, a step of 1e-8 m moves each reading by
+            // at most that step.
+            if let Some(previous) = previous {
+                for (now, before) in readings.iter().zip(previous) {
+                    assert!((now - before).abs() <= 1e-8 + ROUNDING);
+                }
+            }
+            previous = Some(readings);
+            pair.piece_margins(pose, &identity, 1.0, 0.0, &mut querying, &mut readings)
+                .unwrap();
+        }
+        assert_eq!(reusing.counts(), (4 * 49, 4));
+        assert_eq!(querying.counts(), (0, 4 * 50));
+        // Beyond `reuse`, the direction is found again.
+        pair.piece_margins(
+            &at([0.004 + 2e-6, -0.003, 0.002]),
+            &identity,
+            1.0,
+            1e-6,
+            &mut reusing,
+            &mut readings,
+        )
+        .unwrap();
+        assert_eq!(reusing.counts(), (4 * 49, 8));
+    }
+
+    #[test]
+    fn piece_margins_depend_only_on_the_poses_and_cache() {
+        let mut random = Random(0x00DE_7E12);
+        for (name, pair, reach) in margin_scenes() {
+            let mut cache = MarginCache::default();
+            let mut readings = vec![0.0; pair.fixed_pieces()];
+            let mut again = readings.clone();
+            for case in 0..300 {
+                let pose = random_pose(&mut random, reach);
+                let mut copy = cache.clone();
+                pair.piece_margins(
+                    &pose,
+                    &Matrix4::identity(),
+                    0.005,
+                    1e-6,
+                    &mut cache,
+                    &mut readings,
+                )
+                .unwrap();
+                pair.piece_margins(
+                    &pose,
+                    &Matrix4::identity(),
+                    0.005,
+                    1e-6,
+                    &mut copy,
+                    &mut again,
+                )
+                .unwrap();
+                assert_eq!(readings, again, "{name} {case}");
+                assert_eq!(cache.directions, copy.directions, "{name} {case}");
+                assert_eq!(cache.counts(), copy.counts(), "{name} {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn piece_margins_reject_bad_arguments() {
+        let pair = cylinder_and_plates();
+        let identity = Matrix4::identity();
+        let mut cache = MarginCache::default();
+        let mut readings = [0.0; 4];
+        for floor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(pair
+                .piece_margins(&identity, &identity, floor, 0.0, &mut cache, &mut readings)
+                .is_err());
+        }
+        for reuse in [-1e-6, f64::NAN, f64::INFINITY] {
+            assert!(pair
+                .piece_margins(&identity, &identity, 0.0, reuse, &mut cache, &mut readings)
+                .is_err());
+        }
+        for length in [0, 3, 5] {
+            assert!(pair
+                .piece_margins(
+                    &identity,
+                    &identity,
+                    0.0,
+                    0.0,
+                    &mut cache,
+                    &mut vec![0.0; length]
+                )
+                .is_err());
+        }
+        let scaled = Matrix4::new_scaling(1.1);
+        let mirrored = Matrix4::from_diagonal(&nalgebra::Vector4::new(1.0, -1.0, 1.0, 1.0));
+        for pose in [scaled, mirrored, at([1e160, 0.0, 0.0])] {
+            assert!(pair
+                .piece_margins(&pose, &identity, 0.0, 0.0, &mut cache, &mut readings)
+                .is_err());
+            assert!(pair
+                .piece_margins(&identity, &pose, 0.0, 0.0, &mut cache, &mut readings)
+                .is_err());
+        }
+        assert!(pair
+            .piece_margins(&identity, &identity, 0.0, 0.0, &mut cache, &mut readings)
+            .is_ok());
+    }
+
+    /// A random walk: each step turns by up to `turn` radians and moves by
+    /// up to `step` metres, reflected back inside `reach`.
+    fn walk(
+        random: &mut Random,
+        reach: f64,
+        step: f64,
+        turn: f64,
+        count: usize,
+    ) -> Vec<Matrix4<f64>> {
+        let (mut offset, mut axis) = (Vector3::zeros(), Vector3::zeros());
+        (0..count)
+            .map(|_| {
+                offset += random.unit() * random.uniform(0.0, step);
+                if offset.norm() > reach {
+                    offset *= (2.0 * reach - offset.norm()) / offset.norm();
+                }
+                axis += random.unit() * random.uniform(0.0, turn);
+                if axis.norm() > 0.8 {
+                    axis *= (1.6 - axis.norm()) / axis.norm();
+                }
+                placed(UnitQuaternion::from_scaled_axis(axis), offset)
+            })
+            .collect()
+    }
+
+    /// Run with `cargo test --release -p arora-kinematics-module
+    /// piece_margins_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, not a check"]
+    fn piece_margins_timing() {
+        let (floor, reuse) = (0.005, 1e-6);
+        let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        println!("load average: {}", load.trim());
+        let mut random = Random(0x0071_3E12);
+        for (name, pair, reach) in margin_scenes() {
+            let fixed = Matrix4::identity();
+            let count = 20_000;
+            let steps = walk(&mut random, 0.7 * reach, 1e-3, 1e-2, count);
+            // Each step of the walk and six poses 1e-7 from it, one per
+            // translation and rotation axis, as a finite-difference solver
+            // reads them.
+            let differences = steps
+                .iter()
+                .take(count / 7)
+                .flat_map(|pose| {
+                    let nudges = (0..6).map(move |axis| {
+                        let mut delta = Vector3::zeros();
+                        delta[axis % 3] = 1e-7;
+                        if axis < 3 {
+                            placed(UnitQuaternion::identity(), delta) * pose
+                        } else {
+                            placed(UnitQuaternion::from_scaled_axis(delta), Vector3::zeros()) * pose
+                        }
+                    });
+                    std::iter::once(*pose).chain(nudges)
+                })
+                .collect();
+            let runs = [
+                ("walk", steps),
+                ("walk with differences", differences),
+                (
+                    "independent",
+                    (0..count)
+                        .map(|_| random_pose(&mut random, 0.7 * reach))
+                        .collect(),
+                ),
+            ];
+            for (kind, poses) in runs {
+                let near = poses
+                    .iter()
+                    .filter(|pose| piece_lowers(&pair, pose).iter().any(|&d| d < floor))
+                    .count() as f64
+                    / poses.len() as f64;
+                let mut readings = vec![0.0; pair.fixed_pieces()];
+                let mut cache = MarginCache::default();
+                let start = Instant::now();
+                for pose in &poses {
+                    pair.piece_margins(
+                        black_box(pose),
+                        &fixed,
+                        floor,
+                        reuse,
+                        &mut cache,
+                        &mut readings,
+                    )
+                    .unwrap();
+                    black_box(&readings);
+                }
+                let margins_ns = start.elapsed().as_secs_f64() * 1e9 / poses.len() as f64;
+                let (screened, queried) = cache.counts();
+                let start = Instant::now();
+                for pose in &poses {
+                    black_box(piece_lowers(&pair, black_box(pose)));
+                }
+                let full_ns = start.elapsed().as_secs_f64() * 1e9 / poses.len() as f64;
+                println!(
+                    "{name}, {kind}: {:.0}% of poses with a piece under 5 mm; \
+                     {margins_ns:.0} ns per call, {:.1}% of piece pairs settled without a query; \
+                     every piece queried: {full_ns:.0} ns per call",
+                    100.0 * near,
+                    100.0 * screened as f64 / (screened + queried) as f64,
+                );
+            }
+        }
+    }
+
+    fn piece_lowers(pair: &PreparedPair, moving: &Matrix4<f64>) -> Vec<f64> {
+        pair.fixed
+            .pieces
+            .iter()
+            .map(|b| {
+                pair.moving
+                    .pieces
+                    .iter()
+                    .map(|a| {
+                        placed_plane(
+                            &a.collider,
+                            &(moving * a.link_from_shape),
+                            &b.collider,
+                            &b.link_from_shape,
+                        )
+                        .margin
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .collect()
     }
 }

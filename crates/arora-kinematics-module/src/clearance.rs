@@ -26,7 +26,7 @@ use parry3d_f64::utils::point_cloud_support_point;
 use serde::{Deserialize, Serialize};
 
 mod pair;
-pub use pair::{LinkGeometry, PairCache, PreparedPair};
+pub use pair::{LinkGeometry, MarginCache, PairCache, PreparedPair};
 
 /// Default required separation of two links, in metres.
 pub const DEFAULT_GAP: f64 = 0.005;
