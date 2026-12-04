@@ -4,6 +4,11 @@
 //! evaluate it with the current link transforms. An enforcing solver uses
 //! the resulting margins as constraints. A reporting caller evaluates them
 //! separately on the solved state.
+//!
+//! For one moving link against one fixed link, queried in bursts at slowly
+//! changing poses, [`PreparedPair`] answers whether they are at least a
+//! floor apart, or how far apart they are, reusing each piece pair's last
+//! separating direction.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +21,9 @@ use parry3d_f64::shape::{
 };
 use parry3d_f64::utils::point_cloud_support_point;
 use serde::{Deserialize, Serialize};
+
+mod pair;
+pub use pair::{LinkGeometry, PairCache, PreparedPair};
 
 /// Default required separation of two links, in metres.
 pub const DEFAULT_GAP: f64 = 0.005;
