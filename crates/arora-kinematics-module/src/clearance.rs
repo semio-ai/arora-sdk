@@ -278,7 +278,7 @@ impl Clearance {
     /// [`Self::excluded`]. A pair whose rest margin is negative only because
     /// its lower bound is conservative keeps its row, since excluding it would
     /// stop checking a pair that is in fact clear. Empty geometry
-    /// produces no rows. Invalid geometry, missing required transforms, duplicate
+    /// produces no rows. Invalid geometry, missing or non-rigid transforms, duplicate
     /// non-adjacent pairs, and invalid gaps return errors.
     pub fn prepare(
         spec: &ClearanceSpec,
@@ -293,7 +293,7 @@ impl Clearance {
         for shape in &spec.shapes {
             let local = Matrix4::from_row_slice(shape.link_from_shape.as_flattened());
             ensure!(
-                !shape.link.is_empty() && shape.shape.is_valid() && finite_transform(&local),
+                !shape.link.is_empty() && shape.shape.is_valid() && rigid_transform(&local),
                 "invalid clearance shape on link {:?}",
                 shape.link,
             );
@@ -365,9 +365,12 @@ impl Clearance {
         self.pairs.is_empty()
     }
 
-    /// Evaluate the minimum shape distance less the required gap for each
-    /// retained pair. A negative row violates the gap. Returns an error for
-    /// missing transforms or non-finite distance calculations.
+    /// Evaluate a conservative lower bound on the minimum shape distance less
+    /// the required gap for each retained pair. A non-negative row proves the
+    /// pair clears its gap. A negative row does not prove a breach, because the
+    /// bound can sit up to [`GJK_TOLERANCE`] below the true separation; report
+    /// breaches with [`Self::pair_breach`]. Returns an error for missing or
+    /// non-rigid transforms or non-finite distance calculations.
     pub fn evaluate(&self, transforms: &LinkTransforms) -> Result<DVector<f64>> {
         Ok(DVector::from_vec(
             self.pairs
@@ -409,7 +412,7 @@ impl Clearance {
                 .fold(0.0, f64::max);
             let defect = rotation_defect(&reference[link]);
             ensure!(
-                defect <= 1e-6,
+                defect <= RIGIDITY_TOLERANCE,
                 "non-rigid clearance reference transform for link {link:?}"
             );
             let radius = radius * (1.0 + defect).sqrt();
@@ -556,8 +559,8 @@ impl Clearance {
                 .get(id)
                 .with_context(|| format!("missing clearance transform for link {id:?}"))?;
             ensure!(
-                finite_transform(transform),
-                "invalid clearance transform for link {id:?}"
+                rigid_transform(transform),
+                "invalid or non-rigid clearance transform for link {id:?}"
             );
             Ok((shapes, transform))
         };
@@ -603,9 +606,17 @@ fn inset(shape: &Shape, frame: Matrix4<f64>) -> Matrix4<f64> {
     frame * local
 }
 
-fn finite_transform(transform: &Matrix4<f64>) -> bool {
+/// Largest [`rotation_defect`] accepted as rigid, allowing for roundoff in
+/// composed rotations.
+const RIGIDITY_TOLERANCE: f64 = 1e-6;
+
+/// Distances are only preserved by a rigid placement. A scaling or collapsing
+/// linear part would shrink shapes toward points, so GJK would measure
+/// different geometry from the one declared and could report false contact.
+fn rigid_transform(transform: &Matrix4<f64>) -> bool {
     transform.iter().all(|x| x.is_finite())
         && transform.row(3).iter().copied().eq([0.0, 0.0, 0.0, 1.0])
+        && rotation_defect(transform) <= RIGIDITY_TOLERANCE
 }
 
 /// The Frobenius norm of RᵀR − I bounds its operator norm. This gives an
@@ -1044,6 +1055,27 @@ mod tests {
                 spec.shapes[1].shape
             );
         }
+    }
+
+    #[test]
+    fn clearance_rejects_non_rigid_shape_and_link_transforms() {
+        let collapse = Matrix4::from_diagonal(&nalgebra::Vector4::new(0.0, 0.0, 0.0, 1.0));
+        let mut spec = sphere_pair(0.05, DEFAULT_GAP);
+        let far = placed(Vector3::x());
+        let clearance = Clearance::prepare(&spec, &[], &far).unwrap();
+        // Collapsed placements would turn both spheres into coincident points.
+        let collapsed = LinkTransforms::from([("a".into(), collapse), ("b".into(), collapse)]);
+        assert!(clearance.pair_breach(0, &collapsed).is_err());
+        assert!(clearance.evaluate(&collapsed).is_err());
+        assert!(clearance.pair_clearance(0, &collapsed).is_err());
+        let scaled = Matrix4::new_scaling(1.1);
+        let mut stretched = far.clone();
+        stretched.insert("b".into(), scaled);
+        assert!(clearance.evaluate(&stretched).is_err());
+        for shape in &mut spec.shapes {
+            shape.link_from_shape = [[0.0; 4], [0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0]];
+        }
+        assert!(Clearance::prepare(&spec, &[], &far).is_err());
     }
 
     #[test]
