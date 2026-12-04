@@ -129,9 +129,131 @@ fn place_at(
     placed(rotation, start + direction * far)
 }
 
+/// The shapes and placements a parity run draws from.
+struct Range {
+    seed: u64,
+    /// Greatest distance of the first shape from the origin, in metres.
+    reach: f64,
+    /// Log-uniform bounds on a factor applied to every shape's dimensions.
+    size: (f64, f64),
+    /// Whether half of the boxes get one half extent under 2.5 mm.
+    thin: bool,
+    /// Greatest relative scaling of a transform's rotation, keeping its
+    /// rotation defect within the rigidity tolerance.
+    stretch: f64,
+}
+
+fn scaled(shape: Shape, factor: f64) -> Shape {
+    match shape {
+        Shape::Box { half_extents } => Shape::Box {
+            half_extents: half_extents.map(|e| e * factor),
+        },
+        Shape::Cylinder {
+            radius,
+            half_length,
+        } => Shape::Cylinder {
+            radius: radius * factor,
+            half_length: half_length * factor,
+        },
+        Shape::Sphere { radius } => Shape::Sphere {
+            radius: radius * factor,
+        },
+        Shape::Capsule {
+            radius,
+            half_length,
+        } => Shape::Capsule {
+            radius: radius * factor,
+            half_length: half_length * factor,
+        },
+        Shape::ConvexHull { points } => Shape::ConvexHull {
+            points: points.iter().map(|p| p.map(|x| x * factor)).collect(),
+        },
+    }
+}
+
+impl Range {
+    fn shape(&self, random: &mut Random, kind: usize) -> Shape {
+        let mut shape = random.shape(kind);
+        if self.size != (1.0, 1.0) {
+            let factor = random.uniform(self.size.0.ln(), self.size.1.ln()).exp();
+            shape = scaled(shape, factor);
+        }
+        if let Shape::Box { half_extents } = &mut shape {
+            if self.thin && random.next().is_multiple_of(2) {
+                half_extents[(random.next() % 3) as usize] = random.uniform(1e-4, 2.5e-3);
+            }
+        }
+        shape
+    }
+
+    fn stretched(&self, random: &mut Random, mut frame: Matrix4<f64>) -> Matrix4<f64> {
+        if self.stretch > 0.0 {
+            let factor = 1.0 + random.uniform(-self.stretch, self.stretch);
+            frame.fixed_view_mut::<3, 3>(0, 0).scale_mut(factor);
+        }
+        frame
+    }
+}
+
 #[test]
 fn parry_distance_agrees_with_the_reference_gjk() {
-    let mut random = Random(0x5EED_C1EA_5A1C);
+    parity(&Range {
+        seed: 0x5EED_C1EA_5A1C,
+        reach: 0.5,
+        size: (1.0, 1.0),
+        thin: false,
+        stretch: 0.0,
+    });
+}
+
+/// Far from the origin, thin boxes, shapes up to a few metres, and
+/// transforms at the edge of the rigidity tolerance.
+#[test]
+fn parry_distance_agrees_with_the_reference_gjk_at_large_and_near_rigid_placements() {
+    parity(&Range {
+        seed: 0x0B16_5CA1,
+        reach: 1e3,
+        size: (0.03, 30.0),
+        thin: true,
+        stretch: 2.8e-7,
+    });
+}
+
+/// A box whose transform scales its rotation by 1 - 2.8e-7, inside the
+/// rigidity tolerance, against every shape kind: each upper bound is still
+/// the distance between points of the declared shapes, so never below the
+/// reference's lower bound.
+#[test]
+fn near_rigid_upper_bound_never_falls_below_the_reference_lower_bound() {
+    let mut random = Random(0x0057_2E7C);
+    let shape_a = Shape::Box {
+        half_extents: [1.0, 0.5, 0.8],
+    };
+    let a = Collider::new(&shape_a);
+    for case in 0..2000 {
+        let shape_b = random.shape(case % KINDS.len());
+        let b = Collider::new(&shape_b);
+        let mut frame_from_a = placed(random.rotation(), Vector3::from(random.point(0.5)));
+        frame_from_a
+            .fixed_view_mut::<3, 3>(0, 0)
+            .scale_mut(1.0 - 2.8e-7);
+        let start = frame_from_a.fixed_view::<3, 1>(0, 3).into_owned();
+        let target = 10f64.powf(random.uniform(-9.0, -2.0));
+        let (rotation, direction) = (random.rotation(), random.unit());
+        let frame_from_b = place_at(&a, &frame_from_a, &b, rotation, start, direction, target);
+        let old = reference::separating_plane(&shape_a, &frame_from_a, &shape_b, &frame_from_b);
+        let new = placed_plane(&a, &frame_from_a, &b, &frame_from_b);
+        assert!(
+            new.distance_upper + 1e-14 >= old.margin,
+            "case {case}, {shape_b:?}: upper {:e} below reference lower {:e}",
+            new.distance_upper,
+            old.margin
+        );
+    }
+}
+
+fn parity(range: &Range) {
+    let mut random = Random(range.seed);
     let mut largest = (0.0, String::new());
     let mut counts = [0usize; 3];
     let mut loosest = [0.0f64; 2];
@@ -139,10 +261,12 @@ fn parry_distance_agrees_with_the_reference_gjk() {
     for (kind_a, name_a) in KINDS.iter().enumerate() {
         for (kind_b, name_b) in KINDS.iter().enumerate() {
             for case in 0..160 {
-                let shape_a = random.shape(kind_a);
-                let shape_b = random.shape(kind_b);
+                let shape_a = range.shape(&mut random, kind_a);
+                let shape_b = range.shape(&mut random, kind_b);
                 let (a, b) = (Collider::new(&shape_a), Collider::new(&shape_b));
-                let frame_from_a = placed(random.rotation(), Vector3::from(random.point(0.5)));
+                let frame_from_a =
+                    placed(random.rotation(), Vector3::from(random.point(range.reach)));
+                let frame_from_a = range.stretched(&mut random, frame_from_a);
                 let rotation = random.rotation();
                 let direction = random.unit();
                 let start = frame_from_a.fixed_view::<3, 1>(0, 3).into_owned();
@@ -165,6 +289,9 @@ fn parry_distance_agrees_with_the_reference_gjk() {
                                 * (shape_a.radius() + shape_b.radius() + random.uniform(0.0, 0.5)),
                     ),
                 };
+                let frame_from_b = range.stretched(&mut random, frame_from_b);
+                let magnitude = start.norm() + shape_a.radius() + shape_b.radius() + 1.0;
+                let rounding = 1e-14 * magnitude;
                 let old =
                     reference::separating_plane(&shape_a, &frame_from_a, &shape_b, &frame_from_b);
                 let new = placed_plane(&a, &frame_from_a, &b, &frame_from_b);
@@ -178,8 +305,14 @@ fn parry_distance_agrees_with_the_reference_gjk() {
                 // shape, so a valid lower bound cannot exceed either.
                 let upper = old.distance_upper.min(new.distance_upper);
                 assert!(
-                    new.margin <= upper + 1e-12,
+                    new.margin <= upper + rounding,
                     "lower bound above a distance: {label}"
+                );
+                // Parry's upper bound is also a distance between points of
+                // the declared shapes, so no valid lower bound exceeds it.
+                assert!(
+                    new.distance_upper + rounding >= old.margin,
+                    "upper bound below the reference lower bound: {label}"
                 );
                 // Both lower bounds sit within the tolerance below the true
                 // distance, which lies between the larger lower bound and
@@ -205,10 +338,10 @@ fn parry_distance_agrees_with_the_reference_gjk() {
         }
     }
     println!(
-        "{tests} pairs: {} touching or overlapping, {} within 1 mm, {} farther; \
+        "reach {} m: {tests} pairs: {} touching or overlapping, {} within 1 mm, {} farther; \
          largest difference {:e} m ({}); largest gap below the smaller upper \
          bound: reference {:e} m, parry {:e} m",
-        counts[0], counts[1], counts[2], largest.0, largest.1, loosest[0], loosest[1]
+        range.reach, counts[0], counts[1], counts[2], largest.0, largest.1, loosest[0], loosest[1]
     );
 }
 
