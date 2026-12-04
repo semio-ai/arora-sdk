@@ -66,7 +66,8 @@ impl Shape {
                 // Any radial component, however small against the axial one,
                 // makes a rim point strictly farther than the cap centre. The
                 // cap centre is a support point only for an exactly axial `d`,
-                // and choosing it otherwise overstates the separating-plane lower bound.
+                // and choosing it otherwise overstates the separating-plane
+                // lower bound.
                 let radial = d.x.hypot(d.y);
                 let (x, y) = if radial > 0.0 {
                     (radius * d.x / radial, radius * d.y / radial)
@@ -430,7 +431,7 @@ impl Clearance {
     /// on motion relative to that pose, including zeros for fixed links. The
     /// transforms must be rigid throughout the interval.
     ///
-    /// The reference lower bound minus maximum point travel on both links
+    /// The lower bound at the reference pose minus maximum point travel on both links
     /// bounds the true separation throughout the interval. A later numerical
     /// evaluation can report a lower value. Callers that enforce a
     /// numerical validity check still apply that check where required.
