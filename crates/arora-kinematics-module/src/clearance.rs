@@ -13,11 +13,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
-use nalgebra::{DMatrix, DVector, Matrix4, Vector3};
+use nalgebra::{DMatrix, DVector, Matrix4, Point3, Vector3};
 use parry3d_f64::math::{Matrix as ParryMatrix, Pose, Rotation, Vector as ParryVector};
-use parry3d_f64::query::{self, details::closest_points_support_map_support_map, ClosestPoints};
+use parry3d_f64::query::{
+    details::{closest_points_support_map_support_map, contact_support_map_support_map},
+    ClosestPoints, DefaultQueryDispatcher, QueryDispatcher,
+};
 use parry3d_f64::shape::{
-    Ball, Capsule, ConvexPolyhedron, Cuboid, Cylinder, Shape as ParryShape, SupportMap,
+    Ball, Capsule, ConvexPolyhedron, Cuboid, Cylinder, Segment, Shape as ParryShape, SupportMap,
 };
 use parry3d_f64::utils::point_cloud_support_point;
 use serde::{Deserialize, Serialize};
@@ -27,8 +30,10 @@ pub use pair::{LinkGeometry, PairCache, PreparedPair};
 
 /// Default required separation of two links, in metres.
 pub const DEFAULT_GAP: f64 = 0.005;
-/// Greatest amount, in metres, by which a reported lower bound on the
-/// separation of two shapes falls below the true separation.
+/// The amount, in metres, by which a reported lower bound on the separation
+/// of two shapes may fall below the true separation. Nothing enforces it per
+/// query; the parity tests hold the distance routine to it. A query that does
+/// not converge reports zero, no clearance.
 pub const GJK_TOLERANCE: f64 = 1e-5;
 /// Central difference perturbation in the caller's coordinate units.
 pub const DIFFERENCE_STEP: f64 = 1e-4;
@@ -347,6 +352,11 @@ impl Clearance {
         for shape in &spec.shapes {
             let local = Matrix4::from_row_slice(shape.link_from_shape.as_flattened());
             ensure!(
+                !mirrored(&local),
+                "mirrored clearance shape on link {:?}: orientation-reversing transforms are not supported",
+                shape.link,
+            );
+            ensure!(
                 !shape.link.is_empty() && shape.shape.is_valid() && rigid_transform(&local),
                 "invalid clearance shape on link {:?}",
                 shape.link,
@@ -385,10 +395,11 @@ impl Clearance {
             } else {
                 let key = if a < b { (a, b) } else { (b, a) };
                 ensure!(seen.insert(key), "duplicate clearance pair {a:?}, {b:?}");
-                let margin = clearance.margin(pair, rest)?;
-                clearance
-                    .proven_inside_gap(pair, rest)?
-                    .then_some(ExclusionReason::InsideRestGap { margin })
+                rest_exclusion(
+                    clearance.margin(pair, rest)?,
+                    clearance.smallest_upper(pair, rest)?,
+                    pair.gap,
+                )
             };
 
             if let Some(reason) = reason {
@@ -580,10 +591,13 @@ impl Clearance {
         )
     }
 
-    /// Whether some shape pair has points closer than the gap. Each upper
-    /// bound is the distance between a point of each shape, so it proves a
-    /// breach that a lower bound can only fail to rule out.
-    fn proven_inside_gap(&self, pair: &LinkPair, transforms: &LinkTransforms) -> Result<bool> {
+    /// The smallest distance between a point of each link's shapes that the
+    /// queries found. Every such point is placed through the caller's
+    /// transforms, so this bounds the pair's separation from above and a
+    /// value below the gap proves a breach that a lower bound can only fail
+    /// to rule out.
+    fn smallest_upper(&self, pair: &LinkPair, transforms: &LinkTransforms) -> Result<f64> {
+        let mut smallest = f64::INFINITY;
         for (a, frame_from_a, b, frame_from_b) in self.placed_pairs(pair, transforms)? {
             let closest = placed_plane(a, &frame_from_a, b, &frame_from_b);
             ensure!(
@@ -591,11 +605,9 @@ impl Clearance {
                 "non-finite clearance for pair {:?}",
                 pair.links
             );
-            if closest.distance_upper < pair.gap {
-                return Ok(true);
-            }
+            smallest = smallest.min(closest.distance_upper);
         }
-        Ok(false)
+        Ok(smallest)
     }
 
     fn margin(&self, pair: &LinkPair, transforms: &LinkTransforms) -> Result<f64> {
@@ -617,6 +629,10 @@ impl Clearance {
             let transform = transforms
                 .get(id)
                 .with_context(|| format!("missing clearance transform for link {id:?}"))?;
+            ensure!(
+                !mirrored(transform),
+                "mirrored clearance transform for link {id:?}: orientation-reversing transforms are not supported"
+            );
             ensure!(
                 rigid_transform(transform),
                 "invalid or non-rigid clearance transform for link {id:?}"
@@ -662,12 +678,22 @@ impl Clearance {
     }
 }
 
+/// Whether a pair is excluded at rest. Only an upper bound below the gap,
+/// the distance between a point of each link's shapes, proves the links
+/// closer than the gap. A negative `margin` alone may come from a lower bound
+/// that sits below a separation outside the gap, and excluding the pair then
+/// would stop checking links that are in fact clear. `margin` is reported.
+fn rest_exclusion(margin: f64, distance_upper: f64, gap: f64) -> Option<ExclusionReason> {
+    (distance_upper < gap).then_some(ExclusionReason::InsideRestGap { margin })
+}
+
 /// Depth that [`Clearance::pair_breach`] certifies, relative to the largest
-/// coordinate magnitude of a shape pair. Parry's contact report can be wrong
-/// by coordinate roundoff, near 1e-16 relative, and its GJK reports contact
-/// once the closest point of the shapes' difference is within ten machine
-/// epsilons of the origin. This sits far above both, and still resolves
-/// overlap far shallower than [`GJK_TOLERANCE`] at robot scale.
+/// coordinate magnitude of a shape pair. The test needs points of the two
+/// inset shapes within half this depth of each other, measured through the
+/// caller's transforms, so its only error is that of placing those points:
+/// coordinate roundoff near 1e-16 relative, and for penetrating shapes the
+/// error of the contact point the query reports in both. This sits far above
+/// roundoff and still resolves overlap far shallower than [`GJK_TOLERANCE`].
 const DEPTH_CERTIFICATE: f64 = 1e-9;
 
 /// Shrink a solid shape about its centre so every point of the result is at
@@ -754,10 +780,17 @@ const RIGIDITY_TOLERANCE: f64 = 1e-6;
 /// Distances are only preserved by a rigid placement. A scaling or collapsing
 /// linear part would shrink shapes toward points, so the query would measure
 /// different geometry from the one declared and could report false contact.
+/// A mirrored placement also preserves distances, but is not supported.
 fn rigid_transform(transform: &Matrix4<f64>) -> bool {
     transform.iter().all(|x| x.is_finite())
         && transform.row(3).iter().copied().eq([0.0, 0.0, 0.0, 1.0])
         && rotation_defect(transform) <= RIGIDITY_TOLERANCE
+        && !mirrored(transform)
+}
+
+/// Whether the linear part reverses orientation.
+fn mirrored(transform: &Matrix4<f64>) -> bool {
+    transform.fixed_view::<3, 3>(0, 0).determinant() < 0.0
 }
 
 /// The Frobenius norm of RᵀR − I bounds its operator norm. This gives an
@@ -767,6 +800,8 @@ fn rotation_defect(transform: &Matrix4<f64>) -> f64 {
     (rotation.transpose() * rotation - nalgebra::Matrix3::identity()).norm()
 }
 
+// Inlined into the cached-direction screen, which calls it twice per pair.
+#[inline]
 fn placed_support(shape: &Shape, transform: &Matrix4<f64>, d: Vector3<f64>) -> Vector3<f64> {
     let rotation = transform.fixed_view::<3, 3>(0, 0).into_owned();
     // A search direction can be tiny near contact. Rescaling it keeps the
@@ -850,6 +885,18 @@ impl Collider {
         }
     }
 
+    /// The centre point or segment of a sphere or capsule, and its radius.
+    fn core(&self) -> Option<(Segment, f64)> {
+        match &self.geometry {
+            Geometry::Ball(ball) => Some((
+                Segment::new(ParryVector::ZERO, ParryVector::ZERO),
+                ball.radius,
+            )),
+            Geometry::Capsule(capsule) => Some((capsule.segment, capsule.radius)),
+            _ => None,
+        }
+    }
+
     fn as_shape(&self) -> Option<&dyn ParryShape> {
         match &self.geometry {
             Geometry::Ball(ball) => Some(ball),
@@ -883,38 +930,105 @@ fn pose(frame: &Matrix4<f64>) -> Pose {
     Pose::from_parts(column(3), rotation.normalize())
 }
 
-/// Parry's closest points of two placed shapes, in the common frame.
-/// `Intersecting` covers contact, and `Disjoint` a search that did not
-/// converge, since no distance limit applies.
-fn closest_points(
+/// What parry finds for two placed shapes. Points are in each declared
+/// shape's own frame.
+enum Witness {
+    /// The closest points of shapes apart.
+    Apart(ParryVector, ParryVector),
+    /// Shapes in contact, with a point of each no farther apart than the
+    /// contact's error. `None` when parry gives no contact.
+    Contact(Option<(ParryVector, ParryVector)>),
+    /// A search that did not converge, since no distance limit applies.
+    NotConverged,
+}
+
+fn witness(
     a: &Collider,
     frame_from_a: &Matrix4<f64>,
     b: &Collider,
     frame_from_b: &Matrix4<f64>,
-) -> Option<ClosestPoints> {
-    let pose_a = pose(frame_from_a) * a.shape_from_geometry;
-    let pose_b = pose(frame_from_b) * b.shape_from_geometry;
-    match (a.as_shape(), b.as_shape()) {
-        (Some(shape_a), Some(shape_b)) => {
-            query::closest_points(&pose_a, shape_a, &pose_b, shape_b, f64::MAX).ok()
-        }
+) -> Option<Witness> {
+    let pose_ab = (pose(frame_from_a) * a.shape_from_geometry)
+        .inv_mul(&(pose(frame_from_b) * b.shape_from_geometry));
+    let declared = |point_a: ParryVector, point_b: ParryVector| {
+        (
+            a.shape_from_geometry * point_a,
+            b.shape_from_geometry * point_b,
+        )
+    };
+    let closest = match (a.as_shape(), b.as_shape()) {
+        (Some(shape_a), Some(shape_b)) => DefaultQueryDispatcher
+            .closest_points(&pose_ab, shape_a, shape_b, f64::MAX)
+            .ok()?,
         _ => {
-            let pose_ab = pose_a.inv_mul(&pose_b);
-            Some(
-                match closest_points_support_map_support_map(
+            // GJK converges slowly on curved supports, so a sphere or capsule
+            // is queried as its centre point or segment and its radius added.
+            let (core_a, core_b) = (a.core(), b.core());
+            fn support<'a>(
+                collider: &'a Collider,
+                core: &'a Option<(Segment, f64)>,
+            ) -> &'a dyn SupportMap {
+                match core {
+                    Some((segment, _)) => segment,
+                    None => collider.as_support_map(),
+                }
+            }
+            let radius = |core: &Option<(Segment, f64)>| core.map_or(0.0, |(_, radius)| radius);
+            let (radius_a, radius_b) = (radius(&core_a), radius(&core_b));
+            match closest_points_support_map_support_map(
+                &pose_ab,
+                support(a, &core_a),
+                support(b, &core_b),
+                f64::MAX,
+            ) {
+                ClosestPoints::WithinMargin(point_a, point_b) => {
+                    let point_b = pose_ab * point_b;
+                    let (normal, length) = (point_b - point_a).normalize_and_length();
+                    if length <= radius_a + radius_b {
+                        ClosestPoints::Intersecting
+                    } else {
+                        ClosestPoints::WithinMargin(
+                            point_a + normal * radius_a,
+                            pose_ab.inverse_transform_point(point_b - normal * radius_b),
+                        )
+                    }
+                }
+                other => other,
+            }
+        }
+    };
+    Some(match closest {
+        ClosestPoints::WithinMargin(point_a, point_b) => {
+            let (point_a, point_b) = declared(point_a, point_b);
+            Witness::Apart(point_a, point_b)
+        }
+        ClosestPoints::Disjoint => Witness::NotConverged,
+        ClosestPoints::Intersecting => {
+            // Penetrating, each contact point lies on one shape and in the
+            // other, so their midpoint lies in both. Otherwise each lies on
+            // its own shape.
+            let contact = match (a.as_shape(), b.as_shape()) {
+                (Some(shape_a), Some(shape_b)) => DefaultQueryDispatcher
+                    .contact(&pose_ab, shape_a, shape_b, f64::MAX)
+                    .ok()
+                    .flatten(),
+                _ => contact_support_map_support_map(
                     &pose_ab,
                     a.as_support_map(),
                     b.as_support_map(),
                     f64::MAX,
-                ) {
-                    ClosestPoints::WithinMargin(point_a, point_b) => {
-                        ClosestPoints::WithinMargin(pose_a * point_a, pose_b * point_b)
-                    }
-                    other => other,
-                },
-            )
+                ),
+            };
+            Witness::Contact(contact.map(|contact| {
+                if contact.dist <= 0.0 {
+                    let middle = 0.5 * (contact.point1 + pose_ab * contact.point2);
+                    declared(middle, pose_ab.inverse_transform_point(middle))
+                } else {
+                    declared(contact.point1, contact.point2)
+                }
+            }))
         }
-    }
+    })
 }
 
 /// A lower bound on the separation of two convex shapes in metres, at most
@@ -945,10 +1059,13 @@ fn separating_plane(
     )
 }
 
-/// Parry's closest points give the direction joining the shapes. The gap
-/// between the declared shapes' supporting planes normal to it is a lower
-/// bound whatever the direction's error, because every point of each shape
-/// lies behind its plane. The closest points' distance is the upper bound.
+/// Parry finds closest points in each shape's own frame; placed through the
+/// caller's transforms they are points of the declared shapes, so their
+/// distance is an upper bound. The gap between the declared shapes'
+/// supporting planes normal to the line joining them is a lower bound
+/// whatever that line's error, because every point of each shape lies behind
+/// its plane. In contact, a point parry finds in both shapes, placed through
+/// each shape's transform, gives the upper bound.
 fn placed_plane(
     a: &Collider,
     frame_from_a: &Matrix4<f64>,
@@ -965,11 +1082,30 @@ fn placed_plane(
         margin: f64::NAN,
         ..overlap
     };
-    let (point_a, point_b) = match closest_points(a, frame_from_a, b, frame_from_b) {
-        Some(ClosestPoints::WithinMargin(point_a, point_b)) => (point_a, point_b),
-        Some(ClosestPoints::Intersecting) => return overlap,
+    // Beyond this the squares a distance takes overflow.
+    let apart = frame_from_a.fixed_view::<3, 1>(0, 3) - frame_from_b.fixed_view::<3, 1>(0, 3);
+    if !apart.norm_squared().is_finite() {
+        return invalid;
+    }
+    let placed = |frame: &Matrix4<f64>, point: ParryVector| {
+        frame.transform_point(&Point3::new(point.x, point.y, point.z))
+    };
+    let upper =
+        |point_a, point_b| (placed(frame_from_a, point_a) - placed(frame_from_b, point_b)).norm();
+    let (point_a, point_b) = match witness(a, frame_from_a, b, frame_from_b) {
+        Some(Witness::Apart(point_a, point_b)) => (point_a, point_b),
+        Some(Witness::Contact(points)) => {
+            let distance_upper = points.map_or(f64::INFINITY, |(a, b)| upper(a, b));
+            if distance_upper.is_nan() {
+                return invalid;
+            }
+            return PairClearance {
+                distance_upper,
+                ..overlap
+            };
+        }
         // Zero stays a lower bound, but no pair of points bounds it above.
-        Some(ClosestPoints::Disjoint) => {
+        Some(Witness::NotConverged) => {
             return PairClearance {
                 distance_upper: f64::INFINITY,
                 ..overlap
@@ -977,19 +1113,21 @@ fn placed_plane(
         }
         None => return invalid,
     };
-    let offset = Vector3::new(
-        point_a.x - point_b.x,
-        point_a.y - point_b.y,
-        point_a.z - point_b.z,
-    );
-    let distance_upper = offset.norm();
-    if !distance_upper.is_finite() {
+    // The direction comes from parry's own placement, consistent with the
+    // points it found; the upper bound from the caller's transforms.
+    let distance_upper = upper(point_a, point_b);
+    let direction = pose(frame_from_a) * point_a - pose(frame_from_b) * point_b;
+    let length = direction.length();
+    if !(distance_upper.is_finite() && length.is_finite()) {
         return invalid;
     }
-    if distance_upper == 0.0 {
-        return overlap;
+    if length == 0.0 {
+        return PairClearance {
+            distance_upper,
+            ..overlap
+        };
     }
-    let normal = offset / distance_upper;
+    let normal = Vector3::new(direction.x, direction.y, direction.z) / length;
     let points = [
         placed_support(&a.shape, frame_from_a, -normal),
         placed_support(&b.shape, frame_from_b, normal),
@@ -1430,5 +1568,164 @@ mod tests {
         let mut scaled = rest;
         scaled.get_mut("arm").unwrap()[(0, 0)] = 1.1;
         assert!(clearance.swept_lower_bounds(&scaled, &motion).is_err());
+    }
+
+    fn rows(matrix: &Matrix4<f64>) -> [[f64; 4]; 4] {
+        std::array::from_fn(|i| std::array::from_fn(|j| matrix[(i, j)]))
+    }
+
+    #[test]
+    fn clearance_rejects_mirrored_shape_and_link_transforms() {
+        let mirror = UnitQuaternion::from_euler_angles(0.4, -1.2, 2.1).to_homogeneous()
+            * Matrix4::from_diagonal(&nalgebra::Vector4::new(-1.0, 1.0, 1.0, 1.0));
+        let spec = ClearanceSpec {
+            shapes: vec![
+                LinkShape {
+                    link: "a".into(),
+                    shape: Shape::Box {
+                        half_extents: [0.1267, 0.0966, 0.1115],
+                    },
+                    link_from_shape: rows(&mirror),
+                },
+                LinkShape {
+                    link: "b".into(),
+                    shape: Shape::Box {
+                        half_extents: [0.0509, 0.1488, 0.0568],
+                    },
+                    link_from_shape: identity_rows(),
+                },
+            ],
+            pairs: vec![LinkPair {
+                links: ["a".into(), "b".into()],
+                gap: 0.04984,
+            }],
+        };
+        let far = placed(Vector3::new(0.5, 0.0, 0.0));
+        let error = Clearance::prepare(&spec, &[], &far).unwrap_err();
+        assert!(error.to_string().contains("mirrored"), "{error}");
+        let mut unmirrored = spec.clone();
+        unmirrored.shapes[0].link_from_shape = identity_rows();
+        let clearance = Clearance::prepare(&unmirrored, &[], &far).unwrap();
+        let mut mirrored_link = far.clone();
+        mirrored_link.insert("b".into(), far["b"] * mirror);
+        assert!(clearance.evaluate(&mirrored_link).is_err());
+        assert!(clearance.pair_breach(0, &mirrored_link).is_err());
+    }
+
+    #[test]
+    fn rest_exclusion_needs_an_upper_bound_inside_the_gap() {
+        // A loose lower bound inside the gap, points found outside it.
+        assert_eq!(rest_exclusion(-0.001, 0.0051, 0.005), None);
+        assert_eq!(
+            rest_exclusion(-0.001, 0.0049, 0.005),
+            Some(ExclusionReason::InsideRestGap { margin: -0.001 })
+        );
+    }
+
+    #[test]
+    fn clearance_reports_distances_too_large_to_square_as_errors() {
+        let t = 1e160;
+        let spec = ClearanceSpec {
+            shapes: ["a", "b"]
+                .into_iter()
+                .map(|link| LinkShape {
+                    link: link.into(),
+                    shape: Shape::Box {
+                        half_extents: [0.1; 3],
+                    },
+                    link_from_shape: identity_rows(),
+                })
+                .collect(),
+            pairs: vec![LinkPair {
+                links: ["a".into(), "b".into()],
+                gap: DEFAULT_GAP,
+            }],
+        };
+        let clearance = Clearance::prepare(&spec, &[], &placed(Vector3::x())).unwrap();
+        let huge = placed(Vector3::new(t, t, 0.0));
+        assert!(clearance.evaluate(&huge).is_err());
+        assert!(clearance.pair_breach(0, &huge).is_err());
+        assert!(Clearance::prepare(&spec, &[], &huge).is_err());
+        let shape = &spec.shapes[0].shape;
+        assert!(distance(shape, &Matrix4::identity(), shape, &huge["b"]).is_nan());
+    }
+
+    #[test]
+    fn clearance_reports_depth_for_a_solid_hull_far_from_its_origin() {
+        // A cube hull centred 5 m along X, and a sphere overlapping its +X
+        // face by 1e-7 m: deeper than the certified depth, shallower than
+        // insetting about the hull's origin instead of its centre would move
+        // that face.
+        let cube = (0..8)
+            .map(|corner| {
+                let sign = |bit: u32| {
+                    if corner & (1 << bit) == 0 {
+                        -0.05
+                    } else {
+                        0.05
+                    }
+                };
+                [5.0 + sign(0), sign(1), sign(2)]
+            })
+            .collect();
+        let spec = ClearanceSpec {
+            shapes: vec![
+                LinkShape {
+                    link: "a".into(),
+                    shape: Shape::ConvexHull { points: cube },
+                    link_from_shape: identity_rows(),
+                },
+                LinkShape {
+                    link: "b".into(),
+                    shape: Shape::Sphere { radius: 0.05 },
+                    link_from_shape: identity_rows(),
+                },
+            ],
+            pairs: vec![LinkPair {
+                links: ["a".into(), "b".into()],
+                gap: 0.0,
+            }],
+        };
+        let clearance = Clearance::prepare(&spec, &[], &placed(Vector3::x() * 7.0)).unwrap();
+        let overlapping = placed(Vector3::x() * (5.1 - 1e-7));
+        assert_eq!(clearance.pair_breach(0, &overlapping).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn clearance_reports_zero_never_a_negative_margin_for_touching_shapes() {
+        let shapes = [
+            Shape::Sphere { radius: 0.05 },
+            Shape::Box {
+                half_extents: [0.05, 0.03, 0.04],
+            },
+            Shape::Cylinder {
+                radius: 0.05,
+                half_length: 0.03,
+            },
+        ];
+        for a in &shapes {
+            for b in &shapes {
+                for step in 0..200 {
+                    let angle = step as f64 * 0.0314;
+                    let direction = Vector3::new(angle.cos(), angle.sin(), 0.3 * angle.sin());
+                    // Push b toward a until they touch, then just past it.
+                    let (mut near, mut far) = (0.0, 1.0);
+                    for _ in 0..60 {
+                        let middle = 0.5 * (near + far);
+                        let frame = Translation3::from(direction * middle).to_homogeneous();
+                        if distance(a, &Matrix4::identity(), b, &frame) > 0.0 {
+                            far = middle;
+                        } else {
+                            near = middle;
+                        }
+                    }
+                    for t in [near, far] {
+                        let frame = Translation3::from(direction * t).to_homogeneous();
+                        let witness = separating_plane(a, &Matrix4::identity(), b, &frame);
+                        assert!(witness.margin >= 0.0, "{a:?}, {b:?}: {}", witness.margin);
+                    }
+                }
+            }
+        }
     }
 }
