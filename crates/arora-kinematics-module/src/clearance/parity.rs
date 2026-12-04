@@ -9,10 +9,10 @@ use nalgebra::{Matrix4, Translation3, UnitQuaternion, Vector3};
 use super::{placed_plane, reference, Collider, Shape, GJK_TOLERANCE};
 
 /// A small deterministic generator, so a failure reproduces.
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         // SplitMix64.
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -21,11 +21,11 @@ impl Random {
         z ^ (z >> 31)
     }
 
-    fn uniform(&mut self, low: f64, high: f64) -> f64 {
+    pub(super) fn uniform(&mut self, low: f64, high: f64) -> f64 {
         low + (high - low) * (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    fn unit(&mut self) -> Vector3<f64> {
+    pub(super) fn unit(&mut self) -> Vector3<f64> {
         loop {
             let v = Vector3::new(
                 self.uniform(-1.0, 1.0),
@@ -39,11 +39,11 @@ impl Random {
         }
     }
 
-    fn rotation(&mut self) -> UnitQuaternion<f64> {
+    pub(super) fn rotation(&mut self) -> UnitQuaternion<f64> {
         UnitQuaternion::from_scaled_axis(self.unit() * self.uniform(0.0, std::f64::consts::PI))
     }
 
-    fn point(&mut self, half: f64) -> [f64; 3] {
+    pub(super) fn point(&mut self, half: f64) -> [f64; 3] {
         [
             self.uniform(-half, half),
             self.uniform(-half, half),
@@ -53,7 +53,7 @@ impl Random {
 
     /// A shape of the given kind with robot-scale dimensions. One hull in
     /// five spans no volume: a segment or a flat polygon.
-    fn shape(&mut self, kind: usize) -> Shape {
+    pub(super) fn shape(&mut self, kind: usize) -> Shape {
         match kind {
             0 => Shape::Box {
                 half_extents: [
@@ -95,7 +95,7 @@ impl Random {
 
 const KINDS: [&str; 5] = ["box", "cylinder", "sphere", "capsule", "hull"];
 
-fn placed(rotation: UnitQuaternion<f64>, offset: Vector3<f64>) -> Matrix4<f64> {
+pub(super) fn placed(rotation: UnitQuaternion<f64>, offset: Vector3<f64>) -> Matrix4<f64> {
     Translation3::from(offset).to_homogeneous() * rotation.to_homogeneous()
 }
 
