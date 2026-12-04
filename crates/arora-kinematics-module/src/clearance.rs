@@ -8,12 +8,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
-use nalgebra::{DMatrix, DVector, Matrix4, Translation3, Vector3};
+use nalgebra::{DMatrix, DVector, Matrix4, Vector3};
+use parry3d_f64::math::{Matrix as ParryMatrix, Pose, Rotation, Vector as ParryVector};
+use parry3d_f64::query::{self, details::closest_points_support_map_support_map, ClosestPoints};
+use parry3d_f64::shape::{
+    Ball, Capsule, ConvexPolyhedron, Cuboid, Cylinder, Shape as ParryShape, SupportMap,
+};
+use parry3d_f64::utils::point_cloud_support_point;
 use serde::{Deserialize, Serialize};
 
 /// Default required separation of two links, in metres.
 pub const DEFAULT_GAP: f64 = 0.005;
-/// GJK stops when its upper and lower distance bounds differ by this many metres.
+/// Greatest amount, in metres, by which a reported lower bound on the
+/// separation of two shapes falls below the true separation.
 pub const GJK_TOLERANCE: f64 = 1e-5;
 /// Central difference perturbation in the caller's coordinate units.
 pub const DIFFERENCE_STEP: f64 = 1e-4;
@@ -59,7 +66,7 @@ impl Shape {
                 // Any radial component, however small against the axial one,
                 // makes a rim point strictly farther than the cap centre. The
                 // cap centre is a support point only for an exactly axial `d`,
-                // and choosing it otherwise overstates GJK's lower bound.
+                // and choosing it otherwise overstates the separating-plane lower bound.
                 let radial = d.x.hypot(d.y);
                 let (x, y) = if radial > 0.0 {
                     (radius * d.x / radial, radius * d.y / radial)
@@ -281,7 +288,7 @@ pub struct ExcludedPair {
 
 #[derive(Clone, Debug)]
 struct LocalShape {
-    shape: Shape,
+    collider: Collider,
     link_from_shape: Matrix4<f64>,
     radius_from_link: f64,
 }
@@ -348,7 +355,7 @@ impl Clearance {
                 .entry(shape.link.clone())
                 .or_default()
                 .push(LocalShape {
-                    shape: shape.shape.clone(),
+                    collider: Collider::new(&shape.shape),
                     link_from_shape: local,
                     radius_from_link,
                 });
@@ -423,9 +430,9 @@ impl Clearance {
     /// on motion relative to that pose, including zeros for fixed links. The
     /// transforms must be rigid throughout the interval.
     ///
-    /// The reference GJK lower bound minus maximum point travel on both links
+    /// The reference lower bound minus maximum point travel on both links
     /// bounds the true separation throughout the interval. A later numerical
-    /// GJK evaluation can report a lower value. Callers that enforce a
+    /// evaluation can report a lower value. Callers that enforce a
     /// numerical validity check still apply that check where required.
     pub fn swept_lower_bounds(
         &self,
@@ -524,8 +531,8 @@ impl Clearance {
     /// `Some(true)` reports overlap with depth: the shapes still nearly touch
     /// after each solid one is inset by [`DEPTH_CERTIFICATE`] times the pair's
     /// coordinate magnitude, so some point lies at least half that deep inside
-    /// it. That depth scales with the coordinates because GJK's contact error
-    /// does.
+    /// it. That depth scales with the coordinates because the distance
+    /// query's contact error does.
     /// Contact that cannot establish depth, including exact tangency, overlap
     /// shallower than the certified depth, and contact between degenerate
     /// shapes such as points, segments and flat hulls, reports a clearance
@@ -535,7 +542,7 @@ impl Clearance {
         let [a, b] = pair.links.each_ref();
         let mut breach = false;
         for (a_shape, frame_from_a, b_shape, frame_from_b) in self.placed_pairs(pair, transforms)? {
-            let closest = separating_plane(a_shape, &frame_from_a, b_shape, &frame_from_b);
+            let closest = placed_plane(a_shape, &frame_from_a, b_shape, &frame_from_b);
             ensure!(
                 closest.margin.is_finite(),
                 "non-finite clearance for pair {a:?}, {b:?}"
@@ -564,12 +571,12 @@ impl Clearance {
         )
     }
 
-    /// Whether some shape pair has points closer than the gap. Each GJK upper
+    /// Whether some shape pair has points closer than the gap. Each upper
     /// bound is the distance between a point of each shape, so it proves a
     /// breach that a lower bound can only fail to rule out.
     fn proven_inside_gap(&self, pair: &LinkPair, transforms: &LinkTransforms) -> Result<bool> {
         for (a, frame_from_a, b, frame_from_b) in self.placed_pairs(pair, transforms)? {
-            let closest = separating_plane(a, &frame_from_a, b, &frame_from_b);
+            let closest = placed_plane(a, &frame_from_a, b, &frame_from_b);
             ensure!(
                 closest.margin.is_finite(),
                 "non-finite clearance for pair {:?}",
@@ -590,7 +597,8 @@ impl Clearance {
         &'a self,
         pair: &LinkPair,
         transforms: &'a LinkTransforms,
-    ) -> Result<impl Iterator<Item = (&'a Shape, Matrix4<f64>, &'a Shape, Matrix4<f64>)> + 'a> {
+    ) -> Result<impl Iterator<Item = (&'a Collider, Matrix4<f64>, &'a Collider, Matrix4<f64>)> + 'a>
+    {
         let [a, b] = pair.links.each_ref();
         let link = |id: &String| -> Result<_> {
             let shapes = self
@@ -612,7 +620,12 @@ impl Clearance {
             let frame_from_a = a_transform * a_shape.link_from_shape;
             b_shapes.iter().map(move |b_shape| {
                 let frame_from_b = b_transform * b_shape.link_from_shape;
-                (&a_shape.shape, frame_from_a, &b_shape.shape, frame_from_b)
+                (
+                    &a_shape.collider,
+                    frame_from_a,
+                    &b_shape.collider,
+                    frame_from_b,
+                )
             })
         }))
     }
@@ -625,7 +638,7 @@ impl Clearance {
             points: [Vector3::zeros(); 2],
         };
         for (a, frame_from_a, b, frame_from_b) in self.placed_pairs(pair, transforms)? {
-            let closest = separating_plane(a, &frame_from_a, b, &frame_from_b);
+            let closest = placed_plane(a, &frame_from_a, b, &frame_from_b);
             ensure!(
                 closest.margin.is_finite(),
                 "non-finite clearance for pair {:?}",
@@ -641,11 +654,11 @@ impl Clearance {
 }
 
 /// Depth that [`Clearance::pair_breach`] certifies, relative to the largest
-/// coordinate magnitude GJK handles for a shape pair. GJK's contact report
-/// can be wrong by its coordinate roundoff, near 1e-16 relative, and by the
-/// 1e-12 barycentric tolerance of its enclosure test over a simplex no wider
-/// than twice that magnitude. This sits two orders above both, and still
-/// resolves overlap far shallower than [`GJK_TOLERANCE`] at robot scale.
+/// coordinate magnitude of a shape pair. Parry's contact report can be wrong
+/// by coordinate roundoff, near 1e-16 relative, and its GJK reports contact
+/// once the closest point of the shapes' difference is within ten machine
+/// epsilons of the origin. This sits far above both, and still resolves
+/// overlap far shallower than [`GJK_TOLERANCE`] at robot scale.
 const DEPTH_CERTIFICATE: f64 = 1e-9;
 
 /// Shrink a solid shape about its centre so every point of the result is at
@@ -653,41 +666,74 @@ const DEPTH_CERTIFICATE: f64 = 1e-9;
 /// about the centre lies in the shape, so by convexity scaling by `1 - α`
 /// leaves a ball of `α` times that radius about every scaled point. Returns
 /// `None` when the shape is not solid or too small to hold that depth.
-fn inset(shape: &Shape, frame: &Matrix4<f64>, depth: f64) -> Option<Matrix4<f64>> {
+fn inset(shape: &Shape, depth: f64) -> Option<Shape> {
     let amount = depth / shape.inner_radius();
     if !(0.0..1.0).contains(&amount) {
         return None;
     }
-    let center = shape.center();
-    let local = Translation3::from(center * amount).to_homogeneous()
-        * Matrix4::new_nonuniform_scaling(&Vector3::repeat(1.0 - amount));
-    Some(frame * local)
+    let scale = 1.0 - amount;
+    Some(match shape {
+        Shape::Box { half_extents } => Shape::Box {
+            half_extents: half_extents.map(|e| e * scale),
+        },
+        Shape::Cylinder {
+            radius,
+            half_length,
+        } => Shape::Cylinder {
+            radius: radius * scale,
+            half_length: half_length * scale,
+        },
+        Shape::Sphere { radius } => Shape::Sphere {
+            radius: radius * scale,
+        },
+        Shape::Capsule {
+            radius,
+            half_length,
+        } => Shape::Capsule {
+            radius: radius * scale,
+            half_length: half_length * scale,
+        },
+        Shape::ConvexHull { points } => {
+            let center = shape.center();
+            Shape::ConvexHull {
+                points: points
+                    .iter()
+                    .map(|&point| (center + (Vector3::from(point) - center) * scale).into())
+                    .collect(),
+            }
+        }
+    })
 }
 
 /// Whether two placed shapes overlap with certified depth. Each solid shape
-/// is shrunk by a depth well above GJK's contact error, so shapes that only
-/// touch end up at least that depth apart. If GJK then finds points of the
-/// shrunk shapes within half that depth of each other, a point of one shape
-/// lies at least half the depth inside every solid shape of the pair. The
-/// test does not need GJK to enclose the origin, which it can fail to do when
-/// its simplex passes through the origin only to within roundoff.
+/// is shrunk by a depth well above the contact error, so shapes that only
+/// touch end up at least that depth apart. If the query then finds points of
+/// the shrunk shapes within half that depth of each other, a point of one
+/// shape lies at least half the depth inside every solid shape of the pair.
 fn certified_depth(
-    a: &Shape,
+    a: &Collider,
     frame_from_a: &Matrix4<f64>,
-    b: &Shape,
+    b: &Collider,
     frame_from_b: &Matrix4<f64>,
 ) -> bool {
     let magnitude = frame_from_a.fixed_view::<3, 1>(0, 3).norm()
         + frame_from_b.fixed_view::<3, 1>(0, 3).norm()
-        + a.radius()
-        + b.radius();
+        + a.shape.radius()
+        + b.shape.radius();
     let depth = DEPTH_CERTIFICATE * magnitude;
-    match (inset(a, frame_from_a, depth), inset(b, frame_from_b, depth)) {
+    match (inset(&a.shape, depth), inset(&b.shape, depth)) {
         (None, None) => false,
         (inset_a, inset_b) => {
-            let inset_a = inset_a.unwrap_or(*frame_from_a);
-            let inset_b = inset_b.unwrap_or(*frame_from_b);
-            separating_plane(a, &inset_a, b, &inset_b).distance_upper <= 0.5 * depth
+            let inset_a = inset_a.map(|shape| Collider::new(&shape));
+            let inset_b = inset_b.map(|shape| Collider::new(&shape));
+            placed_plane(
+                inset_a.as_ref().unwrap_or(a),
+                frame_from_a,
+                inset_b.as_ref().unwrap_or(b),
+                frame_from_b,
+            )
+            .distance_upper
+                <= 0.5 * depth
         }
     }
 }
@@ -697,7 +743,7 @@ fn certified_depth(
 const RIGIDITY_TOLERANCE: f64 = 1e-6;
 
 /// Distances are only preserved by a rigid placement. A scaling or collapsing
-/// linear part would shrink shapes toward points, so GJK would measure
+/// linear part would shrink shapes toward points, so the query would measure
 /// different geometry from the one declared and could report false contact.
 fn rigid_transform(transform: &Matrix4<f64>) -> bool {
     transform.iter().all(|x| x.is_finite())
@@ -714,72 +760,159 @@ fn rotation_defect(transform: &Matrix4<f64>) -> f64 {
 
 fn placed_support(shape: &Shape, transform: &Matrix4<f64>, d: Vector3<f64>) -> Vector3<f64> {
     let rotation = transform.fixed_view::<3, 3>(0, 0).into_owned();
-    // GJK's search direction shrinks toward zero near contact. Rescaling it
-    // keeps the squares that shape supports take from underflowing, which
-    // would otherwise turn a nonzero direction into a zero one.
+    // A search direction can be tiny near contact. Rescaling it keeps the
+    // squares that shape supports take from underflowing, which would
+    // otherwise turn a nonzero direction into a zero one.
     let largest = d.amax();
     let d = if largest > 0.0 { d / largest } else { d };
     let local = shape.support(rotation.transpose() * d);
     rotation * local + transform.fixed_view::<3, 1>(0, 3)
 }
 
-/// The point of the convex hull of `points` closest to the origin, and the
-/// points that span it (at most four, or fewer when it lies on a face).
-/// Every subset is tried; the closest whose projection lies inside it wins.
-fn closest_on_simplex(points: &[Vector3<f64>]) -> (Vector3<f64>, Vec<Vector3<f64>>) {
-    let n = points.len();
-    let mut best: Option<(f64, Vector3<f64>, Vec<Vector3<f64>>)> = None;
-    for mask in 1u32..(1 << n) {
-        let subset: Vec<Vector3<f64>> = (0..n)
-            .filter(|index| mask & (1 << index) != 0)
-            .map(|index| points[index])
-            .collect();
-        // Closest point of the affine hull: origin minus the projection,
-        // solving for weights on the edges from the first point.
-        let first = subset[0];
-        let edges: Vec<Vector3<f64>> = subset[1..].iter().map(|p| p - first).collect();
-        let k = edges.len();
-        let mut weights = vec![0.0; k];
-        if k > 0 {
-            let mut gram = nalgebra::DMatrix::<f64>::zeros(k, k);
-            let mut rhs = nalgebra::DVector::<f64>::zeros(k);
-            for i in 0..k {
-                for j in 0..k {
-                    gram[(i, j)] = edges[i].dot(&edges[j]);
-                }
-                rhs[i] = -edges[i].dot(&first);
-            }
-            match gram.lu().solve(&rhs) {
-                Some(solution) => weights.copy_from_slice(solution.as_slice()),
-                None => continue,
-            }
-        }
-        let leading = 1.0 - weights.iter().sum::<f64>();
-        if leading < -1e-12 || weights.iter().any(|w| *w < -1e-12) {
-            continue;
-        }
-        let point = first
-            + edges
-                .iter()
-                .zip(&weights)
-                .map(|(e, w)| e * *w)
-                .sum::<Vector3<f64>>();
-        let distance = point.norm();
-        if best.as_ref().is_none_or(|(d, ..)| distance < *d - 1e-15) {
-            best = Some((distance, point, subset));
-        }
-    }
-    let (_, point, subset) = best.expect("a single point is always a valid subset");
-    (point, subset)
+/// A declared shape with the parry geometry that represents it, built once so
+/// repeated queries reuse it.
+#[derive(Clone, Debug)]
+struct Collider {
+    shape: Shape,
+    geometry: Geometry,
+    /// Places parry's geometry in the declared shape's frame. Parry's
+    /// cylinder lies along its local Y axis, a declared one along Z.
+    shape_from_geometry: Pose,
 }
 
-/// A GJK lower bound on the separation of two convex shapes in metres.
-/// Overlap returns zero. The search stops when the upper bound is within
-/// [`GJK_TOLERANCE`] of a positive lower bound, when it encloses the origin
-/// or reaches it exactly, or when it reaches its iteration cap.
-/// Supply finite shape dimensions and shape-to-frame rigid transforms with
-/// both shapes in the same frame. The order of the operands is significant
-/// for floating-point rounding.
+#[derive(Clone, Debug)]
+enum Geometry {
+    Ball(Ball),
+    Cuboid(Cuboid),
+    Cylinder(Cylinder),
+    Capsule(Capsule),
+    Polyhedron(ConvexPolyhedron),
+    Points(PointCloud),
+}
+
+/// The hull of points that span no volume, such as a segment or a flat
+/// polygon. Parry's polyhedron needs volume, but GJK needs only support
+/// points.
+#[derive(Clone, Debug)]
+struct PointCloud(Vec<ParryVector>);
+
+impl SupportMap for PointCloud {
+    fn local_support_point(&self, dir: ParryVector) -> ParryVector {
+        point_cloud_support_point(dir, &self.0)
+    }
+}
+
+impl Collider {
+    fn new(shape: &Shape) -> Self {
+        let vector = |[x, y, z]: [f64; 3]| ParryVector::new(x, y, z);
+        let mut shape_from_geometry = Pose::IDENTITY;
+        let geometry = match shape {
+            Shape::Box { half_extents } => Geometry::Cuboid(Cuboid::new(vector(*half_extents))),
+            Shape::Cylinder {
+                radius,
+                half_length,
+            } => {
+                // A quarter turn about X carries parry's Y axis onto Z.
+                shape_from_geometry =
+                    Pose::from_rotation(Rotation::from_rotation_x(std::f64::consts::FRAC_PI_2));
+                Geometry::Cylinder(Cylinder::new(*half_length, *radius))
+            }
+            Shape::Sphere { radius } => Geometry::Ball(Ball::new(*radius)),
+            Shape::Capsule {
+                radius,
+                half_length,
+            } => Geometry::Capsule(Capsule::new_z(*half_length, *radius)),
+            Shape::ConvexHull { points } => {
+                let points: Vec<_> = points.iter().copied().map(vector).collect();
+                match shape
+                    .is_solid()
+                    .then(|| ConvexPolyhedron::from_convex_hull(&points))
+                    .flatten()
+                {
+                    Some(polyhedron) => Geometry::Polyhedron(polyhedron),
+                    None => Geometry::Points(PointCloud(points)),
+                }
+            }
+        };
+        Self {
+            shape: shape.clone(),
+            geometry,
+            shape_from_geometry,
+        }
+    }
+
+    fn as_shape(&self) -> Option<&dyn ParryShape> {
+        match &self.geometry {
+            Geometry::Ball(ball) => Some(ball),
+            Geometry::Cuboid(cuboid) => Some(cuboid),
+            Geometry::Cylinder(cylinder) => Some(cylinder),
+            Geometry::Capsule(capsule) => Some(capsule),
+            Geometry::Polyhedron(polyhedron) => Some(polyhedron),
+            Geometry::Points(_) => None,
+        }
+    }
+
+    fn as_support_map(&self) -> &dyn SupportMap {
+        match &self.geometry {
+            Geometry::Ball(ball) => ball,
+            Geometry::Cuboid(cuboid) => cuboid,
+            Geometry::Cylinder(cylinder) => cylinder,
+            Geometry::Capsule(capsule) => capsule,
+            Geometry::Polyhedron(polyhedron) => polyhedron,
+            Geometry::Points(points) => points,
+        }
+    }
+}
+
+/// The rigid placement parry takes for a shape-to-frame transform. The
+/// rotation is the nearest unit quaternion, so a transform at the
+/// [`RIGIDITY_TOLERANCE`] limit moves parry's geometry by about that fraction
+/// of a shape's reach. The lower bound uses the transform itself.
+fn pose(frame: &Matrix4<f64>) -> Pose {
+    let column = |j| ParryVector::new(frame[(0, j)], frame[(1, j)], frame[(2, j)]);
+    let rotation = Rotation::from_mat3(&ParryMatrix::from_cols(column(0), column(1), column(2)));
+    Pose::from_parts(column(3), rotation.normalize())
+}
+
+/// Parry's closest points of two placed shapes, in the common frame.
+/// `Intersecting` covers contact, and `Disjoint` a search that did not
+/// converge, since no distance limit applies.
+fn closest_points(
+    a: &Collider,
+    frame_from_a: &Matrix4<f64>,
+    b: &Collider,
+    frame_from_b: &Matrix4<f64>,
+) -> Option<ClosestPoints> {
+    let pose_a = pose(frame_from_a) * a.shape_from_geometry;
+    let pose_b = pose(frame_from_b) * b.shape_from_geometry;
+    match (a.as_shape(), b.as_shape()) {
+        (Some(shape_a), Some(shape_b)) => {
+            query::closest_points(&pose_a, shape_a, &pose_b, shape_b, f64::MAX).ok()
+        }
+        _ => {
+            let pose_ab = pose_a.inv_mul(&pose_b);
+            Some(
+                match closest_points_support_map_support_map(
+                    &pose_ab,
+                    a.as_support_map(),
+                    b.as_support_map(),
+                    f64::MAX,
+                ) {
+                    ClosestPoints::WithinMargin(point_a, point_b) => {
+                        ClosestPoints::WithinMargin(pose_a * point_a, pose_b * point_b)
+                    }
+                    other => other,
+                },
+            )
+        }
+    }
+}
+
+/// A lower bound on the separation of two convex shapes in metres, at most
+/// [`GJK_TOLERANCE`] below it. Overlap returns zero. Supply finite shape
+/// dimensions and shape-to-frame rigid transforms with both shapes in the
+/// same frame. The order of the operands is significant for floating-point
+/// rounding.
 pub fn distance(
     a: &Shape,
     frame_from_a: &Matrix4<f64>,
@@ -795,15 +928,24 @@ fn separating_plane(
     b: &Shape,
     frame_from_b: &Matrix4<f64>,
 ) -> PairClearance {
-    let support = |d| {
-        [
-            placed_support(a, frame_from_a, d),
-            placed_support(b, frame_from_b, -d),
-        ]
-    };
-    let [a, b] = support(Vector3::x());
-    let mut v = a - b;
-    let mut simplex = vec![v];
+    placed_plane(
+        &Collider::new(a),
+        frame_from_a,
+        &Collider::new(b),
+        frame_from_b,
+    )
+}
+
+/// Parry's closest points give the direction joining the shapes. The gap
+/// between the declared shapes' supporting planes normal to it is a lower
+/// bound whatever the direction's error, because every point of each shape
+/// lies behind its plane. The closest points' distance is the upper bound.
+fn placed_plane(
+    a: &Collider,
+    frame_from_a: &Matrix4<f64>,
+    b: &Collider,
+    frame_from_b: &Matrix4<f64>,
+) -> PairClearance {
     let overlap = PairClearance {
         margin: 0.0,
         distance_upper: 0.0,
@@ -814,56 +956,58 @@ fn separating_plane(
         margin: f64::NAN,
         ..overlap
     };
-    let mut lower = overlap;
-    for _ in 0..64 {
-        let norm = v.norm();
-        if !norm.is_finite() {
-            return invalid;
-        }
-        // Only a support difference exactly at the origin is a contact point.
-        // A small nonzero one is still an upper bound on a distance that may
-        // be positive, and reporting zero for it would claim contact between
-        // shapes that only nearly touch.
-        if norm == 0.0 {
-            return overlap;
-        }
-        let points = support(-v);
-        let w = points[0] - points[1];
-        if !w.iter().all(|x| x.is_finite()) {
-            return invalid;
-        }
-        // Every point of the difference has v·p ≥ v·w: a lower bound.
-        let projection = v.dot(&w) / norm;
-        if projection > lower.margin {
-            lower = PairClearance {
-                margin: projection,
-                distance_upper: norm,
-                normal: v / norm,
-                points,
-            };
-        }
-        // Until some direction separates the shapes, a small upper bound may
-        // still belong to an overlap, so only a positive lower bound ends the
-        // search early.
-        if lower.margin > 0.0 && norm - lower.margin <= GJK_TOLERANCE {
+    let (point_a, point_b) = match closest_points(a, frame_from_a, b, frame_from_b) {
+        Some(ClosestPoints::WithinMargin(point_a, point_b)) => (point_a, point_b),
+        Some(ClosestPoints::Intersecting) => return overlap,
+        // Zero stays a lower bound, but no pair of points bounds it above.
+        Some(ClosestPoints::Disjoint) => {
             return PairClearance {
-                distance_upper: norm,
-                ..lower
-            };
+                distance_upper: f64::INFINITY,
+                ..overlap
+            }
         }
-        simplex.push(w);
-        let (closest, kept) = closest_on_simplex(&simplex);
-        if kept.len() == 4 {
-            return overlap;
-        }
-        v = closest;
-        simplex = kept;
+        None => return invalid,
+    };
+    let offset = Vector3::new(
+        point_a.x - point_b.x,
+        point_a.y - point_b.y,
+        point_a.z - point_b.z,
+    );
+    let distance_upper = offset.norm();
+    if !distance_upper.is_finite() {
+        return invalid;
     }
-    PairClearance {
-        distance_upper: v.norm(),
-        ..lower
+    if distance_upper == 0.0 {
+        return overlap;
+    }
+    let normal = offset / distance_upper;
+    let points = [
+        placed_support(&a.shape, frame_from_a, -normal),
+        placed_support(&b.shape, frame_from_b, normal),
+    ];
+    let lower = normal.dot(&(points[0] - points[1]));
+    if !lower.is_finite() {
+        return invalid;
+    }
+    if lower > 0.0 {
+        PairClearance {
+            margin: lower,
+            distance_upper,
+            normal,
+            points,
+        }
+    } else {
+        PairClearance {
+            distance_upper,
+            ..overlap
+        }
     }
 }
+
+#[cfg(test)]
+mod parity;
+#[cfg(test)]
+mod reference;
 
 #[cfg(test)]
 mod tests {
@@ -1041,16 +1185,19 @@ mod tests {
 
     #[test]
     fn clearance_retains_a_rest_pair_whose_lower_bound_alone_falls_inside_the_gap() {
-        // The spheres are 0.005001 m apart, outside the 0.0050008 m gap, but
-        // GJK's lower bound for this direction stops inside it.
+        // The spheres are 0.005001 m apart, outside the 0.0050008 m gap. A
+        // lower bound may sit up to GJK_TOLERANCE below the separation; the
+        // reference GJK's bound for this direction stops inside the gap.
+        // Parry's sphere distance is exact, so the pair is retained either way.
         let spec = sphere_pair(0.05, 0.0050008);
         let rest = placed(Vector3::new(0.0630006, 0.0840008, 0.0));
-        let lower = distance(
+        let lower = reference::separating_plane(
             &spec.shapes[0].shape,
             &rest["a"],
             &spec.shapes[1].shape,
             &rest["b"],
-        );
+        )
+        .margin;
         assert!(lower < spec.pairs[0].gap, "lower bound {lower}");
         let clearance = Clearance::prepare(&spec, &[], &rest).unwrap();
         assert_eq!(clearance.pairs(), &spec.pairs[..]);
