@@ -11,7 +11,7 @@
 use anyhow::{ensure, Result};
 use nalgebra::{Matrix4, Vector3};
 
-use super::{placed_plane, placed_support, rigid_transform, Collider, Shape};
+use super::{mirrored, placed_plane, placed_support, rigid_transform, Collider, Shape};
 
 #[derive(Clone, Debug)]
 struct Piece {
@@ -33,6 +33,10 @@ impl LinkGeometry {
         let pieces = pieces
             .into_iter()
             .map(|(shape, link_from_shape)| {
+                ensure!(
+                    !mirrored(&link_from_shape),
+                    "mirrored link piece {shape:?}: orientation-reversing transforms are not supported"
+                );
                 ensure!(
                     shape.is_valid() && rigid_transform(&link_from_shape),
                     "invalid link piece {shape:?}"
@@ -98,8 +102,8 @@ impl PreparedPair {
     /// cached direction; one bounded below `floor` is queried in full, its
     /// direction refreshed, and a full bound below `floor` answers no at
     /// once. A separation at least [`super::GJK_TOLERANCE`] above
-    /// `floor` always answers yes. Returns an error for non-rigid poses or a
-    /// non-finite distance calculation.
+    /// `floor` always answers yes. Returns an error for a non-finite floor,
+    /// non-rigid or mirrored poses, or a non-finite distance calculation.
     pub fn at_least(
         &self,
         frame_from_moving: &Matrix4<f64>,
@@ -107,6 +111,7 @@ impl PreparedPair {
         floor: f64,
         cache: &mut PairCache,
     ) -> Result<bool> {
+        ensure!(floor.is_finite(), "non-finite clearance floor {floor}");
         self.check(frame_from_moving, frame_from_fixed, cache)?;
         let fixed_count = self.fixed.pieces.len();
         for (i, moving) in self.moving.pieces.iter().enumerate() {
@@ -139,8 +144,8 @@ impl PreparedPair {
     /// A lower bound, in metres, on the smallest separation over all piece
     /// pairs, at most [`super::GJK_TOLERANCE`] below it, and zero on overlap.
     /// A pair whose cached-direction bound is no less than the smallest
-    /// separation found is not queried. Returns an error for non-rigid poses
-    /// or a non-finite distance calculation.
+    /// separation found is not queried. Returns an error for non-rigid or
+    /// mirrored poses or a non-finite distance calculation.
     pub fn distance(
         &self,
         frame_from_moving: &Matrix4<f64>,
@@ -206,6 +211,10 @@ impl PreparedPair {
         frame_from_fixed: &Matrix4<f64>,
         cache: &mut PairCache,
     ) -> Result<()> {
+        ensure!(
+            !mirrored(frame_from_moving) && !mirrored(frame_from_fixed),
+            "mirrored link pose: orientation-reversing transforms are not supported"
+        );
         ensure!(
             rigid_transform(frame_from_moving) && rigid_transform(frame_from_fixed),
             "invalid or non-rigid link pose"
@@ -452,6 +461,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn spheres(gap: f64) -> PreparedPair {
+        let sphere = Shape::Sphere { radius: 0.1 };
+        PreparedPair::new(
+            LinkGeometry::new([(sphere.clone(), Matrix4::identity())]).unwrap(),
+            LinkGeometry::new([(sphere, at([0.2 + gap, 0.0, 0.0]))]).unwrap(),
+        )
+    }
+
+    #[test]
+    fn prepared_pair_normalises_a_cached_direction_before_bounding() {
+        let pair = spheres(0.05);
+        let mut cache = PairCache::default();
+        let fixed = Matrix4::identity();
+        assert!(pair.at_least(&fixed, &fixed, 0.04, &mut cache).unwrap());
+        for direction in &mut cache.directions {
+            *direction *= 1e6;
+        }
+        assert!(!pair.at_least(&fixed, &fixed, 0.1, &mut cache).unwrap());
+    }
+
+    #[test]
+    fn prepared_pair_rejects_bad_floors_and_poses() {
+        // Overlapping, so no floor above zero is met.
+        let pair = PreparedPair::new(
+            LinkGeometry::new([(Shape::Sphere { radius: 0.1 }, Matrix4::identity())]).unwrap(),
+            LinkGeometry::new([(
+                Shape::Box {
+                    half_extents: [0.1; 3],
+                },
+                Matrix4::identity(),
+            )])
+            .unwrap(),
+        );
+        let mut cache = PairCache::default();
+        let identity = Matrix4::identity();
+        for floor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(pair
+                .at_least(&identity, &identity, floor, &mut cache)
+                .is_err());
+        }
+        let scaled = Matrix4::new_scaling(1.1);
+        let mirrored = Matrix4::from_diagonal(&nalgebra::Vector4::new(1.0, -1.0, 1.0, 1.0));
+        for pose in [scaled, mirrored] {
+            assert!(pair.at_least(&pose, &identity, 0.0, &mut cache).is_err());
+            assert!(pair.at_least(&identity, &pose, 0.0, &mut cache).is_err());
+            assert!(pair.distance(&pose, &identity, &mut cache).is_err());
+        }
+    }
+
+    #[test]
+    fn link_geometry_rejects_empty_invalid_and_non_rigid_pieces() {
+        let sphere = Shape::Sphere { radius: 0.1 };
+        assert!(LinkGeometry::new([]).is_err());
+        assert!(
+            LinkGeometry::new([(Shape::Sphere { radius: -0.1 }, Matrix4::identity())]).is_err()
+        );
+        assert!(
+            LinkGeometry::new([(Shape::ConvexHull { points: vec![] }, Matrix4::identity())])
+                .is_err()
+        );
+        assert!(LinkGeometry::new([(sphere.clone(), Matrix4::new_scaling(0.5))]).is_err());
+        let mirrored = Matrix4::from_diagonal(&nalgebra::Vector4::new(-1.0, 1.0, 1.0, 1.0));
+        assert!(LinkGeometry::new([(sphere.clone(), mirrored)]).is_err());
+        let geometry = LinkGeometry::new([(sphere, Matrix4::identity())]).unwrap();
+        assert_eq!((geometry.len(), geometry.is_empty()), (1, false));
     }
 
     /// A smooth path of poses, `step` apart in time.
