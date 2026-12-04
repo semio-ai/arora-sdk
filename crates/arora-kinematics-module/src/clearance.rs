@@ -56,8 +56,12 @@ impl Shape {
                 radius,
                 half_length,
             } => {
-                let radial = (d.x * d.x + d.y * d.y).sqrt();
-                let (x, y) = if radial > 1e-12 {
+                // Any radial component, however small against the axial one,
+                // makes a rim point strictly farther than the cap centre. The
+                // cap centre is a support point only for an exactly axial `d`,
+                // and choosing it otherwise overstates GJK's lower bound.
+                let radial = d.x.hypot(d.y);
+                let (x, y) = if radial > 0.0 {
                     (radius * d.x / radial, radius * d.y / radial)
                 } else {
                     (0.0, 0.0)
@@ -146,6 +150,40 @@ impl Shape {
                     .sum::<nalgebra::Matrix3<f64>>();
                 let eigenvalues = covariance.symmetric_eigenvalues();
                 eigenvalues.min() > 1e-12 * eigenvalues.max()
+            }
+        }
+    }
+
+    /// A lower bound on the distance from [`Self::center`] to the boundary in
+    /// every direction, so the ball of this radius about the centre lies in
+    /// the shape. Zero for a shape that is not [`Self::is_solid`].
+    fn inner_radius(&self) -> f64 {
+        if !self.is_solid() {
+            return 0.0;
+        }
+        match self {
+            Self::Box { half_extents } => {
+                half_extents.iter().copied().fold(f64::INFINITY, f64::min)
+            }
+            Self::Cylinder {
+                radius,
+                half_length,
+            } => radius.min(*half_length),
+            Self::Sphere { radius } | Self::Capsule { radius, .. } => *radius,
+            // Along a unit direction n, the offsets n·(p - c) of the N points
+            // sum to zero, have squares summing to at least the smallest
+            // covariance eigenvalue, and are each at most R in magnitude. Their
+            // largest, the support distance, is therefore at least λ / (2NR).
+            Self::ConvexHull { points } => {
+                let center = self.center();
+                let mut covariance = nalgebra::Matrix3::zeros();
+                let mut reach: f64 = 0.0;
+                for &point in points {
+                    let offset = Vector3::from(point) - center;
+                    covariance += offset * offset.transpose();
+                    reach = reach.max(offset.norm());
+                }
+                covariance.symmetric_eigenvalues().min() / (2.0 * points.len() as f64 * reach)
             }
         }
     }
@@ -483,12 +521,15 @@ impl Clearance {
     }
 
     /// A reported breach requires a witness inside the prescribed gap.
-    /// `Some(true)` reports overlap with depth: the shapes still touch after
-    /// both are slightly inset, and at least one is solid, so its inset lies
-    /// strictly inside it and the shared point has a neighbourhood inside it.
-    /// Contact that cannot establish depth, including exact tangency and
-    /// contact between degenerate shapes such as points, segments and flat
-    /// hulls, reports a clearance breach without depth.
+    /// `Some(true)` reports overlap with depth: the shapes still nearly touch
+    /// after each solid one is inset by [`DEPTH_CERTIFICATE`] times the pair's
+    /// coordinate magnitude, so some point lies at least half that deep inside
+    /// it. That depth scales with the coordinates because GJK's contact error
+    /// does.
+    /// Contact that cannot establish depth, including exact tangency, overlap
+    /// shallower than the certified depth, and contact between degenerate
+    /// shapes such as points, segments and flat hulls, reports a clearance
+    /// breach without depth.
     pub fn pair_breach(&self, row: usize, transforms: &LinkTransforms) -> Result<Option<bool>> {
         let pair = self.pairs.get(row).context("unknown clearance row")?;
         let [a, b] = pair.links.each_ref();
@@ -499,12 +540,13 @@ impl Clearance {
                 closest.margin.is_finite(),
                 "non-finite clearance for pair {a:?}, {b:?}"
             );
-            if closest.distance_upper == 0.0 && (a_shape.is_solid() || b_shape.is_solid()) {
-                let inset_a = inset(a_shape, frame_from_a);
-                let inset_b = inset(b_shape, frame_from_b);
-                if separating_plane(a_shape, &inset_a, b_shape, &inset_b).distance_upper == 0.0 {
-                    return Ok(Some(true));
-                }
+            // A positive lower bound proves the shapes apart. Otherwise the
+            // depth test certifies overlap on its own terms, whether or not
+            // this search happened to land exactly on contact.
+            if closest.margin <= 0.0
+                && certified_depth(a_shape, &frame_from_a, b_shape, &frame_from_b)
+            {
+                return Ok(Some(true));
             }
             breach |= closest.distance_upper < pair.gap;
         }
@@ -598,12 +640,56 @@ impl Clearance {
     }
 }
 
-fn inset(shape: &Shape, frame: Matrix4<f64>) -> Matrix4<f64> {
+/// Depth that [`Clearance::pair_breach`] certifies, relative to the largest
+/// coordinate magnitude GJK handles for a shape pair. GJK's contact report
+/// can be wrong by its coordinate roundoff, near 1e-16 relative, and by the
+/// 1e-12 barycentric tolerance of its enclosure test over a simplex no wider
+/// than twice that magnitude. This sits two orders above both, and still
+/// resolves overlap far shallower than [`GJK_TOLERANCE`] at robot scale.
+const DEPTH_CERTIFICATE: f64 = 1e-9;
+
+/// Shrink a solid shape about its centre so every point of the result is at
+/// least `depth` inside the original. The ball of [`Shape::inner_radius`]
+/// about the centre lies in the shape, so by convexity scaling by `1 - α`
+/// leaves a ball of `α` times that radius about every scaled point. Returns
+/// `None` when the shape is not solid or too small to hold that depth.
+fn inset(shape: &Shape, frame: &Matrix4<f64>, depth: f64) -> Option<Matrix4<f64>> {
+    let amount = depth / shape.inner_radius();
+    if !(0.0..1.0).contains(&amount) {
+        return None;
+    }
     let center = shape.center();
-    let amount = 1e-5;
     let local = Translation3::from(center * amount).to_homogeneous()
         * Matrix4::new_nonuniform_scaling(&Vector3::repeat(1.0 - amount));
-    frame * local
+    Some(frame * local)
+}
+
+/// Whether two placed shapes overlap with certified depth. Each solid shape
+/// is shrunk by a depth well above GJK's contact error, so shapes that only
+/// touch end up at least that depth apart. If GJK then finds points of the
+/// shrunk shapes within half that depth of each other, a point of one shape
+/// lies at least half the depth inside every solid shape of the pair. The
+/// test does not need GJK to enclose the origin, which it can fail to do when
+/// its simplex passes through the origin only to within roundoff.
+fn certified_depth(
+    a: &Shape,
+    frame_from_a: &Matrix4<f64>,
+    b: &Shape,
+    frame_from_b: &Matrix4<f64>,
+) -> bool {
+    let magnitude = frame_from_a.fixed_view::<3, 1>(0, 3).norm()
+        + frame_from_b.fixed_view::<3, 1>(0, 3).norm()
+        + a.radius()
+        + b.radius();
+    let depth = DEPTH_CERTIFICATE * magnitude;
+    match (inset(a, frame_from_a, depth), inset(b, frame_from_b, depth)) {
+        (None, None) => false,
+        (inset_a, inset_b) => {
+            let inset_a = inset_a.unwrap_or(*frame_from_a);
+            let inset_b = inset_b.unwrap_or(*frame_from_b);
+            separating_plane(a, &inset_a, b, &inset_b).distance_upper <= 0.5 * depth
+        }
+    }
 }
 
 /// Largest [`rotation_defect`] accepted as rigid, allowing for roundoff in
@@ -628,6 +714,11 @@ fn rotation_defect(transform: &Matrix4<f64>) -> f64 {
 
 fn placed_support(shape: &Shape, transform: &Matrix4<f64>, d: Vector3<f64>) -> Vector3<f64> {
     let rotation = transform.fixed_view::<3, 3>(0, 0).into_owned();
+    // GJK's search direction shrinks toward zero near contact. Rescaling it
+    // keeps the squares that shape supports take from underflowing, which
+    // would otherwise turn a nonzero direction into a zero one.
+    let largest = d.amax();
+    let d = if largest > 0.0 { d / largest } else { d };
     let local = shape.support(rotation.transpose() * d);
     rotation * local + transform.fixed_view::<3, 1>(0, 3)
 }
@@ -684,8 +775,8 @@ fn closest_on_simplex(points: &[Vector3<f64>]) -> (Vector3<f64>, Vec<Vector3<f64
 
 /// A GJK lower bound on the separation of two convex shapes in metres.
 /// Overlap returns zero. The search stops when the upper bound is within
-/// [`GJK_TOLERANCE`] of a positive lower bound, when it encloses the origin,
-/// or when it reaches its iteration cap.
+/// [`GJK_TOLERANCE`] of a positive lower bound, when it encloses the origin
+/// or reaches it exactly, or when it reaches its iteration cap.
 /// Supply finite shape dimensions and shape-to-frame rigid transforms with
 /// both shapes in the same frame. The order of the operands is significant
 /// for floating-point rounding.
@@ -729,7 +820,11 @@ fn separating_plane(
         if !norm.is_finite() {
             return invalid;
         }
-        if norm < 1e-12 {
+        // Only a support difference exactly at the origin is a contact point.
+        // A small nonzero one is still an upper bound on a distance that may
+        // be positive, and reporting zero for it would claim contact between
+        // shapes that only nearly touch.
+        if norm == 0.0 {
             return overlap;
         }
         let points = support(-v);
@@ -988,6 +1083,53 @@ mod tests {
                 );
                 near(clearance.evaluate(&pose).unwrap()[0], -gap);
             }
+        }
+    }
+
+    #[test]
+    fn cylinder_lower_bound_holds_for_a_point_just_beyond_its_rim() {
+        let cylinder = Shape::Cylinder {
+            radius: 0.1,
+            half_length: 0.1,
+        };
+        let point = Shape::Sphere { radius: 0.0 };
+        // Beyond the rim both radially and axially, so the separation is the
+        // offset's length. GJK's search direction there is tiny and nearly
+        // axial, which is where the rim must still be chosen.
+        let offset = Vector3::new(5e-13, 0.0, 2e-12);
+        let placement = Translation3::from(Vector3::new(0.1, 0.0, 0.1) + offset).to_homogeneous();
+        let lower = distance(&cylinder, &Matrix4::identity(), &point, &placement);
+        assert!(
+            lower <= offset.norm() + 1e-15,
+            "lower bound {lower} above separation {}",
+            offset.norm()
+        );
+    }
+
+    #[test]
+    fn clearance_reports_depth_scaled_to_the_coordinates() {
+        let spec = sphere_pair(0.05, 0.0);
+        let clearance = Clearance::prepare(&spec, &[], &placed(Vector3::x())).unwrap();
+        // Overlap of 1e-7 m, far below the distance tolerance.
+        let overlapping = placed(Vector3::x() * 0.0999999);
+        assert_eq!(clearance.pair_breach(0, &overlapping).unwrap(), Some(true));
+        // Exact tangency is not a breach of a zero gap.
+        let tangent = placed(Vector3::x() * 0.1);
+        assert_eq!(clearance.pair_breach(0, &tangent).unwrap(), None);
+    }
+
+    #[test]
+    fn clearance_reports_no_depth_for_tangent_spheres_smaller_than_roundoff_cutoffs() {
+        let radius = 1e-8;
+        let tangent = placed(Vector3::x() * 2.0 * radius);
+        for (gap, expected) in [(0.0, None), (DEFAULT_GAP, Some(false))] {
+            let spec = sphere_pair(radius, gap);
+            let clearance = Clearance::prepare(&spec, &[], &placed(Vector3::x())).unwrap();
+            assert_eq!(
+                clearance.pair_breach(0, &tangent).unwrap(),
+                expected,
+                "gap {gap}"
+            );
         }
     }
 
