@@ -282,3 +282,112 @@ fn parity_timing() {
         );
     }
 }
+
+/// A cylinder against four fixed plates, two discs and two boxes, at poses
+/// that change slightly between calls: the full evaluation, and a screen
+/// that only bounds each plate along the separating direction of the
+/// previous call. Run as [`parity_timing`] is.
+#[test]
+#[ignore = "timing, not a check"]
+fn plate_screen_timing() {
+    let mut random = Random(0x00B1_A7E5);
+    let cylinder = Shape::Cylinder {
+        radius: 0.05,
+        half_length: 0.04,
+    };
+    let plates = [
+        (
+            Shape::Cylinder {
+                radius: 0.09,
+                half_length: 0.002,
+            },
+            Vector3::new(0.0, 0.0, -0.06),
+        ),
+        (
+            Shape::Cylinder {
+                radius: 0.09,
+                half_length: 0.002,
+            },
+            Vector3::new(0.0, 0.0, 0.06),
+        ),
+        (
+            Shape::Box {
+                half_extents: [0.002, 0.08, 0.08],
+            },
+            Vector3::new(0.07, 0.0, 0.0),
+        ),
+        (
+            Shape::Box {
+                half_extents: [0.002, 0.08, 0.08],
+            },
+            Vector3::new(-0.07, 0.0, 0.0),
+        ),
+    ];
+    let head = Collider::new(&cylinder);
+    let fixed: Vec<_> = plates
+        .iter()
+        .map(|(shape, at)| {
+            (
+                Collider::new(shape),
+                placed(UnitQuaternion::identity(), *at),
+            )
+        })
+        .collect();
+    let mut previous = Matrix4::identity();
+    let poses: Vec<_> = (0..2000)
+        .map(|_| {
+            let step = placed(
+                UnitQuaternion::from_scaled_axis(random.unit() * 0.002),
+                random.unit() * 0.0002,
+            );
+            let next = step * previous;
+            // Stay near the centre, clear of every plate.
+            previous = if next.fixed_view::<3, 1>(0, 3).norm() < 0.004 {
+                next
+            } else {
+                Matrix4::identity()
+            };
+            previous
+        })
+        .collect();
+    let full = {
+        let start = Instant::now();
+        for pose in &poses {
+            let smallest = fixed
+                .iter()
+                .map(|(plate, at)| placed_plane(&head, pose, plate, at).margin)
+                .fold(f64::INFINITY, f64::min);
+            black_box(smallest);
+        }
+        start.elapsed().as_secs_f64() * 1e9 / poses.len() as f64
+    };
+    let mut normals: Vec<_> = fixed
+        .iter()
+        .map(|(plate, at)| placed_plane(&head, &poses[0], plate, at).normal)
+        .collect();
+    let mut fallbacks = 0usize;
+    let floor = 0.003;
+    let screened = {
+        let start = Instant::now();
+        for pose in &poses {
+            for ((plate, at), normal) in fixed.iter().zip(&mut normals) {
+                let bound = normal.dot(
+                    &(super::placed_support(&cylinder, pose, -*normal)
+                        - super::placed_support(&plate.shape, at, *normal)),
+                );
+                if bound < floor {
+                    fallbacks += 1;
+                    let fresh = placed_plane(&head, pose, plate, at);
+                    *normal = fresh.normal;
+                    black_box(fresh.margin);
+                }
+            }
+        }
+        start.elapsed().as_secs_f64() * 1e9 / poses.len() as f64
+    };
+    println!(
+        "cylinder against four plates: full {full:.0} ns per pose, screened {screened:.0} ns \
+         per pose ({fallbacks} of {} plate checks fell back to the query)",
+        4 * poses.len()
+    );
+}
