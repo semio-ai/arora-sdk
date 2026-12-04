@@ -123,6 +123,33 @@ impl Shape {
         }
     }
 
+    /// Whether the shape has interior volume. Rounding perturbs a hull's
+    /// covariance eigenvalues by about machine epsilon times the largest, so a
+    /// hull whose smallest is under 1e-12 of the largest, a margin of four
+    /// orders above that noise, is treated as flat.
+    fn is_solid(&self) -> bool {
+        match self {
+            Self::Box { half_extents } => half_extents.iter().all(|&e| e > 0.0),
+            Self::Cylinder {
+                radius,
+                half_length,
+            } => *radius > 0.0 && *half_length > 0.0,
+            Self::Sphere { radius } | Self::Capsule { radius, .. } => *radius > 0.0,
+            Self::ConvexHull { points } => {
+                let center = self.center();
+                let covariance = points
+                    .iter()
+                    .map(|&point| {
+                        let offset = Vector3::from(point) - center;
+                        offset * offset.transpose()
+                    })
+                    .sum::<nalgebra::Matrix3<f64>>();
+                let eigenvalues = covariance.symmetric_eigenvalues();
+                eigenvalues.min() > 1e-12 * eigenvalues.max()
+            }
+        }
+    }
+
     fn radius(&self) -> f64 {
         match self {
             Self::Box { half_extents } => Vector3::from(*half_extents).norm(),
@@ -196,9 +223,11 @@ pub struct ClearanceSpec {
 pub enum ExclusionReason {
     /// The links are mechanically adjacent or are the same link.
     Adjacent,
-    /// The supplied rest pose falls inside the required separation.
+    /// At the supplied rest pose, a point of one link's shapes lies closer to
+    /// the other link's shapes than the required separation.
     InsideRestGap {
-        /// The negative clearance margin at rest, in metres.
+        /// The negative clearance margin at rest, in metres, as
+        /// [`Clearance::evaluate`] reports it.
         margin: f64,
     },
 }
@@ -245,7 +274,10 @@ impl Clearance {
     ///
     /// Adjacency lists direct mechanical connections, irrespective of transform
     /// parenting or pair orientation. Self-pairs, adjacent pairs, and pairs
-    /// already inside their gap are listed in [`Self::excluded`]. Empty geometry
+    /// with points proven closer than their gap at rest are listed in
+    /// [`Self::excluded`]. A pair whose rest margin is negative only because
+    /// its lower bound is conservative keeps its row, since excluding it would
+    /// stop checking a pair that is in fact clear. Empty geometry
     /// produces no rows. Invalid geometry, missing required transforms, duplicate
     /// non-adjacent pairs, and invalid gaps return errors.
     pub fn prepare(
@@ -300,7 +332,9 @@ impl Clearance {
                 let key = if a < b { (a, b) } else { (b, a) };
                 ensure!(seen.insert(key), "duplicate clearance pair {a:?}, {b:?}");
                 let margin = clearance.margin(pair, rest)?;
-                (margin < 0.0).then_some(ExclusionReason::InsideRestGap { margin })
+                clearance
+                    .proven_inside_gap(pair, rest)?
+                    .then_some(ExclusionReason::InsideRestGap { margin })
             };
 
             if let Some(reason) = reason {
@@ -445,9 +479,13 @@ impl Clearance {
         self.witness(pair, transforms)
     }
 
-    /// A reported breach requires a witness inside the prescribed gap. A
-    /// contact between slightly inset solid shapes establishes overlap of the
-    /// originals. Exact tangency reports a clearance breach without depth.
+    /// A reported breach requires a witness inside the prescribed gap.
+    /// `Some(true)` reports overlap with depth: the shapes still touch after
+    /// both are slightly inset, and at least one is solid, so its inset lies
+    /// strictly inside it and the shared point has a neighbourhood inside it.
+    /// Contact that cannot establish depth, including exact tangency and
+    /// contact between degenerate shapes such as points, segments and flat
+    /// hulls, reports a clearance breach without depth.
     pub fn pair_breach(&self, row: usize, transforms: &LinkTransforms) -> Result<Option<bool>> {
         let pair = self.pairs.get(row).context("unknown clearance row")?;
         let [a, b] = pair.links.each_ref();
@@ -458,7 +496,7 @@ impl Clearance {
                 closest.margin.is_finite(),
                 "non-finite clearance for pair {a:?}, {b:?}"
             );
-            if closest.distance_upper == 0.0 {
+            if closest.distance_upper == 0.0 && (a_shape.is_solid() || b_shape.is_solid()) {
                 let inset_a = inset(a_shape, frame_from_a);
                 let inset_b = inset(b_shape, frame_from_b);
                 if separating_plane(a_shape, &inset_a, b_shape, &inset_b).distance_upper == 0.0 {
@@ -479,6 +517,24 @@ impl Clearance {
                 .map(|shape| shape.radius_from_link)
                 .fold(0.0, f64::max),
         )
+    }
+
+    /// Whether some shape pair has points closer than the gap. Each GJK upper
+    /// bound is the distance between a point of each shape, so it proves a
+    /// breach that a lower bound can only fail to rule out.
+    fn proven_inside_gap(&self, pair: &LinkPair, transforms: &LinkTransforms) -> Result<bool> {
+        for (a, frame_from_a, b, frame_from_b) in self.placed_pairs(pair, transforms)? {
+            let closest = separating_plane(a, &frame_from_a, b, &frame_from_b);
+            ensure!(
+                closest.margin.is_finite(),
+                "non-finite clearance for pair {:?}",
+                pair.links
+            );
+            if closest.distance_upper < pair.gap {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn margin(&self, pair: &LinkPair, transforms: &LinkTransforms) -> Result<f64> {
@@ -617,7 +673,8 @@ fn closest_on_simplex(points: &[Vector3<f64>]) -> (Vector3<f64>, Vec<Vector3<f64
 
 /// A GJK lower bound on the separation of two convex shapes in metres.
 /// Overlap returns zero. The search stops when the upper bound is within
-/// [`GJK_TOLERANCE`] of the lower bound or when it reaches its iteration cap.
+/// [`GJK_TOLERANCE`] of a positive lower bound, when it encloses the origin,
+/// or when it reaches its iteration cap.
 /// Supply finite shape dimensions and shape-to-frame rigid transforms with
 /// both shapes in the same frame. The order of the operands is significant
 /// for floating-point rounding.
@@ -679,7 +736,10 @@ fn separating_plane(
                 points,
             };
         }
-        if norm - lower.margin <= GJK_TOLERANCE {
+        // Until some direction separates the shapes, a small upper bound may
+        // still belong to an overlap, so only a positive lower bound ends the
+        // search early.
+        if lower.margin > 0.0 && norm - lower.margin <= GJK_TOLERANCE {
             return PairClearance {
                 distance_upper: norm,
                 ..lower
@@ -847,6 +907,143 @@ mod tests {
         }
         near(distance(&hull, &fixed, &sphere, &x_transform(0.25)), 0.11);
         near(distance(&cylinder, &fixed, &sphere, &fixed), 0.0);
+    }
+
+    fn sphere_pair(radius: f64, gap: f64) -> ClearanceSpec {
+        ClearanceSpec {
+            shapes: ["a", "b"]
+                .into_iter()
+                .map(|link| LinkShape {
+                    link: link.into(),
+                    shape: Shape::Sphere { radius },
+                    link_from_shape: identity_rows(),
+                })
+                .collect(),
+            pairs: vec![LinkPair {
+                links: ["a".into(), "b".into()],
+                gap,
+            }],
+        }
+    }
+
+    fn placed(b: Vector3<f64>) -> LinkTransforms {
+        LinkTransforms::from([
+            ("a".into(), Matrix4::identity()),
+            ("b".into(), Translation3::from(b).to_homogeneous()),
+        ])
+    }
+
+    #[test]
+    fn clearance_retains_a_rest_pair_whose_lower_bound_alone_falls_inside_the_gap() {
+        // The spheres are 0.005001 m apart, outside the 0.0050008 m gap, but
+        // GJK's lower bound for this direction stops inside it.
+        let spec = sphere_pair(0.05, 0.0050008);
+        let rest = placed(Vector3::new(0.0630006, 0.0840008, 0.0));
+        let lower = distance(
+            &spec.shapes[0].shape,
+            &rest["a"],
+            &spec.shapes[1].shape,
+            &rest["b"],
+        );
+        assert!(lower < spec.pairs[0].gap, "lower bound {lower}");
+        let clearance = Clearance::prepare(&spec, &[], &rest).unwrap();
+        assert_eq!(clearance.pairs(), &spec.pairs[..]);
+        assert!(clearance.excluded().is_empty());
+        // A pair proven inside the gap at rest is still excluded.
+        let inside =
+            Clearance::prepare(&spec, &[], &placed(Vector3::new(0.104, 0.0, 0.0))).unwrap();
+        assert!(inside.pairs().is_empty());
+        assert!(matches!(
+            inside.excluded()[0].reason,
+            ExclusionReason::InsideRestGap { margin } if margin < 0.0
+        ));
+    }
+
+    #[test]
+    fn clearance_reports_overlap_shallower_than_the_distance_tolerance() {
+        let depth = 5e-6;
+        assert!(depth < GJK_TOLERANCE);
+        let on_axis = Vector3::x();
+        let off_axis = Vector3::new(0.3, -0.5, 0.7).normalize();
+        for gap in [0.0, DEFAULT_GAP] {
+            let spec = sphere_pair(0.05, gap);
+            let clearance = Clearance::prepare(&spec, &[], &placed(Vector3::x() * 0.5)).unwrap();
+            for direction in [on_axis, off_axis] {
+                let pose = placed(direction * (0.1 - depth));
+                assert_eq!(
+                    clearance.pair_breach(0, &pose).unwrap(),
+                    Some(true),
+                    "gap {gap}, direction {direction:?}"
+                );
+                near(clearance.evaluate(&pose).unwrap()[0], -gap);
+            }
+        }
+    }
+
+    #[test]
+    fn clearance_reports_no_depth_for_contact_between_degenerate_shapes() {
+        let point = |link: &str| LinkShape {
+            link: link.into(),
+            shape: Shape::Sphere { radius: 0.0 },
+            link_from_shape: identity_rows(),
+        };
+        let plate = |link: &str| LinkShape {
+            link: link.into(),
+            shape: Shape::ConvexHull {
+                points: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]],
+            },
+            link_from_shape: identity_rows(),
+        };
+        // Rotating a flat hull's points leaves them coplanar only to rounding.
+        let rotation = UnitQuaternion::from_euler_angles(0.3, -0.7, 1.1);
+        let tilted_plate = |link: &str| LinkShape {
+            link: link.into(),
+            shape: Shape::ConvexHull {
+                points: [
+                    [0.0, 0.0, 0.0],
+                    [0.1, 0.0, 0.0],
+                    [0.0, 0.1, 0.0],
+                    [0.07, 0.07, 0.0],
+                ]
+                .map(|point| (rotation * Vector3::from(point)).into())
+                .to_vec(),
+            },
+            link_from_shape: identity_rows(),
+        };
+        let solid = |link: &str| LinkShape {
+            link: link.into(),
+            shape: Shape::Sphere { radius: 0.05 },
+            link_from_shape: identity_rows(),
+        };
+        let pair = |gap| LinkPair {
+            links: ["a".into(), "b".into()],
+            gap,
+        };
+        let far = placed(Vector3::x());
+        let touching = placed(Vector3::zeros());
+        let cases = [
+            (point("a"), point("b"), Some(false)),
+            (plate("a"), plate("b"), Some(false)),
+            (point("a"), plate("b"), Some(false)),
+            (tilted_plate("a"), tilted_plate("b"), Some(false)),
+            // A degenerate shape inside a solid one does penetrate it.
+            (point("a"), solid("b"), Some(true)),
+            (plate("a"), solid("b"), Some(true)),
+        ];
+        for (a, b, expected) in cases {
+            let spec = ClearanceSpec {
+                shapes: vec![a, b],
+                pairs: vec![pair(DEFAULT_GAP)],
+            };
+            let clearance = Clearance::prepare(&spec, &[], &far).unwrap();
+            assert_eq!(
+                clearance.pair_breach(0, &touching).unwrap(),
+                expected,
+                "{:?} against {:?}",
+                spec.shapes[0].shape,
+                spec.shapes[1].shape
+            );
+        }
     }
 
     #[test]
