@@ -1,0 +1,284 @@
+//! Parity of the parry-backed distance with the reference GJK over random
+//! shape pairs and placements, and the timing of both.
+
+use std::hint::black_box;
+use std::time::Instant;
+
+use nalgebra::{Matrix4, Translation3, UnitQuaternion, Vector3};
+
+use super::{placed_plane, reference, Collider, Shape, GJK_TOLERANCE};
+
+/// A small deterministic generator, so a failure reproduces.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        // SplitMix64.
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn uniform(&mut self, low: f64, high: f64) -> f64 {
+        low + (high - low) * (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn unit(&mut self) -> Vector3<f64> {
+        loop {
+            let v = Vector3::new(
+                self.uniform(-1.0, 1.0),
+                self.uniform(-1.0, 1.0),
+                self.uniform(-1.0, 1.0),
+            );
+            let norm = v.norm();
+            if (0.1..=1.0).contains(&norm) {
+                return v / norm;
+            }
+        }
+    }
+
+    fn rotation(&mut self) -> UnitQuaternion<f64> {
+        UnitQuaternion::from_scaled_axis(self.unit() * self.uniform(0.0, std::f64::consts::PI))
+    }
+
+    fn point(&mut self, half: f64) -> [f64; 3] {
+        [
+            self.uniform(-half, half),
+            self.uniform(-half, half),
+            self.uniform(-half, half),
+        ]
+    }
+
+    /// A shape of the given kind with robot-scale dimensions. One hull in
+    /// five spans no volume: a segment or a flat polygon.
+    fn shape(&mut self, kind: usize) -> Shape {
+        match kind {
+            0 => Shape::Box {
+                half_extents: [
+                    self.uniform(0.005, 0.15),
+                    self.uniform(0.005, 0.15),
+                    self.uniform(0.005, 0.15),
+                ],
+            },
+            1 => Shape::Cylinder {
+                radius: self.uniform(0.005, 0.1),
+                half_length: self.uniform(0.002, 0.15),
+            },
+            2 => Shape::Sphere {
+                radius: self.uniform(0.005, 0.1),
+            },
+            3 => Shape::Capsule {
+                radius: self.uniform(0.005, 0.08),
+                half_length: self.uniform(0.0, 0.15),
+            },
+            _ => {
+                let points = match self.next() % 10 {
+                    0 => vec![self.point(0.1), self.point(0.1)],
+                    1 => {
+                        let rotation = self.rotation();
+                        (0..3 + self.next() % 4)
+                            .map(|_| {
+                                let [x, y, _] = self.point(0.1);
+                                (rotation * Vector3::new(x, y, 0.0)).into()
+                            })
+                            .collect()
+                    }
+                    _ => (0..4 + self.next() % 12).map(|_| self.point(0.1)).collect(),
+                };
+                Shape::ConvexHull { points }
+            }
+        }
+    }
+}
+
+const KINDS: [&str; 5] = ["box", "cylinder", "sphere", "capsule", "hull"];
+
+fn placed(rotation: UnitQuaternion<f64>, offset: Vector3<f64>) -> Matrix4<f64> {
+    Translation3::from(offset).to_homogeneous() * rotation.to_homogeneous()
+}
+
+/// Move the second shape along `direction` until the parry distance falls
+/// within `[low, high]`. The distance of two convex shapes is convex along a
+/// line of translations, so bisection between an overlap and a separation
+/// finds it.
+fn place_at(
+    a: &Collider,
+    frame_from_a: &Matrix4<f64>,
+    b: &Collider,
+    rotation: UnitQuaternion<f64>,
+    start: Vector3<f64>,
+    direction: Vector3<f64>,
+    target: f64,
+) -> Matrix4<f64> {
+    let separation =
+        |t: f64| placed_plane(a, frame_from_a, b, &placed(rotation, start + direction * t)).margin;
+    let (mut near, mut far) = (0.0, 1.0);
+    while separation(far) < target {
+        far *= 2.0;
+    }
+    for _ in 0..80 {
+        let middle = 0.5 * (near + far);
+        if separation(middle) < target {
+            near = middle;
+        } else {
+            far = middle;
+        }
+    }
+    placed(rotation, start + direction * far)
+}
+
+#[test]
+fn parry_distance_agrees_with_the_reference_gjk() {
+    let mut random = Random(0x5EED_C1EA_5A1C);
+    let mut largest = (0.0, String::new());
+    let mut counts = [0usize; 3];
+    let mut loosest = [0.0f64; 2];
+    let mut tests = 0;
+    for (kind_a, name_a) in KINDS.iter().enumerate() {
+        for (kind_b, name_b) in KINDS.iter().enumerate() {
+            for case in 0..160 {
+                let shape_a = random.shape(kind_a);
+                let shape_b = random.shape(kind_b);
+                let (a, b) = (Collider::new(&shape_a), Collider::new(&shape_b));
+                let frame_from_a = placed(random.rotation(), Vector3::from(random.point(0.5)));
+                let rotation = random.rotation();
+                let direction = random.unit();
+                let start = frame_from_a.fixed_view::<3, 1>(0, 3).into_owned();
+                let frame_from_b = match case % 4 {
+                    // Overlapping: anywhere up to a fraction of the reach.
+                    0 => placed(
+                        rotation,
+                        start + direction * random.uniform(0.0, 0.5) * shape_a.radius(),
+                    ),
+                    // Nearly touching, from 1e-9 m to 1 mm apart.
+                    1 => {
+                        let target = 10f64.powf(random.uniform(-9.0, -3.0));
+                        place_at(&a, &frame_from_a, &b, rotation, start, direction, target)
+                    }
+                    // Separated, by up to half a metre.
+                    _ => placed(
+                        rotation,
+                        start
+                            + direction
+                                * (shape_a.radius() + shape_b.radius() + random.uniform(0.0, 0.5)),
+                    ),
+                };
+                let old =
+                    reference::separating_plane(&shape_a, &frame_from_a, &shape_b, &frame_from_b);
+                let new = placed_plane(&a, &frame_from_a, &b, &frame_from_b);
+                assert!(old.margin.is_finite() && new.margin.is_finite());
+                let label = format!(
+                    "{} against {}, case {case}: reference {:e} (upper {:e}), parry {:e} (upper {:e})",
+                    name_a, name_b, old.margin, old.distance_upper, new.margin,
+                    new.distance_upper
+                );
+                // Each upper bound is the distance between a point of each
+                // shape, so a valid lower bound cannot exceed either.
+                let upper = old.distance_upper.min(new.distance_upper);
+                assert!(
+                    new.margin <= upper + 1e-12,
+                    "lower bound above a distance: {label}"
+                );
+                // Both lower bounds sit within the tolerance below the true
+                // distance, which lies between the larger lower bound and
+                // the smaller upper bound.
+                assert!(
+                    upper - new.margin <= GJK_TOLERANCE,
+                    "parry bound too loose: {label}"
+                );
+                loosest[0] = loosest[0].max(upper - old.margin);
+                loosest[1] = loosest[1].max(upper - new.margin);
+                let difference = (new.margin - old.margin).abs();
+                assert!(difference <= GJK_TOLERANCE, "disagreement: {label}");
+                if difference > largest.0 {
+                    largest = (difference, label);
+                }
+                counts[match (old.margin, upper) {
+                    (_, 0.0) => 0,
+                    (margin, _) if margin < 1e-3 => 1,
+                    _ => 2,
+                }] += 1;
+                tests += 1;
+            }
+        }
+    }
+    println!(
+        "{tests} pairs: {} touching or overlapping, {} within 1 mm, {} farther; \
+         largest difference {:e} m ({}); largest gap below the smaller upper \
+         bound: reference {:e} m, parry {:e} m",
+        counts[0], counts[1], counts[2], largest.0, largest.1, loosest[0], loosest[1]
+    );
+}
+
+/// Run with `cargo test --release -p arora-kinematics-module parity_timing
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing, not a check"]
+fn parity_timing() {
+    let mut random = Random(0x0711_11E5);
+    let hull = |random: &mut Random| Shape::ConvexHull {
+        points: (0..12).map(|_| random.point(0.08)).collect(),
+    };
+    let cases: [(&str, Shape, Shape); 4] = [
+        ("box-box", random.shape(0), random.shape(0)),
+        ("cylinder-box", random.shape(1), random.shape(0)),
+        ("capsule-capsule", random.shape(3), random.shape(3)),
+        ("hull-hull", hull(&mut random), hull(&mut random)),
+    ];
+    for (name, shape_a, shape_b) in cases {
+        let (a, b) = (Collider::new(&shape_a), Collider::new(&shape_b));
+        let frame_from_a = Matrix4::identity();
+        let poses: Vec<_> = (0..256)
+            .map(|index| {
+                let rotation = random.rotation();
+                let direction = random.unit();
+                if index % 2 == 0 {
+                    let target = 10f64.powf(random.uniform(-6.0, -2.0));
+                    place_at(
+                        &a,
+                        &frame_from_a,
+                        &b,
+                        rotation,
+                        Vector3::zeros(),
+                        direction,
+                        target,
+                    )
+                } else {
+                    placed(
+                        rotation,
+                        direction * (shape_a.radius() + shape_b.radius()) * 1.5,
+                    )
+                }
+            })
+            .collect();
+        let rounds = 200;
+        let time = |query: &dyn Fn(&Matrix4<f64>) -> f64| {
+            let start = Instant::now();
+            for _ in 0..rounds {
+                for pose in &poses {
+                    black_box(query(black_box(pose)));
+                }
+            }
+            start.elapsed().as_secs_f64() * 1e9 / (rounds * poses.len()) as f64
+        };
+        let old = time(&|pose| {
+            reference::separating_plane(&shape_a, &frame_from_a, &shape_b, pose).margin
+        });
+        let prepared = time(&|pose| placed_plane(&a, &frame_from_a, &b, pose).margin);
+        let rebuilt = time(&|pose| {
+            placed_plane(
+                &Collider::new(&shape_a),
+                &frame_from_a,
+                &Collider::new(&shape_b),
+                pose,
+            )
+            .margin
+        });
+        println!(
+            "{name:16} reference {old:8.0} ns   parry prepared {prepared:8.0} ns   \
+             parry rebuilt per call {rebuilt:8.0} ns"
+        );
+    }
+}
