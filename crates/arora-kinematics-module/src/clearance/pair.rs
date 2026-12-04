@@ -11,7 +11,9 @@
 use anyhow::{ensure, Result};
 use nalgebra::{Matrix4, Vector3};
 
-use super::{mirrored, placed_plane, placed_support, rigid_transform, Collider, Shape};
+use super::{
+    mirrored, placed_plane, placed_support, rigid_transform, rotation_defect, Collider, Shape,
+};
 
 #[derive(Clone, Debug)]
 struct Piece {
@@ -23,6 +25,8 @@ struct Piece {
 #[derive(Clone, Debug)]
 pub struct LinkGeometry {
     pieces: Vec<Piece>,
+    /// The radius of a ball about the link's origin enclosing every piece.
+    reach: f64,
 }
 
 impl LinkGeometry {
@@ -48,7 +52,19 @@ impl LinkGeometry {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(!pieces.is_empty(), "a link needs at least one piece");
-        Ok(Self { pieces })
+        let reach = pieces
+            .iter()
+            .map(|piece| {
+                piece.link_from_shape.fixed_view::<3, 1>(0, 3).norm()
+                    + (1.0 + rotation_defect(&piece.link_from_shape)).sqrt()
+                        * piece.collider.shape.radius()
+            })
+            .fold(0.0, f64::max);
+        ensure!(
+            reach.is_finite(),
+            "link pieces too far from the link's origin"
+        );
+        Ok(Self { pieces, reach })
     }
 
     /// The number of pieces.
@@ -218,6 +234,18 @@ impl PreparedPair {
         ensure!(
             rigid_transform(frame_from_moving) && rigid_transform(frame_from_fixed),
             "invalid or non-rigid link pose"
+        );
+        // The full query rejects pieces whose separation is too large to
+        // square. Every piece pair lies within this distance, so checking it
+        // once holds the screened pairs to the same rule.
+        let apart = (frame_from_moving.fixed_view::<3, 1>(0, 3)
+            - frame_from_fixed.fixed_view::<3, 1>(0, 3))
+        .norm()
+            + self.moving.reach
+            + self.fixed.reach;
+        ensure!(
+            (apart * apart).is_finite(),
+            "link pair too far apart to measure"
         );
         let count = self.moving.pieces.len() * self.fixed.pieces.len();
         if cache.directions.len() != count {
@@ -509,6 +537,38 @@ mod tests {
             assert!(pair.at_least(&pose, &identity, 0.0, &mut cache).is_err());
             assert!(pair.at_least(&identity, &pose, 0.0, &mut cache).is_err());
             assert!(pair.distance(&pose, &identity, &mut cache).is_err());
+        }
+    }
+
+    #[test]
+    fn prepared_pair_reports_separations_too_large_to_square_as_errors() {
+        // Two spheres, the fixed one 0.25 m along +X, and two fixed pieces
+        // in a second pair. Directions cached at the rest pose make every
+        // screened bound grow as the moving link goes toward -X.
+        let identity = Matrix4::identity();
+        let two = PreparedPair::new(
+            LinkGeometry::new([(Shape::Sphere { radius: 0.1 }, identity)]).unwrap(),
+            LinkGeometry::new([
+                (Shape::Sphere { radius: 0.1 }, at([0.25, 0.0, 0.0])),
+                (Shape::Sphere { radius: 0.1 }, at([0.25, 0.3, 0.0])),
+            ])
+            .unwrap(),
+        );
+        for pair in [spheres(0.05), two] {
+            let mut cache = PairCache::default();
+            pair.distance(&identity, &identity, &mut cache).unwrap();
+            let cases = [
+                (at([-1e160, 0.0, 0.0]), identity),
+                (at([-1e308, 0.0, 0.0]), at([1e308, 0.0, 0.0])),
+            ];
+            for (moving, fixed) in cases {
+                let mut warm = cache.clone();
+                let answer = pair.at_least(&moving, &fixed, 0.001, &mut warm);
+                assert!(answer.is_err(), "at least: {answer:?}");
+                let mut warm = cache.clone();
+                let answer = pair.distance(&moving, &fixed, &mut warm);
+                assert!(answer.is_err(), "distance: {answer:?}");
+            }
         }
     }
 
