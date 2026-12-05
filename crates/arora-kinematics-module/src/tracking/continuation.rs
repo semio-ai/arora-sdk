@@ -94,7 +94,7 @@ pub struct TransitionSample {
     /// sampled invalid: a hold before any sampled breach, a constraint with
     /// no bound function, or a report-only stretch left unresolved. An
     /// enforced constraint holds at the end of the last accepted piece;
-    /// mechanism rows without a bound let a report-only move proceed.
+    /// an unbounded mechanism row holds a move in either limit mode.
     pub uncertified_sweep: bool,
     /// Declared rows witnessed negative along the move or at the first hold.
     pub violated_margins: Vec<usize>,
@@ -274,7 +274,6 @@ pub fn constrain_step<P: Problem + ?Sized>(
         sampled: false,
         mechanism_rows: mechanism_rows.len(),
         mechanism_bounded: false,
-        unbounded: false,
         pieces: 0,
         violated: vec![false; declared_rows.len()],
         attempted: vec![false; declared_rows.len()],
@@ -343,11 +342,8 @@ pub fn constrain_step<P: Problem + ?Sized>(
         jumped: false,
         held_by_limits: scan.held_by_limits,
         held_by_mechanism: scan.held_by_mechanism,
-        uncertified_sweep: scan.unbounded
-            || scan.uncertified
-                && (scan.held_by_limits
-                    || scan.held_by_mechanism
-                    || scan.violated.contains(&false)),
+        uncertified_sweep: scan.uncertified
+            && (scan.held_by_limits || scan.held_by_mechanism || scan.violated.contains(&false)),
         violated_margins: negative_rows(scan.violated),
         attempted_margins: negative_rows(scan.attempted),
         start_outside_limits: start_outside,
@@ -438,8 +434,6 @@ struct Sweep<'a, P: ?Sized> {
     sampled: bool,
     mechanism_rows: usize,
     mechanism_bounded: bool,
-    /// A piece was accepted with mechanism rows that have no bound.
-    unbounded: bool,
     pieces: usize,
     violated: Vec<bool>,
     attempted: Vec<bool>,
@@ -530,11 +524,7 @@ impl<P: Problem + ?Sized> Sweep<'_, P> {
                     &vec![0.0; rows],
                     |row| excused[row],
                     |a, b| self.mechanism_bounds(a, b),
-                )
-                || !self.mechanism_bounded);
-        // Only in report-only does a piece get here without a bound: the
-        // move proceeds, flagged.
-        self.unbounded |= mechanism && rows > 0 && !self.mechanism_bounded;
+                ));
         let declared = !keep
             || self.violated.is_empty()
             || (!end.declared.contains(&true)
@@ -608,9 +598,9 @@ impl<P: Problem + ?Sized> Sweep<'_, P> {
         let unbounded_mechanism = self.mechanism_rows > 0 && !self.mechanism_bounded;
         let unbounded_declared =
             !self.violated.is_empty() && self.constraints.declared_lower_bounds.is_none();
-        if keep && (unbounded_mechanism || unbounded_declared) {
+        if unbounded_mechanism || (keep && unbounded_declared) {
             self.held_by_mechanism = unbounded_mechanism;
-            self.held_by_limits = unbounded_declared;
+            self.held_by_limits = keep && unbounded_declared;
             self.uncertified = true;
             return Some(());
         }
@@ -1676,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mechanism_crossing_without_bounds_is_held_or_flagged() {
+    fn a_mechanism_crossing_without_bounds_is_held_in_both_modes() {
         let problem = Plane {
             mechanism: |x| DVector::from_element(1, cubic(x, 100.0)),
             ..PLANE
@@ -1696,8 +1686,8 @@ mod tests {
         assert!(kept.uncertified_sweep);
         assert_eq!(kept.variables, [0.01, 0.0]);
         let reported = step(LimitsMode::ReportOnly);
-        assert!(!reported.held_by_mechanism);
+        assert!(reported.held_by_mechanism);
         assert!(reported.uncertified_sweep);
-        assert_eq!(reported.variables, [0.01, 0.2]);
+        assert_eq!(reported.variables, [0.01, 0.0]);
     }
 }
