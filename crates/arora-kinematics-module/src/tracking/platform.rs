@@ -19,6 +19,7 @@ pub struct PlatformProblem<'a> {
     origin: &'a Isometry3<f64>,
     projecting: bool,
     extra: Option<&'a dyn MarginSource<Isometry3<f64>>>,
+    halt: Option<&'a dyn Fn() -> bool>,
 }
 
 impl<'a> PlatformProblem<'a> {
@@ -29,6 +30,7 @@ impl<'a> PlatformProblem<'a> {
             origin: start,
             projecting: false,
             extra: None,
+            halt: None,
         }
     }
 
@@ -43,6 +45,12 @@ impl<'a> PlatformProblem<'a> {
     /// rig's playback tolerances.
     pub(crate) fn for_projection(mut self) -> Self {
         self.projecting = true;
+        self
+    }
+
+    /// Stop the step between iterations once `halt` holds.
+    pub(crate) fn with_halt(mut self, halt: &'a dyn Fn() -> bool) -> Self {
+        self.halt = Some(halt);
         self
     }
 
@@ -194,6 +202,10 @@ impl Problem for PlatformProblem<'_> {
 
     fn target_is_valid(&self) -> bool {
         goal_is_finite(&Goal::Pose(*self.goal))
+    }
+
+    fn halted(&self) -> bool {
+        self.halt.is_some_and(|halt| halt())
     }
 
     fn margins(&self, x: &[f64]) -> DVector<f64> {

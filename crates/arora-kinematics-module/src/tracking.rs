@@ -620,6 +620,12 @@ pub trait Problem {
         self.decode_state(cached?)
     }
 
+    /// Whether the caller's budget asks the step to stop. Checked before
+    /// each iteration; a stopped step keeps the progress it has made.
+    fn halted(&self) -> bool {
+        false
+    }
+
     /// Encode variables in the stable state representation.
     fn encode_state(&self, x: &[f64]) -> Vec<f64> {
         x.to_vec()
@@ -660,8 +666,11 @@ fn differentiate_margins(
         sample[c] = v - h;
         let behind = values(&sample);
         sample[c] = v;
+        // A source whose row count changes gives non-finite gradients,
+        // which no candidate passes.
+        let row = |values: &DVector<f64>, k: usize| values.get(k).copied().unwrap_or(f64::NAN);
         for (r, &k) in rows.iter().enumerate() {
-            gradients[(r, c)] = (ahead[k] - behind[k]) / (2.0 * h);
+            gradients[(r, c)] = (row(&ahead, k) - row(&behind, k)) / (2.0 * h);
         }
     }
     gradients
@@ -989,6 +998,9 @@ fn step<P: Problem + ?Sized>(
     let mut iterations = 0;
     let mut escaped = false;
     while iterations < options.iterations {
+        if problem.halted() {
+            break;
+        }
         iterations += 1;
         let values = problem.margins(&x);
         let margins = (!values.is_empty()).then(|| {
