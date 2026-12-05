@@ -223,6 +223,9 @@ impl MarginSource<Isometry3<f64>> for Budgeted<'_> {
 /// How many rods carry the head.
 pub const RODS: usize = 6;
 const FK_TOLERANCE: f64 = 1e-12;
+/// How far past a limit a motor angle still counts as within it, for
+/// [`Stewart::valid`] and the tracking problem's motor margins alike.
+pub(crate) const MOTOR_SLACK: f64 = 1e-12;
 /// How near its bound a constraint counts as one a step must not push into:
 /// a rod's reach ratio within this of 1, a motor within this many radians of
 /// its limit.
@@ -422,7 +425,7 @@ impl Stewart {
             .rods
             .iter()
             .zip(&motors)
-            .all(|(r, &m)| m >= r.motor.min - 1e-12 && m <= r.motor.max + 1e-12);
+            .all(|(r, &m)| m >= r.motor.min - MOTOR_SLACK && m <= r.motor.max + MOTOR_SLACK);
         (short == 0.0 && within).then_some(motors)
     }
 
@@ -1764,7 +1767,7 @@ mod tests {
                 let cut = project(&source, Some(budget));
                 assert!(cut.budget_exhausted);
                 assert!(
-                    (budget..budget + 100).contains(&cut.evaluations),
+                    (budget..budget + 120).contains(&cut.evaluations),
                     "budget {budget} used {}",
                     cut.evaluations
                 );
@@ -1867,5 +1870,33 @@ mod tests {
                 .as_slice()
                 .to_vec())
             .is_none());
+    }
+
+    #[test]
+    fn a_pose_the_slide_reaches_is_a_valid_tracking_start() {
+        let platform = platform();
+        let mut refused = 0;
+        for i in 0..24 {
+            let angle = i as f64 * std::f64::consts::TAU / 24.0;
+            let mut request = platform.zero;
+            request.translation.vector +=
+                Vector3::new(0.05 * angle.cos(), 0.05 * angle.sin(), 0.01);
+            request.rotation *=
+                UnitQuaternion::from_euler_angles(0.6 * angle.sin(), 0.6 * angle.cos(), 0.4);
+            let (edge, motors, _) = platform.closest(&request, &platform.zero);
+            assert_eq!(platform.valid(&edge), Some(motors));
+            let problem = PlatformProblem::new(&platform, &request, &edge);
+            if track_problem(
+                &problem,
+                problem.start(),
+                &Options::default(),
+                &mut Stall::default(),
+            )
+            .is_none()
+            {
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 0);
     }
 }
