@@ -400,31 +400,34 @@ impl ClearanceStepper {
         gradient
     }
 
-    /// In their common frame, two links whose relative orientation is
-    /// constant and whose only changing joints translate move linearly.
-    /// Each convex piece pair's support separation along a fixed unit
-    /// normal is then affine. Bounding that separation bounds both clearance
-    /// and penetration: translating one piece along the normal by the
-    /// negative projected gap already suffices to separate the pieces.
-    fn translation_holds_floor(&self, i: usize, from: &At, to: &At, floor: f64) -> Result<bool> {
+    /// Certify all material points using a normal fixed in the common frame.
+    /// Every link point is a sum of rotated vectors. For a fixed vector of
+    /// length L after angular travel W, twice differentiating the product
+    /// of joint rotations bounds acceleration by L*W². A prismatic vector
+    /// of affine length adds 2*|slide'|*W. The prepared travel sums the
+    /// corresponding L*W and |slide'| terms, including all shape offsets.
+    /// Thus 2*total_turn*travel bounds any relative point acceleration in
+    /// the segment parameter. This also bounds acceleration along the normal.
+    fn plane_holds_floor(
+        &self,
+        i: usize,
+        from: &At,
+        to: &At,
+        floor: f64,
+        travel: f64,
+    ) -> Result<bool> {
         let row = &self.rows[i];
         let Some(w) = from.witnesses[i] else {
             return Ok(false);
         };
-        for link in row.links {
-            for &n in &self.links[link].path[row.common..] {
-                if let Motion::Joint {
-                    kind: JointKind::Revolute,
-                    dof,
-                    gain,
-                    ..
-                } = self.nodes[n].motion
-                {
-                    if gain != 0.0 && from.q[dof] != to.q[dof] {
-                        return Ok(false);
-                    }
-                }
-            }
+        let total_turn: f64 = row
+            .travel
+            .iter()
+            .map(|term| term.turn * (to.q[term.joint] - from.q[term.joint]).abs())
+            .sum();
+        let curvature = total_turn * travel; // half the acceleration bound
+        if !curvature.is_finite() {
+            return Ok(false);
         }
         let pair = &self.clearance.pairs()[i];
         let common = self.links[row.links[0]].path[..row.common]
@@ -432,22 +435,38 @@ impl ClearanceStepper {
             .copied()
             .unwrap_or(0);
         let normal = from.frames[common].rotation.inverse() * w.normal;
-        for state in [from, to] {
+        let projected = |state: &At| -> Result<f64> {
             let n = state.frames[common].rotation * normal;
             let length = n.norm();
             if !length.is_finite() || length == 0.0 {
-                return Ok(false);
+                return Ok(f64::NEG_INFINITY);
             }
+            let mut least = f64::INFINITY;
             for (a, fa, b, fb) in self.clearance.placed_pairs(pair, &state.transforms)? {
                 let a = placed_support(&a.shape, &fa, -n);
                 let b = placed_support(&b.shape, &fb, n);
-                let projected = n.dot(&(a - b)) / length - pair.gap;
-                if !projected.is_finite() || projected < floor {
-                    return Ok(false);
+                let gap = n.dot(&(a - b)) / length - pair.gap;
+                if !gap.is_finite() {
+                    return Ok(f64::NEG_INFINITY);
                 }
+                least = least.min(gap);
             }
+            Ok(least)
+        };
+        let a = projected(from)?;
+        let b = projected(to)?;
+        if a < floor || b < floor {
+            return Ok(false);
         }
-        Ok(true)
+        // For every material-point pair, its gap exceeds the secant of
+        // its endpoint gaps minus curvature*t*(1-t). The endpoint minima
+        // over all convex pieces can only lower that secant. This proves
+        // the floor even when the witness changes in the interval.
+        if (b - a).abs() >= curvature {
+            return Ok(true);
+        }
+        let t = 0.5 * (1.0 - (b - a) / curvature);
+        Ok((1.0 - t) * (a - floor) + t * (b - floor) >= curvature * t * (1.0 - t))
     }
 
     /// Advance from `start` toward `target`, in full model joint order.
@@ -529,39 +548,49 @@ impl ClearanceStepper {
                     Some((w.margin, self.gradient(&self.rows[i], &at, w, movable)))
                 })
                 .collect();
-            for _ in 0..4 {
-                for (margin, g) in &gradients {
-                    let predicted = margin
-                        + g.iter()
-                            .enumerate()
-                            .map(|(i, v)| v * (goal[i] - start[i]))
-                            .sum::<f64>();
-                    let need = self.standoff - predicted;
-                    let norm = g.iter().map(|v| v * v).sum::<f64>();
-                    if need > 0.0 && norm > 1e-20 {
-                        for i in 0..n {
-                            goal[i] = in_box(i, goal[i] + need * g[i] / norm);
+            // Prefer the requested standoff. When gaining all of that space
+            // would move away from the target, allow tangential motion at
+            // the current margin; every resulting move is still certified.
+            for hold_current in [false, true] {
+                goal.clone_from(&clamped);
+                for _ in 0..4 {
+                    for (margin, g) in &gradients {
+                        let predicted = margin
+                            + g.iter()
+                                .enumerate()
+                                .map(|(i, v)| v * (goal[i] - start[i]))
+                                .sum::<f64>();
+                        let desired = if hold_current {
+                            self.standoff.min(*margin)
+                        } else {
+                            self.standoff
+                        };
+                        let need = desired - predicted;
+                        let norm = g.iter().map(|v| v * v).sum::<f64>();
+                        if need > 0.0 && norm > 1e-20 {
+                            for i in 0..n {
+                                goal[i] = in_box(i, goal[i] + need * g[i] / norm);
+                            }
                         }
                     }
                 }
-            }
-            // If the request points only into an existing overlap, hold;
-            // the next request can depart along an improving direction.
-            if goal != clamped
-                && (0..n)
+                let progress = (0..n)
                     .map(|i| (goal[i] - start[i]) * (clamped[i] - start[i]))
-                    .sum::<f64>()
-                    <= 0.0
-            {
+                    .sum::<f64>();
+                if goal == clamped || progress > 0.0 {
+                    break;
+                }
                 goal.clone_from_slice(start);
             }
             let mut done: f64 = 0.0;
+            let mut retry_cap = 1.0;
             for _ in 0..MAX_SUBSTEPS {
                 if at.q == goal {
                     break;
                 }
                 self.refresh(&mut at)?;
-                let mut fraction: f64 = 1.0;
+                let mut fraction: f64 = retry_cap;
+                let mut safe_fraction: f64 = 1.0;
                 for (i, row) in self.rows.iter().enumerate() {
                     let travel = row.travel(&at.q, &goal);
                     ensure!(travel.is_finite(), "clearance travel overflow");
@@ -584,15 +613,12 @@ impl ClearanceStepper {
                             fraction = fraction.min((room - self.standoff).max(0.0) / -slope);
                         }
                     }
-                    if room > 0.0 {
-                        // Keep a little headroom for the next prefix, even
-                        // when the current row has not yet entered the set.
-                        fraction = fraction.min(0.9 * room / travel);
-                    } else {
-                        // Recovery and exact contact are checked again at
-                        // the endpoint; cap how far the witnesses can move.
-                        fraction = fraction.min(self.standoff.max(0.001) / travel);
-                    }
+                    // A near-floor departure can gain more than its initial
+                    // slack. Try the standoff-sized interval and fall back
+                    // to the scalar travel proof if the fixed plane fails.
+                    let scalar = 0.9 * room.max(0.0) / travel;
+                    safe_fraction = safe_fraction.min(scalar);
+                    fraction = fraction.min(scalar.max(self.standoff.max(0.001) / travel));
                 }
                 if fraction <= 0.0 {
                     blocked = true;
@@ -631,14 +657,14 @@ impl ClearanceStepper {
                         // select a recovery candidate. A negative floor also
                         // needs a proof over every intermediate configuration.
                         next.lower[i] >= at.lower[i]
-                            && self.translation_holds_floor(i, &at, &next, at.lower[i])?
+                            && self.plane_holds_floor(i, &at, &next, at.lower[i], distance)?
                     } else {
                         // Either endpoint bounds the full segment. At exact
                         // contact a separating plane can prove a translation
                         // whose length exceeds both endpoint clearances.
                         next.lower[i] >= 0.0
                             && (at.lower[i].max(next.lower[i]) >= distance
-                                || self.translation_holds_floor(i, &at, &next, 0.0)?)
+                                || self.plane_holds_floor(i, &at, &next, 0.0, distance)?)
                     };
                     if !valid {
                         accepted = false;
@@ -648,8 +674,16 @@ impl ClearanceStepper {
                 if !accepted {
                     blocked = true;
                     uncertified = true;
-                    break;
+                    retry_cap = if safe_fraction > 0.0 {
+                        safe_fraction.min(0.5 * fraction)
+                    } else {
+                        0.5 * fraction
+                    };
+                    continue;
                 }
+                blocked = false;
+                uncertified = false;
+                retry_cap = 1.0;
                 done = next_done;
                 at = next;
             }
