@@ -45,7 +45,9 @@ use std::f64::consts::PI;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::{anyhow, bail, Result};
-use nalgebra::{Isometry3, Matrix6, Translation3, Unit, UnitQuaternion, Vector3, Vector6};
+use nalgebra::{
+    DMatrix, DVector, Isometry3, Matrix6, Translation3, Unit, UnitQuaternion, Vector3, Vector6,
+};
 use serde::{Deserialize, Serialize};
 
 use arora::HostModule;
@@ -151,6 +153,52 @@ pub struct Diagnosis {
     pub rod_error: f64,
     /// The most any motor angle lies outside its limits, in radians.
     pub limit_excess: f64,
+}
+
+/// The answer of [`Stewart::project_with_budget`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Projection {
+    /// The projected pose. It passes the platform's limits, the extra
+    /// margins and the caller's predicate.
+    pub pose: Isometry3<f64>,
+    /// Its closed-form motor angles.
+    pub motors: Vec<f64>,
+    /// Whether the request itself was returned.
+    pub reached: bool,
+    /// Whether the evaluation budget ran out. The search stopped there, and
+    /// the pose is the best one found before it did.
+    pub budget_exhausted: bool,
+    /// How many times the extra margins were evaluated, gradients included.
+    pub evaluations: usize,
+}
+
+/// Counts the evaluations of a caller's margins against a budget.
+struct Budgeted<'a> {
+    source: &'a dyn MarginSource<Isometry3<f64>>,
+    used: std::cell::Cell<usize>,
+    budget: Option<usize>,
+}
+
+impl Budgeted<'_> {
+    fn exhausted(&self) -> bool {
+        self.budget.is_some_and(|budget| self.used.get() >= budget)
+    }
+}
+
+impl MarginSource<Isometry3<f64>> for Budgeted<'_> {
+    fn values(&self, pose: &Isometry3<f64>) -> DVector<f64> {
+        self.used.set(self.used.get() + 1);
+        self.source.values(pose)
+    }
+
+    fn gradients(&self, pose: &Isometry3<f64>, rows: &[usize]) -> Option<DMatrix<f64>> {
+        self.used.set(self.used.get() + 1);
+        self.source.gradients(pose, rows)
+    }
+
+    fn difference_step(&self) -> f64 {
+        self.source.difference_step()
+    }
 }
 
 /// How many rods carry the head.
@@ -459,6 +507,36 @@ impl Stewart {
         extra: Option<&dyn MarginSource<Isometry3<f64>>>,
         accept: Option<ProjectionPredicate<'_>>,
     ) -> Option<(Isometry3<f64>, Vec<f64>, bool)> {
+        self.project_with_budget(request, from, extra, accept, None)
+            .map(|projection| (projection.pose, projection.motors, projection.reached))
+    }
+
+    /// [`Self::project_with_tracking`] with a bound on how many times the
+    /// extra margins are evaluated, values and gradients each counting
+    /// once. The budget is checked between tracking calls and between the
+    /// slide's trial poses, so a call can exceed it by the evaluations of
+    /// one trial, or of the slide's first bisection toward the request.
+    /// When it runs out, the search stops and the answer is the better of
+    /// the poses tracking and the slide had reached, with
+    /// `budget_exhausted` set. Without extra margins the budget bounds
+    /// nothing; the platform's own limits are cheap to evaluate.
+    pub fn project_with_budget(
+        &self,
+        request: &Isometry3<f64>,
+        from: &Isometry3<f64>,
+        extra: Option<&dyn MarginSource<Isometry3<f64>>>,
+        accept: Option<ProjectionPredicate<'_>>,
+        budget: Option<usize>,
+    ) -> Option<Projection> {
+        let counted = extra.map(|source| Budgeted {
+            source,
+            used: std::cell::Cell::new(0),
+            budget,
+        });
+        let exhausted = || counted.as_ref().is_some_and(Budgeted::exhausted);
+        let extra = counted
+            .as_ref()
+            .map(|source| source as &dyn MarginSource<Isometry3<f64>>);
         if !finite_pose(from) || !finite_pose(request) || !self.distance(from, request).is_finite()
         {
             return None;
@@ -478,8 +556,15 @@ impl Stewart {
             (values.len() == initial.len() && margins_valid(&values) && accepted(pose))
                 .then_some(motors)
         };
+        let answer = |(pose, motors, reached): (Isometry3<f64>, Vec<f64>, bool)| Projection {
+            pose,
+            motors,
+            reached,
+            budget_exhausted: exhausted(),
+            evaluations: counted.as_ref().map_or(0, |source| source.used.get()),
+        };
         if let Some(motors) = valid(request) {
-            return Some((*request, motors, true));
+            return Some(answer((*request, motors, true)));
         }
 
         let track = || {
@@ -491,6 +576,9 @@ impl Stewart {
                 ..defaults
             };
             for _ in 0..PROJECT_STEPS {
+                if exhausted() {
+                    break;
+                }
                 let mut problem = PlatformProblem::new(self, request, &pose).for_projection();
                 if let Some(source) = extra {
                     problem = problem.with_margins(source);
@@ -504,8 +592,9 @@ impl Stewart {
             Some((pose, valid(&pose)?, false))
         };
         let tracked = track();
-        let reference = self
-            .closest_with_margins(request, from, extras)
+        let reference = (!exhausted())
+            .then(|| self.closest_within(request, from, extras, |_| true, &exhausted))
+            .flatten()
             .and_then(|(pose, _, _)| Some((pose, valid(&pose)?, false)));
         if let Some(reference) = reference.filter(|(pose, _, _)| {
             tracked.as_ref().is_none_or(|(tracked_pose, _, _)| {
@@ -513,13 +602,16 @@ impl Stewart {
                     > self.distance(pose, request) + PROJECTION_DISTANCE_ALLOWANCE
             })
         }) {
-            return Some(reference);
+            return Some(answer(reference));
         }
-        tracked.or_else(|| {
-            accept?;
-            let (pose, _, _) = self.closest_with_validity(request, from, extras, accepted)?;
-            Some((pose, valid(&pose)?, false))
-        })
+        tracked
+            .or_else(|| {
+                accept?;
+                let (pose, _, _) =
+                    self.closest_within(request, from, extras, accepted, &exhausted)?;
+                Some((pose, valid(&pose)?, false))
+            })
+            .map(answer)
     }
 
     /// Slide toward `request` while satisfying both mechanism constraints
@@ -548,15 +640,19 @@ impl Stewart {
     where
         F: Fn(&Isometry3<f64>) -> Vec<f64>,
     {
-        self.closest_with_validity(request, from, extra, |_| true)
+        self.closest_within(request, from, extra, |_| true, &|| false)
     }
 
-    fn closest_with_validity<F, V>(
+    /// The slide of [`Self::closest_with_margins`], also checking `accept`
+    /// on every pose and stopping early, with the pose reached so far, once
+    /// `halt` holds.
+    fn closest_within<F, V>(
         &self,
         request: &Isometry3<f64>,
         from: &Isometry3<f64>,
         extra: F,
         accept: V,
+        halt: &dyn Fn() -> bool,
     ) -> Option<(Isometry3<f64>, Vec<f64>, bool)>
     where
         F: Fn(&Isometry3<f64>) -> Vec<f64>,
@@ -595,7 +691,7 @@ impl Stewart {
             self.valid(pose).filter(|_| accept(pose))
         };
         valid(from)?;
-        let path = self.slide_in(request, from, &valid, &margins, Some(&failed));
+        let path = self.slide_in(request, from, &valid, &margins, Some(&failed), halt);
         if failed.get() {
             return None;
         }
@@ -617,6 +713,7 @@ impl Stewart {
             &|pose| self.valid(pose),
             &|pose| self.margins(pose),
             None,
+            &|| false,
         )
     }
 
@@ -627,6 +724,7 @@ impl Stewart {
         valid: &V,
         margins: &M,
         failure: Option<&std::cell::Cell<bool>>,
+        halt: &dyn Fn() -> bool,
     ) -> Vec<(Isometry3<f64>, Vec<f64>)>
     where
         V: Fn(&Isometry3<f64>) -> Option<Vec<f64>>,
@@ -650,13 +748,16 @@ impl Stewart {
         }
         let mut gap = self.distance(&pose, request);
         for _ in 0..SLIDE_STEPS {
+            if halt() {
+                break;
+            }
             let step = self.project_in(&pose, &self.toward(&pose, request), margins, failure);
             if step.norm() < 1e-12 {
                 break;
             }
             let mut moved = false;
             let mut scale = 1.0;
-            while scale > 1e-6 {
+            while scale > 1e-6 && !halt() {
                 if let Some(next) =
                     self.restore_in(&self.nudge(&pose, &(step * scale)), valid, margins, failure)
                 {
@@ -1573,5 +1674,45 @@ mod tests {
         assert!(!reached);
         assert_eq!(platform.valid(&actual), Some(motors));
         assert!((actual.translation.x - limit).abs() <= 1e-9);
+    }
+
+    #[test]
+    fn a_projection_budget_ends_the_search_with_the_best_pose_so_far() {
+        let platform = platform();
+        let limit = HorizontalLimit {
+            bound: platform.zero.translation.x + 0.002,
+            gradients: Cell::new(0),
+        };
+        let mut far = platform.zero;
+        far.translation.vector += Vector3::new(0.3, 0.2, 0.25);
+        far.rotation *= UnitQuaternion::from_euler_angles(0.9, -0.7, 0.5);
+        let full = platform
+            .project_with_budget(&far, &platform.zero, Some(&limit), None, None)
+            .unwrap();
+        assert!(!full.budget_exhausted);
+        let budget = 40;
+        let cut = platform
+            .project_with_budget(&far, &platform.zero, Some(&limit), None, Some(budget))
+            .unwrap();
+        assert!(cut.budget_exhausted);
+        assert!(
+            cut.evaluations < full.evaluations,
+            "{} {}",
+            cut.evaluations,
+            full.evaluations
+        );
+        assert!(!cut.reached);
+        assert_eq!(platform.valid(&cut.pose), Some(cut.motors.clone()));
+        assert!(limit.values(&cut.pose)[0] >= 0.0);
+        assert!(platform.distance(&cut.pose, &far) < platform.distance(&platform.zero, &far));
+        assert!(platform.distance(&full.pose, &far) <= platform.distance(&cut.pose, &far) + 1e-9);
+        // Without a budget the call answers as project_with_tracking does.
+        let (pose, motors, reached) = platform
+            .project_with_tracking(&far, &platform.zero, Some(&limit), None)
+            .unwrap();
+        assert_eq!(
+            (pose, motors, reached),
+            (full.pose, full.motors, full.reached)
+        );
     }
 }
