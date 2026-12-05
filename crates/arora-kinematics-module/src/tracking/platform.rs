@@ -163,8 +163,9 @@ impl Problem for PlatformProblem<'_> {
         delta: &[f64],
         options: &Options,
     ) -> f64 {
-        // The projection's iteration budget is calibrated for its per-axis
-        // search. The public tracking adapter uses the pose's norm caps.
+        // Projection keeps the per-axis caps it was written and measured
+        // with; no test depends on that choice. The public tracking
+        // adapter caps translation and rotation by their norms.
         if self.projecting {
             return 1.0;
         }
