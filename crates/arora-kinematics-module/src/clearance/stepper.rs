@@ -402,8 +402,11 @@ impl ClearanceStepper {
 
     /// In their common frame, two links whose relative orientation is
     /// constant and whose only changing joints translate move linearly.
-    /// A separating plane that holds at both ends then holds throughout.
-    fn translated_apart(&self, i: usize, from: &At, to: &At) -> Result<bool> {
+    /// Each convex piece pair's support separation along a fixed unit
+    /// normal is then affine. Bounding that separation bounds both clearance
+    /// and penetration: translating one piece along the normal by the
+    /// negative projected gap already suffices to separate the pieces.
+    fn translation_holds_floor(&self, i: usize, from: &At, to: &At, floor: f64) -> Result<bool> {
         let row = &self.rows[i];
         let Some(w) = from.witnesses[i] else {
             return Ok(false);
@@ -431,10 +434,15 @@ impl ClearanceStepper {
         let normal = from.frames[common].rotation.inverse() * w.normal;
         for state in [from, to] {
             let n = state.frames[common].rotation * normal;
+            let length = n.norm();
+            if !length.is_finite() || length == 0.0 {
+                return Ok(false);
+            }
             for (a, fa, b, fb) in self.clearance.placed_pairs(pair, &state.transforms)? {
                 let a = placed_support(&a.shape, &fa, -n);
                 let b = placed_support(&b.shape, &fb, n);
-                if n.dot(&(a - b)) < pair.gap * n.norm() {
+                let projected = n.dot(&(a - b)) / length - pair.gap;
+                if !projected.is_finite() || projected < floor {
                     return Ok(false);
                 }
             }
@@ -447,8 +455,8 @@ impl ClearanceStepper {
     /// an active clearance. Every accepted subsegment lies on the same line,
     /// so interpolating directly to the returned joints follows the proof.
     /// An exhausted budget returns progress as [`TrackStatus::Lagging`].
-    /// An overlapping start uses signed contact depths and permits recovery
-    /// only when the initial derivative and the measured endpoint agree.
+    /// An overlapping start also requires a certificate over each whole
+    /// subsegment that the signed margin stays above its starting floor.
     pub fn step(
         &mut self,
         start: &[f64],
@@ -619,14 +627,18 @@ impl ClearanceStepper {
                         continue;
                     }
                     let valid = if at.lower[i] < 0.0 {
+                        // The signed endpoint and directional derivative only
+                        // select a recovery candidate. A negative floor also
+                        // needs a proof over every intermediate configuration.
                         next.lower[i] >= at.lower[i]
+                            && self.translation_holds_floor(i, &at, &next, at.lower[i])?
                     } else {
                         // Either endpoint bounds the full segment. At exact
                         // contact a separating plane can prove a translation
                         // whose length exceeds both endpoint clearances.
                         next.lower[i] >= 0.0
                             && (at.lower[i].max(next.lower[i]) >= distance
-                                || self.translated_apart(i, &at, &next)?)
+                                || self.translation_holds_floor(i, &at, &next, 0.0)?)
                     };
                     if !valid {
                         accepted = false;
