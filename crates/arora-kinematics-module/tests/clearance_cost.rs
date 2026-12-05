@@ -119,6 +119,7 @@ fn transforms(q: &[f64], rows: usize) -> LinkTransforms {
 fn run_cost(rows: usize) {
     let (mut stepper, clearance, mut state) = fixture(rows);
     let mut durations = Vec::with_capacity(MOVES);
+    let mut all_durations = Vec::with_capacity(MOVES);
     let mut tangent = 0.0;
     let mut iterations = 0;
     let mut segments = Vec::with_capacity(MOVES);
@@ -137,6 +138,7 @@ fn run_cost(rows: usize) {
             .step(&state, &target, &[true; DOFS], LimitsMode::KeepWithinLimits)
             .unwrap();
         let elapsed = before.elapsed();
+        all_durations.push(elapsed.as_secs_f64() * 1000.0);
         segments.push((state.clone(), step.variables.clone()));
         let movement: f64 = state
             .iter()
@@ -171,11 +173,15 @@ fn run_cost(rows: usize) {
         "too few delivered moves: {}",
         durations.len()
     );
-    durations.sort_by(f64::total_cmp);
-    let mean = durations.iter().sum::<f64>() / durations.len() as f64;
-    let p95 = durations[(durations.len() * 95).div_ceil(100) - 1];
-    let worst = durations[durations.len() - 1];
-    println!("rows={rows} joints={DOFS} attempts={MOVES} delivered={} tangential_distance={tangent:.6} substeps={iterations} mean_ms={mean:.6} p95_ms={p95:.6} worst_ms={worst:.6}", durations.len());
+    fn stats(values: &mut [f64]) -> (f64, f64, f64) {
+        values.sort_by(f64::total_cmp);
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        let p95 = values[(values.len() * 95).div_ceil(100) - 1];
+        (mean, p95, values[values.len() - 1])
+    }
+    let (mean, p95, worst) = stats(&mut durations);
+    let (all_mean, all_p95, all_worst) = stats(&mut all_durations);
+    println!("rows={rows} joints={DOFS} attempts={MOVES} delivered={} tangential_distance={tangent:.6} substeps={iterations} delivered_mean_ms={mean:.6} delivered_p95_ms={p95:.6} delivered_worst_ms={worst:.6} all_mean_ms={all_mean:.6} all_p95_ms={all_p95:.6} all_worst_ms={all_worst:.6}", durations.len());
 }
 
 #[test]
