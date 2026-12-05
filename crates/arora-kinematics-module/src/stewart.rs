@@ -57,6 +57,8 @@ use crate::kinematics::{self, pose_from, pose_to_array, Goal, Solution};
 use crate::mechanism::{Answer, Info, Kind, Mechanism};
 use crate::tracking::{track_problem, MarginSource, Options, PlatformProblem, Stall, TrackStatus};
 
+mod sweep;
+
 type ProjectionPredicate<'a> = &'a dyn Fn(&Isometry3<f64>) -> bool;
 
 /// A Stewart platform as a rig file names it: every node by its `RobotData`

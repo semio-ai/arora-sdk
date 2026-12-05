@@ -213,6 +213,27 @@ impl Problem for PlatformProblem<'_> {
         self.rod_margins(&self.pose(x))
     }
 
+    fn mechanism_sweep_lower_bounds(&self, from: &[f64], to: &[f64]) -> Option<DVector<f64>> {
+        let from: &[f64; 6] = from.try_into().ok()?;
+        let to: &[f64; 6] = to.try_into().ok()?;
+        let midpoint: [f64; 6] = std::array::from_fn(|i| (from[i] + to[i]) * 0.5);
+        let translation =
+            Vector3::from_column_slice(&to[..3]) - Vector3::from_column_slice(&from[..3]);
+        let rotation =
+            Vector3::from_column_slice(&to[3..]) - Vector3::from_column_slice(&from[3..]);
+        // Exponentiation of a rotation vector cannot increase distances
+        // in rotation angle, so this encloses the chart segment.
+        self.platform
+            .sweep_lower_bounds(
+                &self.pose(&midpoint),
+                translation.norm() * 0.5,
+                rotation.norm() * 0.5,
+                &self.pose(from),
+                &self.pose(to),
+            )
+            .map(DVector::from_vec)
+    }
+
     fn margin_gradients(&self, x: &[f64], rows: &[usize]) -> DMatrix<f64> {
         // The mechanism's rows precede the declared rows. Differentiate
         // each source independently so a rod-only restore does not query

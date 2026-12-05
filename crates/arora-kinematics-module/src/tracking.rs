@@ -30,8 +30,14 @@ use serde::Serialize;
 use crate::chain::{Chain, JointKind};
 use crate::kinematics::{self, Goal, Target};
 
+mod continuation;
 mod platform;
 
+pub use continuation::{
+    constrain_step, continue_step, ContinuationContext, ContinuationOptions, DeclaredMargins,
+    DiscontinuityMode, LimitsMode, ProblemContinuation, SweepBounds, TransitionConstraints,
+    TransitionSample, TransitionState,
+};
 pub use platform::PlatformProblem;
 
 /// How a tracking step and a continuation behave. [`Options::default`] is
@@ -579,6 +585,14 @@ pub trait Problem {
     /// constraints that apply in every mode.
     fn mechanism_margins(&self, x: &[f64]) -> DVector<f64> {
         self.margins(x)
+    }
+
+    /// Certified lower bounds for the mechanism margins across the
+    /// coordinate segment. `None` means the segment cannot be certified
+    /// by this method. The sweep can query the same segment in either
+    /// direction and use the tighter bound for each row.
+    fn mechanism_sweep_lower_bounds(&self, _from: &[f64], _to: &[f64]) -> Option<DVector<f64>> {
+        None
     }
 
     /// The gradients of the selected margins in row order, with one

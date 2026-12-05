@@ -9,7 +9,9 @@ use arora_kinematics_module::{
     serial::{self, Serial},
     stewart::{Stewart, StewartSpec},
     tracking::{
-        track_problem, MarginSource, Options, PlatformProblem, Problem, Stall, TrackStatus,
+        continue_step, track_problem, Alternate, ContinuationOptions, DiscontinuityMode,
+        MarginSource, Options, PlatformProblem, Problem, ProblemTracked, Stall, TrackStatus,
+        TransitionConstraints, TransitionState,
     },
 };
 use arora_types::{
@@ -196,7 +198,50 @@ fn platform_tracking_distinguishes_declared_limits_from_mechanical_reach() {
 }
 
 #[test]
-fn platform_tracking_caps_translation_and_rotation_by_norm() {
+fn platform_transition_can_retreat_from_the_mechanical_edge() {
+    let platform = platform();
+    let origin = platform.zero;
+    let outside = Translation3::new(0.0, 0.0, 0.05) * origin;
+    let options = Options::default();
+    let mut pose = origin;
+    let mut stall = Stall::default();
+    let mut transition = TransitionState::default();
+    let mut step = |pose, target| {
+        let problem = PlatformProblem::new(&platform, target, &pose);
+        let sample = transition
+            .step(
+                &problem,
+                problem.start(),
+                &options,
+                ContinuationOptions::default(),
+                &mut stall,
+                TransitionConstraints::default(),
+            )
+            .unwrap();
+        assert!(problem.motors(&sample.variables).is_some());
+        (problem.pose(&sample.variables), sample)
+    };
+    for _ in 0..40 {
+        (pose, _) = step(pose, &outside);
+    }
+    assert!(pose.translation.z - origin.translation.z > 0.02);
+    let edge = PlatformProblem::new(&platform, &outside, &pose);
+    assert!(edge.mechanism_margins(edge.start()).min() < 1e-7);
+
+    let (retreat, first) = step(pose, &origin);
+    assert!(!first.held_by_mechanism, "{first:?}");
+    assert!(!first.uncertified_sweep, "{first:?}");
+    assert!(retreat.translation.z < pose.translation.z);
+    pose = retreat;
+    for _ in 0..39 {
+        (pose, _) = step(pose, &origin);
+    }
+    assert!((pose.translation.vector - origin.translation.vector).norm() < 1e-6);
+    assert!(pose.rotation.angle_to(&origin.rotation) < 1e-6);
+}
+
+#[test]
+fn platform_tracking_and_lag_cap_translation_and_rotation_by_norm() {
     let platform = platform();
     let origin = platform.zero;
     let mut goal = Translation3::new(0.002, 0.002, 0.002) * origin;
@@ -221,6 +266,32 @@ fn platform_tracking_caps_translation_and_rotation_by_norm() {
         track_problem(&problem, problem.start(), &options, &mut Stall::default()).unwrap();
     assert_eq!(tracked.status, TrackStatus::Lagging);
     check(&tracked.variables);
+
+    let alternate = problem.coordinates(&goal);
+    assert!(problem.motors(&alternate).is_some());
+    let lagged = continue_step(
+        &problem,
+        problem.start(),
+        ProblemTracked {
+            variables: problem.start().to_vec(),
+            status: TrackStatus::Blocked,
+            iterations: 0,
+            alternate: Some(Alternate {
+                variables: alternate.to_vec(),
+                within_limits: true,
+            }),
+        },
+        &options,
+        ContinuationOptions {
+            discontinuity: DiscontinuityMode::Lag,
+            ..ContinuationOptions::default()
+        },
+        &mut TransitionState::default(),
+        TransitionConstraints::default(),
+    )
+    .unwrap();
+    assert_eq!(lagged.status, TrackStatus::Lagging);
+    check(&lagged.variables);
 }
 
 #[test]
