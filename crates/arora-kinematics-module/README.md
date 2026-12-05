@@ -191,9 +191,10 @@ mask. Retain the stepper between calls so distant pairs reuse their margin
 bounds. Active rows use witness-point Jacobians to project the request at a
 working standoff (2 mm by default). The delivered straight joint segment is
 checked in at most 16 substeps; a new call can continue a lagging move.
-An overlapping start may recover by relative translation when support
-planes certify the signed margin throughout the subsegment. An unproved
-rotation is held even if its initial gradient and endpoint improve. Joint boxes apply in
+Near a floor, support-plane gaps at both ends and a bound on angular
+acceleration can certify a complete rotating subsegment. The same test
+certifies the signed margin of an overlapping start. An unproved interval
+is shortened within the substep budget. Joint boxes apply in
 both limit modes. In report-only mode the returned violations include the
 observed endpoints and `uncertified_sweep` flags any unresolved interval.
 
