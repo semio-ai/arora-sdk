@@ -170,32 +170,49 @@ pub struct Projection {
     /// Whether the evaluation budget ran out. The search stopped there, and
     /// the pose is the best one found before it did.
     pub budget_exhausted: bool,
-    /// How many times the extra margins were evaluated, gradients included.
+    /// How many times the extra margins were evaluated: values, and
+    /// gradients where the source supplies them.
     pub evaluations: usize,
 }
 
-/// Counts the evaluations of a caller's margins against a budget.
+/// Counts the evaluations of a caller's margins against a budget, and
+/// replaces an answer with a changed row count by non-finite rows, which
+/// every check rejects.
 struct Budgeted<'a> {
     source: &'a dyn MarginSource<Isometry3<f64>>,
     used: std::cell::Cell<usize>,
     budget: Option<usize>,
+    rows: usize,
+    broken: std::cell::Cell<bool>,
 }
 
 impl Budgeted<'_> {
     fn exhausted(&self) -> bool {
-        self.budget.is_some_and(|budget| self.used.get() >= budget)
+        self.broken.get() || self.budget.is_some_and(|budget| self.used.get() >= budget)
     }
 }
 
 impl MarginSource<Isometry3<f64>> for Budgeted<'_> {
     fn values(&self, pose: &Isometry3<f64>) -> DVector<f64> {
         self.used.set(self.used.get() + 1);
-        self.source.values(pose)
+        let values = self.source.values(pose);
+        if values.len() == self.rows {
+            values
+        } else {
+            self.broken.set(true);
+            DVector::from_element(self.rows, f64::NAN)
+        }
     }
 
     fn gradients(&self, pose: &Isometry3<f64>, rows: &[usize]) -> Option<DMatrix<f64>> {
+        let gradients = self.source.gradients(pose, rows)?;
         self.used.set(self.used.get() + 1);
-        self.source.gradients(pose, rows)
+        if gradients.shape() == (rows.len(), 6) {
+            Some(gradients)
+        } else {
+            self.broken.set(true);
+            Some(DMatrix::from_element(rows.len(), 6, f64::NAN))
+        }
     }
 
     fn difference_step(&self) -> f64 {
@@ -514,14 +531,19 @@ impl Stewart {
     }
 
     /// [`Self::project_with_tracking`] with a bound on how many times the
-    /// extra margins are evaluated, values and gradients each counting
-    /// once. The budget is checked between tracking calls and between the
-    /// slide's trial poses, so a call can exceed it by the evaluations of
-    /// one trial, or of the slide's first bisection toward the request.
-    /// When it runs out, the search stops and the answer is the better of
-    /// the poses tracking and the slide had reached, with
-    /// `budget_exhausted` set. Without extra margins the budget bounds
-    /// nothing; the platform's own limits are cheap to evaluate.
+    /// extra margins are evaluated, values and supplied gradients each
+    /// counting once. The budget is checked before each tracking iteration and each
+    /// of the slide's trial poses, so a call can exceed it by what one of
+    /// those costs: one margin evaluation and one gradient (thirteen
+    /// evaluations for a source without gradients) plus one per trial step
+    /// in a tracking iteration, or the slide's first bisection toward the
+    /// request (about forty) and one restoration (at most fifty-six without
+    /// gradients). When it runs out, the search stops, the answer is the
+    /// better of the poses tracking and the slide had reached, and
+    /// `budget_exhausted` is set; it stays false when nothing was cut
+    /// short. Without extra margins the budget bounds nothing; the
+    /// platform's own limits are cheap to evaluate. A source whose number
+    /// of rows changes between evaluations gives `None`.
     pub fn project_with_budget(
         &self,
         request: &Isometry3<f64>,
@@ -530,19 +552,27 @@ impl Stewart {
         accept: Option<ProjectionPredicate<'_>>,
         budget: Option<usize>,
     ) -> Option<Projection> {
-        let counted = extra.map(|source| Budgeted {
-            source,
-            used: std::cell::Cell::new(0),
-            budget,
-        });
-        let exhausted = || counted.as_ref().is_some_and(Budgeted::exhausted);
-        let extra = counted
-            .as_ref()
-            .map(|source| source as &dyn MarginSource<Isometry3<f64>>);
         if !finite_pose(from) || !finite_pose(request) || !self.distance(from, request).is_finite()
         {
             return None;
         }
+        let counted = extra.map(|source| Budgeted {
+            source,
+            used: std::cell::Cell::new(1),
+            budget,
+            rows: source.values(from).len(),
+            broken: std::cell::Cell::new(false),
+        });
+        let broken = || counted.as_ref().is_some_and(|source| source.broken.get());
+        let cut = std::cell::Cell::new(false);
+        let exhausted = || {
+            let stop = counted.as_ref().is_some_and(Budgeted::exhausted);
+            cut.set(cut.get() || (stop && !broken()));
+            stop
+        };
+        let extra = counted
+            .as_ref()
+            .map(|source| source as &dyn MarginSource<Isometry3<f64>>);
         let accepted = |pose: &Isometry3<f64>| accept.is_none_or(|check| check(pose));
         let extras = |pose: &Isometry3<f64>| {
             extra.map_or_else(Vec::new, |source| source.values(pose).as_slice().to_vec())
@@ -562,11 +592,14 @@ impl Stewart {
             pose,
             motors,
             reached,
-            budget_exhausted: exhausted(),
+            budget_exhausted: cut.get(),
             evaluations: counted.as_ref().map_or(0, |source| source.used.get()),
         };
         if let Some(motors) = valid(request) {
             return Some(answer((*request, motors, true)));
+        }
+        if broken() {
+            return None;
         }
 
         let track = || {
@@ -577,11 +610,12 @@ impl Stewart {
                 max_slide: defaults.max_step * self.solver.rotation_weight,
                 ..defaults
             };
+            // Each call stops between iterations once the budget is spent,
+            // and a call that cannot move ends the loop.
             for _ in 0..PROJECT_STEPS {
-                if exhausted() {
-                    break;
-                }
-                let mut problem = PlatformProblem::new(self, request, &pose).for_projection();
+                let mut problem = PlatformProblem::new(self, request, &pose)
+                    .for_projection()
+                    .with_halt(&exhausted);
                 if let Some(source) = extra {
                     problem = problem.with_margins(source);
                 }
@@ -598,6 +632,9 @@ impl Stewart {
             .then(|| self.closest_within(request, from, extras, |_| true, &exhausted))
             .flatten()
             .and_then(|(pose, _, _)| Some((pose, valid(&pose)?, false)));
+        if broken() {
+            return None;
+        }
         if let Some(reference) = reference.filter(|(pose, _, _)| {
             tracked.as_ref().is_none_or(|(tracked_pose, _, _)| {
                 self.distance(tracked_pose, request)
@@ -613,6 +650,7 @@ impl Stewart {
                     self.closest_within(request, from, extras, accepted, &exhausted)?;
                 Some((pose, valid(&pose)?, false))
             })
+            .filter(|_| !broken())
             .map(answer)
     }
 
@@ -1680,42 +1718,81 @@ mod tests {
 
     #[test]
     fn a_projection_budget_ends_the_search_with_the_best_pose_so_far() {
+        /// A declared x limit that counts its own evaluations.
+        struct Counted {
+            bound: f64,
+            analytic: bool,
+            calls: Cell<usize>,
+        }
+        impl MarginSource<Isometry3<f64>> for Counted {
+            fn values(&self, pose: &Isometry3<f64>) -> DVector<f64> {
+                self.calls.set(self.calls.get() + 1);
+                DVector::from_element(1, self.bound - pose.translation.x)
+            }
+            fn gradients(&self, _: &Isometry3<f64>, rows: &[usize]) -> Option<DMatrix<f64>> {
+                self.analytic.then(|| {
+                    self.calls.set(self.calls.get() + 1);
+                    DMatrix::from_fn(rows.len(), 6, |_, col| if col == 0 { -1.0 } else { 0.0 })
+                })
+            }
+        }
         let platform = platform();
-        let limit = HorizontalLimit {
+        let source = |analytic| Counted {
             bound: platform.zero.translation.x + 0.002,
-            gradients: Cell::new(0),
+            analytic,
+            calls: Cell::new(0),
         };
         let mut far = platform.zero;
         far.translation.vector += Vector3::new(0.3, 0.2, 0.25);
         far.rotation *= UnitQuaternion::from_euler_angles(0.9, -0.7, 0.5);
-        let full = platform
-            .project_with_budget(&far, &platform.zero, Some(&limit), None, None)
+        let project = |source: &Counted, budget| {
+            source.calls.set(0);
+            let answer = platform
+                .project_with_budget(&far, &platform.zero, Some(source), None, budget)
+                .unwrap();
+            // Every evaluation is counted, gradients included.
+            assert_eq!(answer.evaluations, source.calls.get());
+            answer
+        };
+        for analytic in [false, true] {
+            let source = source(analytic);
+            let full = project(&source, None);
+            assert!(!full.budget_exhausted);
+            let mut previous = platform.distance(&platform.zero, &far);
+            // One budget spent inside tracking, one inside the slide.
+            for budget in [40, 2000] {
+                let cut = project(&source, Some(budget));
+                assert!(cut.budget_exhausted);
+                assert!(
+                    (budget..budget + 100).contains(&cut.evaluations),
+                    "budget {budget} used {}",
+                    cut.evaluations
+                );
+                assert!(!cut.reached);
+                assert_eq!(platform.valid(&cut.pose), Some(cut.motors.clone()));
+                assert!(source.values(&cut.pose)[0] >= 0.0);
+                let distance = platform.distance(&cut.pose, &far);
+                assert!(distance < previous);
+                assert!(platform.distance(&full.pose, &far) <= distance + 1e-9);
+                previous = distance;
+            }
+            // Without a budget the call answers as project_with_tracking does.
+            let (pose, motors, reached) = platform
+                .project_with_tracking(&far, &platform.zero, Some(&source), None)
+                .unwrap();
+            assert_eq!(
+                (pose, motors, reached),
+                (full.pose, full.motors, full.reached)
+            );
+        }
+        // A request that is already valid is returned whatever the budget,
+        // and nothing was cut short.
+        let near = Translation3::new(0.001, 0.0, 0.0) * platform.zero;
+        let verbatim = platform
+            .project_with_budget(&near, &platform.zero, Some(&source(true)), None, Some(0))
             .unwrap();
-        assert!(!full.budget_exhausted);
-        let budget = 40;
-        let cut = platform
-            .project_with_budget(&far, &platform.zero, Some(&limit), None, Some(budget))
-            .unwrap();
-        assert!(cut.budget_exhausted);
-        assert!(
-            cut.evaluations < full.evaluations,
-            "{} {}",
-            cut.evaluations,
-            full.evaluations
-        );
-        assert!(!cut.reached);
-        assert_eq!(platform.valid(&cut.pose), Some(cut.motors.clone()));
-        assert!(limit.values(&cut.pose)[0] >= 0.0);
-        assert!(platform.distance(&cut.pose, &far) < platform.distance(&platform.zero, &far));
-        assert!(platform.distance(&full.pose, &far) <= platform.distance(&cut.pose, &far) + 1e-9);
-        // Without a budget the call answers as project_with_tracking does.
-        let (pose, motors, reached) = platform
-            .project_with_tracking(&far, &platform.zero, Some(&limit), None)
-            .unwrap();
-        assert_eq!(
-            (pose, motors, reached),
-            (full.pose, full.motors, full.reached)
-        );
+        assert!(verbatim.reached);
+        assert!(!verbatim.budget_exhausted);
     }
 
     /// The largest motor step along an arc carried past reach, each request
@@ -1765,5 +1842,30 @@ mod tests {
         let fine = largest_motor_step_on_arc(&platform, 960, project);
         assert!(fine < 0.4 * coarse, "coarse {coarse}, fine {fine}");
         assert!(coarse < 0.03, "coarse {coarse}");
+    }
+
+    #[test]
+    fn a_margin_source_that_changes_its_row_count_projects_to_nothing() {
+        struct Alternating(Cell<usize>);
+        impl MarginSource<Isometry3<f64>> for Alternating {
+            fn values(&self, _: &Isometry3<f64>) -> DVector<f64> {
+                self.0.set(self.0.get() + 1);
+                DVector::from_element(1 + self.0.get() % 2, 1.0)
+            }
+        }
+        let platform = platform();
+        let mut far = platform.zero;
+        far.translation.vector += Vector3::new(0.3, 0.2, 0.25);
+        let source = Alternating(Cell::new(0));
+        assert!(platform
+            .project_with_tracking(&far, &platform.zero, Some(&source), None)
+            .is_none());
+        source.0.set(0);
+        assert!(platform
+            .closest_with_margins(&far, &platform.zero, |pose| source
+                .values(pose)
+                .as_slice()
+                .to_vec())
+            .is_none());
     }
 }
