@@ -98,6 +98,15 @@ pub struct TransitionSample {
     /// Declared rows witnessed on the proposed move, including probes past
     /// a hold. These probes need not lie on the delivered path.
     pub attempted_margins: Vec<usize>,
+    /// Under [`LimitsMode::KeepWithinLimits`], the start already broke a
+    /// declared margin. Without
+    /// [`TransitionConstraints::declared_signed`] the move is refused and
+    /// the start returned; with it, the move may leave but not go deeper.
+    pub start_outside_limits: bool,
+    /// Part of the move left a margin at or near its bound and was accepted
+    /// from samples rather than a lower bound: the margin did not decrease
+    /// over a short first stretch, and held at the midpoint and the end.
+    pub sampled_departure: bool,
 }
 
 /// Declared inequality values in the current problem's variables.
@@ -115,6 +124,13 @@ pub struct TransitionConstraints<'a> {
     pub declared_lower_bounds: Option<&'a SweepBounds<'a>>,
     /// An alternate bound for the problem's mechanism margin rows.
     pub mechanism_lower_bounds: Option<&'a SweepBounds<'a>>,
+    /// The declared margins stay signed where they are broken, decreasing
+    /// as the breach deepens (as [`crate::clearance::Clearance::signed_margins`]
+    /// does). A start that breaks one may then move as long as that margin
+    /// does not decrease. Leave it false for a margin that is clamped where
+    /// broken, such as [`crate::clearance::Clearance::evaluate`]: a clamped
+    /// margin cannot tell deeper from shallower.
+    pub declared_signed: bool,
 }
 
 /// Apply the playback policy to one tracking result. `start`, `tracked`
@@ -225,10 +241,26 @@ pub fn constrain_step<P: Problem + ?Sized>(
             return None;
         }
     }
+    let keep = limits == LimitsMode::KeepWithinLimits;
+    // A row already broken at a signed start may not get worse; every other
+    // row may not go below zero.
+    let floors: Vec<f64> = declared_rows
+        .iter()
+        .map(|&value| {
+            if keep && constraints.declared_signed && value < 0.0 {
+                value
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let start_outside = keep && declared_rows.iter().any(|&value| value < 0.0);
     let mut scan = Sweep {
         problem,
         constraints,
         limits,
+        floors,
+        sampled: false,
         mechanism_rows: mechanism_rows.len(),
         violated: vec![false; declared_rows.len()],
         attempted: vec![false; declared_rows.len()],
@@ -237,10 +269,29 @@ pub fn constrain_step<P: Problem + ?Sized>(
         held_by_mechanism: false,
         uncertified: false,
     };
+    let negative_at_start: Vec<usize> = declared_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(row, &value)| (value < 0.0).then_some(row))
+        .collect();
     let start_check = scan.check(start, mechanism_rows, declared_rows)?;
-    let keep = limits == LimitsMode::KeepWithinLimits;
-    if !start_check.mechanism || (keep && start_check.declared.iter().any(|&v| v)) {
+    if !start_check.mechanism {
         return None;
+    }
+    if keep && start_check.declared.iter().any(|&v| v) {
+        return Some(TransitionSample {
+            variables: start.to_vec(),
+            status: TrackStatus::Blocked,
+            iterations: 0,
+            jumped: false,
+            held_by_limits: true,
+            held_by_mechanism: false,
+            uncertified_sweep: false,
+            violated_margins: negative_at_start.clone(),
+            attempted_margins: negative_at_start,
+            start_outside_limits: true,
+            sampled_departure: false,
+        });
     }
     scan.record(&start_check);
     record(&mut scan.attempted, &start_check);
@@ -272,6 +323,8 @@ pub fn constrain_step<P: Problem + ?Sized>(
             && (scan.held_by_limits || scan.held_by_mechanism || scan.violated.contains(&false)),
         violated_margins: negative_rows(scan.violated),
         attempted_margins: negative_rows(scan.attempted),
+        start_outside_limits: start_outside,
+        sampled_departure: scan.sampled,
     })
 }
 
@@ -294,6 +347,7 @@ fn certify_bounds(
     rows: usize,
     ignore: impl Fn(usize) -> bool,
     bounds: impl Fn(&[f64], &[f64]) -> Option<DVector<f64>>,
+    departs: impl Fn(usize) -> bool,
 ) -> bool {
     let forward = bounds(from, to).filter(|values| values.len() == rows);
     let valid = |values: Option<&DVector<f64>>, row| {
@@ -307,7 +361,46 @@ fn certify_bounds(
         return true;
     }
     let reverse = bounds(to, from).filter(|values| values.len() == rows);
-    (0..rows).all(|row| certified(row) || valid(reverse.as_ref(), row))
+    (0..rows).all(|row| certified(row) || valid(reverse.as_ref(), row) || departs(row))
+}
+
+/// The fraction of a segment over which a departure is probed.
+const DEPARTURE_PROBE: f64 = 1e-3;
+
+/// For each row, whether the move from `from` to `to` leaves it: the row
+/// does not decrease over the first [`DEPARTURE_PROBE`] of the segment, and
+/// is at least its floor at the midpoint and the end. A bound that only
+/// grants a departure when the margin grows at its full Lipschitz rate
+/// holds every move that leaves a resting margin obliquely; this accepts
+/// those from samples. `None` when the values are not finite or change in
+/// number.
+fn departures(
+    from: &[f64],
+    to: &[f64],
+    floors: &[f64],
+    values: impl Fn(&[f64]) -> DVector<f64>,
+) -> Option<Vec<bool>> {
+    let points = [
+        from.to_vec(),
+        interpolate(from, to, DEPARTURE_PROBE),
+        interpolate(from, to, 0.5),
+        to.to_vec(),
+    ];
+    let rows: Vec<DVector<f64>> = points.iter().map(|x| values(x)).collect();
+    if rows
+        .iter()
+        .any(|row| row.len() != floors.len() || row.iter().any(|v| !v.is_finite()))
+    {
+        return None;
+    }
+    let [start, probe, middle, end] = [&rows[0], &rows[1], &rows[2], &rows[3]];
+    Some(
+        (0..floors.len())
+            .map(|row| {
+                probe[row] >= start[row] && middle[row] >= floors[row] && end[row] >= floors[row]
+            })
+            .collect(),
+    )
 }
 
 struct PointCheck {
@@ -332,6 +425,9 @@ struct Sweep<'a, P: ?Sized> {
     problem: &'a P,
     constraints: TransitionConstraints<'a>,
     limits: LimitsMode,
+    /// The least value each declared row may take on the move.
+    floors: Vec<f64>,
+    sampled: bool,
     mechanism_rows: usize,
     violated: Vec<bool>,
     attempted: Vec<bool>,
@@ -370,7 +466,11 @@ impl<P: Problem + ?Sized> Sweep<'_, P> {
         });
         Some(PointCheck {
             mechanism: in_box && mechanism_rows.iter().all(|&value| value >= 0.0),
-            declared: declared_rows.iter().map(|&value| value < 0.0).collect(),
+            declared: declared_rows
+                .iter()
+                .zip(&self.floors)
+                .map(|(&value, &floor)| value < floor)
+                .collect(),
         })
     }
 
@@ -396,6 +496,20 @@ impl<P: Problem + ?Sized> Sweep<'_, P> {
         depth: usize,
     ) -> Option<bool> {
         let keep = self.limits == LimitsMode::KeepWithinLimits;
+        let sampled = std::cell::Cell::new(false);
+        let mechanism_departures = std::cell::OnceCell::new();
+        let mechanism_departs = |row: usize| {
+            let leaves = mechanism_departures
+                .get_or_init(|| {
+                    departures(from, to, &vec![0.0; self.mechanism_rows], |x| {
+                        self.problem.mechanism_margins(x)
+                    })
+                })
+                .as_ref()
+                .is_some_and(|rows| rows[row]);
+            sampled.set(sampled.get() || leaves);
+            leaves
+        };
         let certified_mechanism = end.mechanism
             && (self.mechanism_rows == 0
                 || certify_bounds(
@@ -409,10 +523,24 @@ impl<P: Problem + ?Sized> Sweep<'_, P> {
                             |bounds| bounds(from, to),
                         )
                     },
+                    mechanism_departs,
                 ));
         if certified_mechanism && !keep {
             self.record(end);
         }
+        let declared_departures = std::cell::OnceCell::new();
+        let declared_departs = |row: usize| {
+            let leaves = keep
+                && declared_departures
+                    .get_or_init(|| {
+                        let declared = self.constraints.declared?;
+                        departures(from, to, &self.floors, declared)
+                    })
+                    .as_ref()
+                    .is_some_and(|rows| rows[row]);
+            sampled.set(sampled.get() || leaves);
+            leaves
+        };
         let all_seen = !keep && self.violated.iter().all(|&seen| seen);
         let certified_declared = all_seen
             || self.violated.is_empty()
@@ -427,10 +555,12 @@ impl<P: Problem + ?Sized> Sweep<'_, P> {
                             self.violated.len(),
                             |row| !keep && self.violated[row],
                             bounds,
+                            declared_departs,
                         )
                     });
 
         if certified_mechanism && certified_declared {
+            self.sampled |= sampled.get();
             self.accepted.copy_from_slice(to);
             return Some(true);
         }
@@ -1009,5 +1139,200 @@ mod tests {
         assert_eq!(stepped.at(at).unwrap(), expected);
         stepped.at(0.95).unwrap();
         assert_eq!(stepped.at(at).unwrap(), expected);
+    }
+
+    /// Two free variables in a box, never on target.
+    struct Plane;
+
+    impl Problem for Plane {
+        fn variables(&self) -> usize {
+            2
+        }
+
+        fn bounds(&self, _: usize) -> (f64, f64) {
+            (-1.0, 1.0)
+        }
+
+        fn cap(&self, _: usize, options: &Options) -> f64 {
+            options.max_step
+        }
+
+        fn residual(&self, _: &[f64]) -> DVector<f64> {
+            DVector::from_element(1, 1.0)
+        }
+
+        fn linearize(&self, x: &[f64]) -> (DVector<f64>, DMatrix<f64>) {
+            (self.residual(x), DMatrix::zeros(1, 2))
+        }
+
+        fn converged(&self, _: &[f64]) -> bool {
+            false
+        }
+    }
+
+    fn keep(
+        from: [f64; 2],
+        to: [f64; 2],
+        constraints: TransitionConstraints<'_>,
+    ) -> Option<TransitionSample> {
+        constrain_step(
+            &Plane,
+            &from,
+            &to,
+            LimitsMode::KeepWithinLimits,
+            constraints,
+        )
+    }
+
+    #[test]
+    fn resting_on_a_joint_limit_moves_inward_and_not_past_it() {
+        let inward = keep([1.0, 0.0], [0.9, 0.2], TransitionConstraints::default()).unwrap();
+        assert_eq!(inward.variables, [0.9, 0.2]);
+        assert!(!inward.held_by_mechanism);
+        let past = keep([1.0, 0.0], [1.1, 0.2], TransitionConstraints::default()).unwrap();
+        assert!(past.held_by_mechanism);
+        assert_eq!(past.variables, [1.0, 0.0]);
+    }
+
+    #[test]
+    fn resting_on_a_declared_limit_moves_away_obliquely_and_not_into_it() {
+        // x0 >= 0, with the honest Lipschitz bound of a unit-slope row.
+        let declared = |x: &[f64]| DVector::from_element(1, x[0]);
+        let bound = |from: &[f64], to: &[f64]| {
+            let travel = ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2)).sqrt();
+            Some(DVector::from_element(1, from[0] - travel))
+        };
+        let constraints = TransitionConstraints {
+            declared: Some(&declared),
+            declared_lower_bounds: Some(&bound),
+            ..TransitionConstraints::default()
+        };
+        for along in [0.0, 0.3, 1.0, 3.0] {
+            let away = keep([0.0, 0.0], [0.1, 0.1 * along], constraints).unwrap();
+            assert_eq!(away.variables, [0.1, 0.1 * along], "{along}");
+            assert!(!away.held_by_limits);
+        }
+        let sideways = keep([0.0, 0.0], [0.0, 0.2], constraints).unwrap();
+        assert_eq!(sideways.variables, [0.0, 0.2]);
+        assert!(sideways.sampled_departure);
+        let into = keep([0.0, 0.0], [-0.1, 0.3], constraints).unwrap();
+        assert!(into.held_by_limits);
+        assert_eq!(into.variables, [0.0, 0.0]);
+    }
+
+    fn spheres() -> (Clearance, impl Fn(&[f64]) -> LinkTransforms) {
+        let spec: ClearanceSpec = serde_json::from_str(
+            r#"{
+                "shapes": [
+                    {"link":"fixed","shape":{"kind":"sphere","radius":0.125}},
+                    {"link":"moving","shape":{"kind":"sphere","radius":0.125}}
+                ],
+                "pairs": [{"links":["fixed","moving"],"gap":0.125}]
+            }"#,
+        )
+        .unwrap();
+        let transforms = |x: &[f64]| -> LinkTransforms {
+            BTreeMap::from([
+                ("fixed".into(), Matrix4::identity()),
+                (
+                    "moving".into(),
+                    Translation3::new(x[0], x[1], 0.0).to_homogeneous(),
+                ),
+            ])
+        };
+        let clearance = Clearance::prepare(&spec, &[], &transforms(&[0.9, 0.0])).unwrap();
+        (clearance, transforms)
+    }
+
+    fn sphere_motion(from: &[f64], to: &[f64]) -> BTreeMap<String, LinkMotion> {
+        BTreeMap::from([
+            ("fixed".into(), LinkMotion::default()),
+            (
+                "moving".into(),
+                LinkMotion {
+                    translation: ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2)).sqrt(),
+                    rotation: 0.0,
+                },
+            ),
+        ])
+    }
+
+    #[test]
+    fn resting_on_a_clearance_retreats_obliquely_and_not_into_it() {
+        let (clearance, transforms) = spheres();
+        let declared = |x: &[f64]| clearance.evaluate(&transforms(x)).unwrap();
+        let bound = |from: &[f64], to: &[f64]| {
+            clearance
+                .swept_lower_bounds(&transforms(from), &sphere_motion(from, to))
+                .ok()
+        };
+        let constraints = TransitionConstraints {
+            declared: Some(&declared),
+            declared_lower_bounds: Some(&bound),
+            ..TransitionConstraints::default()
+        };
+        // Centres 0.375 apart is contact with the gap.
+        let rest = [0.375 + 1e-12, 0.0];
+        assert!(declared(&rest)[0] >= 0.0);
+        for degrees in [0.0_f64, 10.0, 30.0, 60.0, 85.0] {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let to = [rest[0] + 0.2 * cos, 0.2 * sin];
+            let away = keep(rest, to, constraints).unwrap();
+            assert_eq!(away.variables, to, "{degrees} degrees off the normal");
+            assert!(!away.held_by_limits);
+            assert!(!away.start_outside_limits);
+        }
+        let into = keep(rest, [rest[0] - 0.05, 0.1], constraints).unwrap();
+        assert!(into.held_by_limits);
+        assert_eq!(into.variables, rest);
+    }
+
+    #[test]
+    fn an_overlapping_start_can_leave_but_not_go_deeper() {
+        let (clearance, transforms) = spheres();
+        let signed = |x: &[f64]| clearance.signed_margins(&transforms(x)).unwrap();
+        let clamped = |x: &[f64]| clearance.evaluate(&transforms(x)).unwrap();
+        let bound = |from: &[f64], to: &[f64]| {
+            clearance
+                .swept_lower_bounds(&transforms(from), &sphere_motion(from, to))
+                .ok()
+        };
+        // Centres 0.2 apart: the spheres overlap by 0.05.
+        let start = [0.2, 0.0];
+        assert!(signed(&start)[0] < clamped(&start)[0]);
+
+        let refused = keep(
+            start,
+            [0.4, 0.1],
+            TransitionConstraints {
+                declared: Some(&clamped),
+                declared_lower_bounds: Some(&bound),
+                ..TransitionConstraints::default()
+            },
+        )
+        .unwrap();
+        assert!(refused.start_outside_limits);
+        assert!(refused.held_by_limits);
+        assert_eq!(refused.variables, start);
+        assert_eq!(refused.violated_margins, [0]);
+
+        let constraints = TransitionConstraints {
+            declared: Some(&signed),
+            declared_lower_bounds: Some(&bound),
+            declared_signed: true,
+            ..TransitionConstraints::default()
+        };
+        for to in [[0.4, 0.1], [0.25, 0.0], [0.2, 0.1]] {
+            let left = keep(start, to, constraints).unwrap();
+            assert!(left.start_outside_limits);
+            assert!(!left.held_by_limits, "{to:?}");
+            assert_eq!(left.variables, to);
+            assert!(signed(&left.variables)[0] >= signed(&start)[0]);
+        }
+        for to in [[0.15, 0.0], [0.1, 0.05]] {
+            let deeper = keep(start, to, constraints).unwrap();
+            assert!(deeper.held_by_limits, "{to:?}");
+            assert_eq!(deeper.variables, start);
+        }
     }
 }
