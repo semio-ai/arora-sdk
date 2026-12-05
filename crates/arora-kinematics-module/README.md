@@ -131,6 +131,29 @@ platform (native and `wasm32` math libraries can differ in the last bit).
 The tests pin the continuity these give on a UR5-like arm, a leg with a
 mimic joint and an eight-joint arm on a prismatic lift.
 
+### Tracking serial chains and platforms with constraints
+
+`tracking::track_problem` takes one capped step over a `tracking::Problem`.
+Construct a `SerialProblem` for a chain, goal and previous joints, or a
+`PlatformProblem` for a Stewart platform, goal pose and previous pose.
+Pass the adapter's `start()` and a `Stall` carried with the walk. For a
+platform, decode the result with `pose` before re-centring the chart on it
+for the next step. `motors` resolves the platform's configured assembly
+branch through the closed form.
+
+Attach a `MarginSource` to enforce additional inequalities. A trial
+evaluates their values alone when it respects all margins, and restoration
+requests gradients only for the rows it needs. For reporting alone, evaluate
+the same source on the returned state, separately from the solve. Joint
+bounds and the platform's rod reach and motor limits apply in every mode.
+
+The answer says whether it is on target, lagging while moving, at the edge,
+or blocked. A fresh search runs once when a stalled episode begins. Where
+the search finds an alternate on target, the result includes the alternate
+and whether it also satisfies the enforced declared margins. The tracker
+still returns its capped local answer. Reaching the goal or moving toward
+it clears the stall; clear it also when changing constraints or reseeding.
+
 ## Validation and external models
 
 ```sh
