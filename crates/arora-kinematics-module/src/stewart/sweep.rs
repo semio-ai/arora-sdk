@@ -234,6 +234,31 @@ mod tests {
     }
 
     #[test]
+    fn a_swept_rod_resting_on_a_motor_limit_can_leave_inward_only() {
+        let mut rod = test_rod(1.0, Vector3::zeros());
+        let from = Isometry3::translation(0.8, 0.3, 0.0);
+        let (angle, _) = rod.solution(&from);
+        rod.motor.max = angle;
+        let moved = |dy: f64| Isometry3::translation(0.8, 0.3 + dy, 0.0);
+        let (outward, inward) = if rod.solution(&moved(0.01)).0 > angle {
+            (moved(0.01), moved(-0.01))
+        } else {
+            (moved(-0.01), moved(0.01))
+        };
+        let bound = |to: &Isometry3<f64>| {
+            let mid = Isometry3::from_parts(
+                Translation3::from((from.translation.vector + to.translation.vector) / 2.0),
+                from.rotation,
+            );
+            rod.sweep_margins(&mid, 0.005, 0.0, Some([&from, to]))
+                .unwrap()[2]
+        };
+        assert!(rod.solution(&outward).0 > rod.motor.max);
+        assert!(bound(&outward) < 0.0, "{}", bound(&outward));
+        assert!(bound(&inward) >= 0.0, "{}", bound(&inward));
+    }
+
+    #[test]
     fn stewart_swept_bounds_enclose_translating_and_rotating_rod() {
         let mut rod = test_rod(1.0, Vector3::new(0.2, -0.3, 0.1));
         let centre = Isometry3::translation(0.8, 0.3, 0.0);
