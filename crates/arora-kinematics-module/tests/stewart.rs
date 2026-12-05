@@ -1,5 +1,5 @@
-//! Reachy Mini's head, a Stewart platform, read from its GLB: the geometry
-//! checked against Pollen Robotics' own kinematics data, and IK, FK and the
+//! A Stewart platform read from its GLB: the geometry checked against the
+//! reference kinematics data, and IK, FK and the
 //! drawn passive joints checked against each other.
 
 mod common;
@@ -32,7 +32,7 @@ fn spec() -> StewartSpec {
     }
 }
 
-fn reachy() -> Stewart {
+fn platform() -> Stewart {
     reachy_from("ReachyMini.glb")
 }
 
@@ -52,7 +52,7 @@ fn near(rng: &mut Lcg, base: &Isometry3<f64>, t: f64, r: f64) -> Isometry3<f64> 
 
 #[test]
 fn the_zero_pose_needs_every_motor_at_zero() {
-    let h = reachy();
+    let h = platform();
     let (motors, short) = h.ik(&h.zero);
     assert_eq!(short, 0.0);
     for (m, r) in motors.iter().zip(&h.rods) {
@@ -70,7 +70,7 @@ fn the_zero_pose_needs_every_motor_at_zero() {
 
 #[test]
 fn ik_then_fk_returns_the_pose() {
-    let h = reachy();
+    let h = platform();
     let mut rng = Lcg(7);
     for _ in 0..200 {
         let pose = near(&mut rng, &h.zero, 0.005, 0.15);
@@ -89,7 +89,7 @@ fn ik_then_fk_returns_the_pose() {
 
 #[test]
 fn the_default_motor_angles_assemble_a_pose() {
-    let h = reachy();
+    let h = platform();
     let pose = h.fk(&h.defaults());
     let (motors, _) = h.ik(&pose);
     for (a, b) in motors.iter().zip(h.defaults()) {
@@ -100,7 +100,7 @@ fn the_default_motor_angles_assemble_a_pose() {
 
 #[test]
 fn an_unreachable_pose_stops_at_the_edge_of_reach() {
-    let h = reachy();
+    let h = platform();
     let far = h.zero * Translation3::new(0.0, 0.0, 0.08);
     let (raw, short) = h.ik(&far);
     assert!(
@@ -151,7 +151,7 @@ fn an_unreachable_pose_stops_at_the_edge_of_reach() {
 
 #[test]
 fn a_pose_past_a_motor_limit_stops_at_the_limit() {
-    let h = reachy();
+    let h = platform();
     let start = h.fk(&h.defaults());
     // A pose every rod reaches, but only with some motor past its limits.
     let mut rng = Lcg(19);
@@ -182,7 +182,7 @@ fn a_pose_past_a_motor_limit_stops_at_the_limit() {
 
 #[test]
 fn motors_that_assemble_nothing_settle_on_the_nearest_valid_pose() {
-    let h = reachy();
+    let h = platform();
     let broken = vec![1.3, 1.1, -0.8, 0.8, -1.1, -1.3];
     let pose = h.fk(&broken);
     assert!(h.valid(&pose).is_some(), "fk settles on a valid pose");
@@ -196,7 +196,7 @@ fn motors_that_assemble_nothing_settle_on_the_nearest_valid_pose() {
 
 #[test]
 fn the_drawn_joints_close_every_loop() {
-    let h = reachy();
+    let h = platform();
     let glb = asset("ReachyMini.glb");
     let mut rng = Lcg(3);
     for _ in 0..20 {
@@ -293,7 +293,7 @@ fn pollen() -> (f64, f64, Vec<PollenRod>) {
     )
 }
 
-/// Pollen's per-rod closed form, as `reachy_mini_rust_kinematics` writes it.
+/// The reference per-rod closed form; see NOTICE for attribution.
 fn pollen_ik(rs: f64, rp: f64, rods: &[PollenRod], world_platform: &Isometry3<f64>) -> Vec<f64> {
     rods.iter()
         .map(|b| {
@@ -350,7 +350,7 @@ fn fit(from: &[Vector3<f64>], to: &[Vector3<f64>]) -> (Isometry3<f64>, f64) {
 
 #[test]
 fn the_geometry_read_from_the_glb_is_pollens() {
-    let h = reachy();
+    let h = platform();
     let (rs, rp, rods) = pollen();
     assert!((rp - h.rods[0].length).abs() < 1e-6);
 
@@ -412,7 +412,7 @@ fn r_anchor(h: &Stewart, r: &arora_kinematics_module::stewart::Rod) -> Vector3<f
 
 #[test]
 fn the_shared_copy_reads_the_same_mechanism() {
-    let full = reachy();
+    let full = platform();
     let shared = reachy_from("ReachyMini-share.glb");
     let mut rng = Lcg(5);
     for _ in 0..20 {
@@ -460,7 +460,7 @@ fn every_step_is_valid(
 
 #[test]
 fn at_the_top_a_drag_up_and_sideways_moves_sideways() {
-    let h = reachy();
+    let h = platform();
     let rest = h.fk(&h.defaults());
     let top = edge_toward(&h, Translation3::new(0.0, 0.0, 0.08) * rest);
     let request = Translation3::new(0.01, 0.0, 0.01) * top;
@@ -477,7 +477,7 @@ fn at_the_top_a_drag_up_and_sideways_moves_sideways() {
 
 #[test]
 fn at_the_side_a_drag_up_and_further_out_moves_up() {
-    let h = reachy();
+    let h = platform();
     let rest = h.fk(&h.defaults());
     let side = edge_toward(&h, Translation3::new(0.0, 0.08, 0.0) * rest);
     let request = Translation3::new(0.0, 0.003, 0.01) * side;
@@ -491,7 +491,7 @@ fn at_the_side_a_drag_up_and_further_out_moves_up() {
 
 #[test]
 fn at_a_tilt_limit_a_turn_with_yaw_still_yaws() {
-    let h = reachy();
+    let h = platform();
     let rest = h.fk(&h.defaults());
     let tilt = |a: f64| {
         Isometry3::from_parts(
@@ -513,7 +513,7 @@ fn a_head_is_drawn_as_the_assembly_its_goal_asked_for() {
     // Motors that assemble more than one way: tilted far about each axis
     // around z, the answer of each solve, drawn from that solve's goal,
     // is that goal.
-    let h = reachy();
+    let h = platform();
     let rest = h.fk(&h.defaults());
     for k in 0..12 {
         let a = k as f64 * std::f64::consts::PI / 6.0;
