@@ -167,15 +167,22 @@ pose found so far, marked as cut short.
 `tracking::continue_step` applies a `DiscontinuityMode` (stop short, lag
 toward an alternate, or allow the jump) and a `LimitsMode` (report only, or
 keep within limits) to one tracking result. `constrain_step` advances along
-a proposed segment and stops at the last state it can certify against the
-declared margins and the mechanism's own: from lower bounds over the
-segment where they hold, or, for a move leaving a margin it rests on, from
-the margin not decreasing over the segment's first stretch and holding at
-its midpoint and end. A start that already breaks a declared margin is
-returned held with `start_outside_limits`. With
-`TransitionConstraints::declared_signed` and margins that stay signed where
-broken, such as `clearance::Clearance::signed_margins`, it may move as long
-as the broken margin does not decrease.
+a proposed segment in pieces. A piece is accepted when its end passes a
+point check and lower bounds over it (the mechanism's own sweep bound, and
+`declared_lower_bounds` for declared margins) hold for every enforced row;
+pieces grow while the bounds hold and shrink near a barrier, and the move
+stops at the end of the last accepted piece. One stretch is not bounded: a
+row resting on its limit whose value rises at the first thousandth of the
+move is excused from its bound over that thousandth, and the result is
+flagged `sampled_departure`; the rest of the move is bounded. A move along
+a flat limit gains nothing and is held. Rows with no bound function are held
+under keep within limits and reported with `uncertified_sweep` under report
+only. A start that already breaks a declared margin is returned held with
+`start_outside_limits`. With `TransitionConstraints::declared_signed`,
+margins that stay signed where broken, such as
+`clearance::Clearance::signed_margins`, and a lower bound on those signed
+values, it may leave as long as the bound shows the broken margin stays at
+or above its starting value.
 
 ## Validation and external models
 
