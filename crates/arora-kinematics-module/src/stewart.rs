@@ -24,8 +24,7 @@
 //! - **The anchor** is where the rod's end meets the head, in the head's
 //!   (the tip's) frame.
 //!
-//! The per-rod solution is Pollen Robotics' closed form for Reachy Mini
-//! (`reachy_mini_rust_kinematics`, Apache-2.0), written here for a horn with
+//! The per-rod closed form (see NOTICE for attribution) is written for a horn with
 //! an offset along the motor's axis. Of the two angles that put a horn's tip
 //! at a rod's length from its anchor, a rod keeps the one the GLB's zero pose
 //! takes, which is the branch the mechanism is assembled on.

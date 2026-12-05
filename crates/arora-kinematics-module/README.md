@@ -128,7 +128,7 @@ from the previous answer instead:
 
 All three are pure functions of their inputs: one answer bit for bit on one
 platform (native and `wasm32` math libraries can differ in the last bit).
-The tests pin the continuity these give on a UR5-like arm, a leg with a
+The tests pin the continuity these give on a six-joint arm, a leg with a
 mimic joint and an eight-joint arm on a prismatic lift.
 
 ### Tracking serial chains and platforms with constraints
@@ -205,7 +205,7 @@ cargo check -p arora-kinematics-module --locked --target wasm32-unknown-unknown
 ```
 
 The default suite checks a synthetic serial chain, behavior-tree output flow,
-kind descriptors and Pollen-derived geometry-only Stewart IK/FK and sliding.
+kind descriptors and geometry-only Stewart IK/FK and sliding.
 The Stewart fixture has no passive joint degrees of freedom.
 
 The robot model test suites live under `tests/kinematics.rs`,
@@ -223,7 +223,5 @@ they are not evidence that a real imported robot or its passive joints work.
 
 ## License
 
-Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). The Stewart per-rod
-closed form and the Reachy Mini kinematics data derive from Pollen Robotics'
-Apache-2.0 `reachy_mini_rust_kinematics` and `reachy_mini` package. The
-formula attribution is retained in `src/stewart.rs`.
+Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE) for attribution of
+the Stewart per-rod closed form and kinematics data.
