@@ -253,3 +253,51 @@ fn travel_cancels_common_motion_and_accounts_for_mimics_and_prismatic_extension(
         }
     }
 }
+
+#[test]
+fn recovering_rotation_cannot_deepen_a_breach_between_improving_endpoints() {
+    let mut joint_limit = dof("turn");
+    joint_limit.max = std::f64::consts::TAU;
+    let joints = [joint_limit];
+    let chains = [
+        chain("a", &joints, vec![fixed(-0.0005, 0.0, 0.0)]),
+        chain(
+            "b",
+            &joints,
+            vec![
+                joint(JointKind::Revolute, 0, [0.0, 0.0, 1.0], 1.0),
+                fixed(0.0001, 0.0, 0.0),
+            ],
+        ),
+    ];
+    let spec: ClearanceSpec = serde_json::from_value(json!({
+        "shapes":[{"link":"a", "shape":{"kind":"sphere","radius":0.001}},
+                  {"link":"b", "shape":{"kind":"sphere","radius":0.00001}}],
+        "pairs":[{"links":["a","b"],"gap":0.0}]
+    }))
+    .unwrap();
+    let rest = LinkTransforms::from([
+        ("a".into(), Isometry3::identity().to_homogeneous()),
+        (
+            "b".into(),
+            Isometry3::translation(0.01, 0.0, 0.0).to_homogeneous(),
+        ),
+    ]);
+    let clearance = Clearance::prepare(&spec, &[], &rest).unwrap();
+    let signed = |q: f64| clearance.signed_margins(&frames(&chains, &[q])).unwrap()[0];
+    let start = -std::f64::consts::FRAC_PI_2;
+    let dest = std::f64::consts::TAU;
+    let floor = signed(start);
+    assert!(floor < 0.0 && signed(dest) > floor && signed(std::f64::consts::PI) < floor);
+    let mut model = ClearanceStepper::new(clearance.clone(), &chains, &joints, None).unwrap();
+    let sample = model.step(&[start], &[dest], &[true], KEEP).unwrap();
+    assert!(sample.start_outside_limits);
+    for i in 0..=200 {
+        let q = start + (sample.variables[0] - start) * f64::from(i) / 200.0;
+        assert!(
+            signed(q) >= floor - 1e-12,
+            "q {q}, margin {}, floor {floor}, {sample:?}",
+            signed(q)
+        );
+    }
+}
