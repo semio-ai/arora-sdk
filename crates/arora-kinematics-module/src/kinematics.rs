@@ -228,20 +228,24 @@ fn forward(chain: &Chain, q: &[f64], mut frames: Option<&mut Vec<JointFrame>>) -
                     ));
                 }
                 let value = multiplier * q[*dof] + offset;
-                t *= match kind {
-                    JointKind::Revolute => Isometry3::from_parts(
-                        Translation3::identity(),
-                        UnitQuaternion::from_scaled_axis(axis * value),
-                    ),
-                    JointKind::Prismatic => Isometry3::from_parts(
-                        Translation3::from(axis * value),
-                        UnitQuaternion::identity(),
-                    ),
-                };
+                t *= joint_motion(*kind, axis, value);
             }
         }
     }
     t
+}
+
+/// A joint's local transform at its driven value.
+pub(crate) fn joint_motion(kind: JointKind, axis: Vector3<f64>, value: f64) -> Isometry3<f64> {
+    match kind {
+        JointKind::Revolute => Isometry3::from_parts(
+            Translation3::identity(),
+            UnitQuaternion::from_scaled_axis(axis * value),
+        ),
+        JointKind::Prismatic => {
+            Isometry3::translation(axis.x * value, axis.y * value, axis.z * value)
+        }
+    }
 }
 
 /// The weighted error vector from the tip to the goal: the position error,

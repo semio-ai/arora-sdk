@@ -25,6 +25,9 @@ use parry3d_f64::shape::{
 use parry3d_f64::utils::point_cloud_support_point;
 use serde::{Deserialize, Serialize};
 
+mod stepper;
+pub use stepper::ClearanceStepper;
+
 mod pair;
 pub use pair::{LinkGeometry, MarginCache, PairCache, PreparedPair};
 
@@ -1101,9 +1104,19 @@ fn penetration(
     b: &Collider,
     frame_from_b: &Matrix4<f64>,
 ) -> Option<f64> {
+    let contact = placed_contact(a, frame_from_a, b, frame_from_b)?;
+    contact.dist.is_finite().then_some(contact.dist.min(0.0))
+}
+
+fn placed_contact(
+    a: &Collider,
+    frame_from_a: &Matrix4<f64>,
+    b: &Collider,
+    frame_from_b: &Matrix4<f64>,
+) -> Option<parry3d_f64::query::Contact> {
     let pose_ab = (pose(frame_from_a) * a.shape_from_geometry)
         .inv_mul(&(pose(frame_from_b) * b.shape_from_geometry));
-    let contact = match (a.as_shape(), b.as_shape()) {
+    match (a.as_shape(), b.as_shape()) {
         (Some(shape_a), Some(shape_b)) => DefaultQueryDispatcher
             .contact(&pose_ab, shape_a, shape_b, f64::MAX)
             .ok()
@@ -1114,8 +1127,7 @@ fn penetration(
             b.as_support_map(),
             f64::MAX,
         ),
-    }?;
-    contact.dist.is_finite().then_some(contact.dist.min(0.0))
+    }
 }
 
 /// A lower bound on the separation of two convex shapes in metres, at most
