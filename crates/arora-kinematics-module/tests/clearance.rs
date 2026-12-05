@@ -69,3 +69,39 @@ fn public_clearance_reports_overlap_tangency_and_gap_breach() {
         Some(false)
     );
 }
+
+#[test]
+fn gradients_within_the_difference_step_of_contact_are_one_sided() {
+    let spec = ClearanceSpec {
+        shapes: ["a", "b"]
+            .into_iter()
+            .map(|link| LinkShape {
+                link: link.to_owned(),
+                shape: Shape::Sphere { radius: 0.05 },
+                link_from_shape: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+            })
+            .collect(),
+        pairs: vec![LinkPair {
+            links: ["a".to_owned(), "b".to_owned()],
+            gap: 0.0,
+        }],
+    };
+    let clearance = Clearance::prepare(&spec, &[], &transforms(0.0, 0.2)).unwrap();
+    // Ten micrometres apart: a central difference of a tenth of a
+    // millimetre would put the backward probe in overlap.
+    let apart = 0.1 + 1e-5;
+    let gradient = clearance
+        .gradients(&[apart], &[0], |x| transforms(0.0, x[0]))
+        .unwrap();
+    assert!((gradient[(0, 0)] - 1.0).abs() < 1e-6, "{gradient}");
+    // Overlapping on both sides, the clamped margin has no slope.
+    let gradient = clearance
+        .gradients(&[0.05], &[0], |x| transforms(0.0, x[0]))
+        .unwrap();
+    assert_eq!(gradient[(0, 0)], 0.0);
+}

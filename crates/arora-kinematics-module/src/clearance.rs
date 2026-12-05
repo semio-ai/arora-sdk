@@ -498,8 +498,12 @@ impl Clearance {
 
     /// Differentiate selected margin rows in the supplied order, with columns
     /// in the coordinates of `x`. Transforms are evaluated once per positive or
-    /// negative perturbation, using [`DIFFERENCE_STEP`] in those coordinates.
-    /// Empty row selection does not evaluate the transform function.
+    /// negative perturbation, using [`DIFFERENCE_STEP`] in those coordinates,
+    /// and once more at `x` when a row needs a one-sided difference: where
+    /// the pair is apart at `x` but one perturbation overlaps, whose margin
+    /// is clamped, the difference uses `x` and the other perturbation. A pair
+    /// that overlaps on both sides has zero gradient. Empty row selection does
+    /// not evaluate the transform function.
     pub fn gradients(
         &self,
         x: &[f64],
@@ -518,6 +522,13 @@ impl Clearance {
                     .with_context(|| format!("invalid clearance row {row}"))
             })
             .collect::<Result<Vec<_>>>()?;
+        // The margin, and whether the pair is apart (an overlapping pair
+        // reports a clamped margin and no separating direction).
+        let probe = |pair: &LinkPair, transforms: &LinkTransforms| -> Result<(f64, bool)> {
+            let witness = self.witness(pair, transforms)?;
+            Ok((witness.margin, witness.normal != Vector3::zeros()))
+        };
+        let mut centre: Option<Vec<(f64, bool)>> = None;
         let mut perturbed = x.to_vec();
         for (column, &value) in x.iter().enumerate() {
             let plus = value + DIFFERENCE_STEP;
@@ -532,8 +543,27 @@ impl Clearance {
             let backward = transforms(&perturbed);
             perturbed[column] = value;
             for (row, pair) in pairs.iter().enumerate() {
-                gradients[(row, column)] =
-                    (self.margin(pair, &forward)? - self.margin(pair, &backward)?) / (plus - minus);
+                let (ahead, ahead_apart) = probe(pair, &forward)?;
+                let (behind, behind_apart) = probe(pair, &backward)?;
+                gradients[(row, column)] = if ahead_apart == behind_apart {
+                    (ahead - behind) / (plus - minus)
+                } else {
+                    if centre.is_none() {
+                        let here = transforms(x);
+                        centre = Some(
+                            pairs
+                                .iter()
+                                .map(|pair| probe(pair, &here))
+                                .collect::<Result<_>>()?,
+                        );
+                    }
+                    let (middle, apart) = centre.as_ref().expect("evaluated above")[row];
+                    match (apart, ahead_apart) {
+                        (false, _) => (ahead - behind) / (plus - minus),
+                        (true, true) => (ahead - middle) / (plus - value),
+                        (true, false) => (middle - behind) / (value - minus),
+                    }
+                };
             }
         }
         Ok(gradients)
