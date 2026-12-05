@@ -362,7 +362,7 @@ fn reached(chain: &Chain, p: f64, r: f64) -> bool {
 }
 
 /// Damped least squares from `q`, every iterate clamped to the limits.
-fn descend(chain: &Chain, mut q: Vec<f64>, goal: &Goal) -> Vec<f64> {
+pub(crate) fn descend(chain: &Chain, mut q: Vec<f64>, goal: &Goal) -> Vec<f64> {
     let n = chain.dof();
     let mut lambda = 1e-2;
     let mut cost = error(chain, &fk(chain, &q), goal).norm_squared();

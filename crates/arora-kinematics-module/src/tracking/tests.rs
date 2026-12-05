@@ -2281,3 +2281,53 @@ fn generic_tracking_rejects_non_finite_targets() {
     assert_eq!(serial.joints, [0.0, 0.0]);
     assert_eq!(serial.status, Status::NoProgress);
 }
+
+#[test]
+fn a_dragged_serial_goal_keeps_its_alternate_through_a_stall() {
+    /// The shoulder may not pass 1 rad, and the elbow stays bent down.
+    struct Corner;
+
+    impl MarginSource<[f64]> for Corner {
+        fn values(&self, joints: &[f64]) -> DVector<f64> {
+            DVector::from_column_slice(&[1.0 - joints[0], -0.1 - joints[1]])
+        }
+    }
+
+    let arm = planar();
+    let target = fk(&arm, &[1.3, -0.6]).translation.vector;
+    // Elbow down, the goal needs the shoulder at 1.3; elbow up, at about 0.77.
+    let mut joints = vec![0.7, -0.6];
+    let mut stall = Stall::default();
+    let mut statuses = Vec::new();
+    for step in 0..30 {
+        // The goal holds still until the stall, then moves a millimetre a call.
+        let shift = if statuses.contains(&TrackStatus::Blocked) {
+            0.001 * step as f64
+        } else {
+            0.0
+        };
+        let moved = target + Vector3::new(0.0, shift, 0.0);
+        // Well inside the 0.9 m reach, so an alternate exists throughout.
+        assert!(moved.norm() < 0.89);
+        let goal = Goal::Position(moved);
+        let problem = SerialProblem::new(&arm, &goal, &joints).with_margins(&Corner);
+        let answer =
+            track_problem(&problem, problem.start(), &Options::default(), &mut stall).unwrap();
+        if answer.status == TrackStatus::Blocked {
+            let alternate = answer.alternate.as_ref().unwrap();
+            assert!(problem.converged(&alternate.variables));
+        }
+        statuses.push(answer.status);
+        joints = answer.variables;
+    }
+    let first = statuses
+        .iter()
+        .position(|status| *status == TrackStatus::Blocked)
+        .expect("the margins block the goal");
+    assert!(
+        statuses[first..]
+            .iter()
+            .all(|status| *status == TrackStatus::Blocked),
+        "{statuses:?}"
+    );
+}

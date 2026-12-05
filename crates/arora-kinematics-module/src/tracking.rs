@@ -684,9 +684,15 @@ pub enum TrackStatus {
     OnTarget,
     /// The local answer made progress and is still off target.
     Lagging,
-    /// The tracker stalled and the search found no applicable alternate.
+    /// The tracker stalled with no on-target alternate: the search run
+    /// when the stall began found none, or the one it found no longer
+    /// reaches the goal after the problem's refresh. A goal that moved
+    /// during the stall is not searched afresh, so this does not prove the
+    /// goal unreachable; clear the [`Stall`] to search again.
     AtEdge,
-    /// The tracker stalled and the search found an on-target alternate.
+    /// The tracker stalled and an on-target alternate exists: found by the
+    /// search when the stall began, or refreshed from it for the current
+    /// goal.
     Blocked,
 }
 
@@ -711,9 +717,12 @@ pub struct Alternate {
     pub within_limits: bool,
 }
 
-/// Search state for a contiguous episode of stalled tracking. Keep one per
-/// walk, checkpoint it with the walk, and clear it on a reseed or constraint
-/// change. A local step that makes progress clears it automatically.
+/// Search state for a contiguous episode of stalled tracking. The fresh
+/// search runs once, on the first stalled call; later stalled calls only
+/// refresh its alternate toward their goal ([`Problem::refresh_alternate`]).
+/// Keep one per walk, checkpoint it with the walk, and clear it on a
+/// reseed, a constraint change, or whenever a fresh search is wanted. A
+/// local step that makes progress clears it automatically.
 #[derive(Debug, Clone, Default)]
 pub struct Stall {
     searched: bool,
@@ -731,8 +740,9 @@ impl Stall {
 ///
 /// On the first no-progress step of a stall, a fresh search classifies the
 /// answer as blocked or at the edge. Its alternate never replaces the
-/// local answer. A cached alternate applies only while it still reaches the
-/// goal. At the edge means the search found no applicable alternate.
+/// local answer. Later stalled calls refresh the cached alternate for
+/// their goal instead of searching; see [`TrackStatus::AtEdge`] for what
+/// at the edge does and does not mean.
 pub fn track_problem<P: Problem + ?Sized>(
     problem: &P,
     start: &[f64],
@@ -926,6 +936,18 @@ impl Problem for SerialProblem<'_> {
             Some(key) if !solution.reached || acceptable(&key.joints) => Some(key.joints),
             _ => solution.reached.then_some(solution.joints),
         }
+    }
+
+    /// The alternate found when the stall began, carried to the goal as it
+    /// now stands by a descent from it. A goal moved too far for that
+    /// descent to reach gets no alternate until the stall clears.
+    fn refresh_alternate(&self, cached: Option<&[f64]>) -> Option<Vec<f64>> {
+        let cached = self.decode_state(cached?)?;
+        if self.converged(&cached) {
+            return Some(cached);
+        }
+        let joints = kinematics::descend(self.chain, cached, self.goal);
+        self.converged(&joints).then_some(joints)
     }
 }
 
