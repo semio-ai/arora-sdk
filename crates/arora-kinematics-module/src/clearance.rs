@@ -445,6 +445,38 @@ impl Clearance {
         ))
     }
 
+    /// [`Self::evaluate`], except that an overlapping pair reports how deep
+    /// it overlaps instead of a clamped zero: the margin is minus the
+    /// penetration depth of its deepest overlapping shapes, less the gap,
+    /// so it decreases as the overlap deepens. Separated pairs give the
+    /// same rows as [`Self::evaluate`]. Depth comes from the collision
+    /// library's contact query and is an estimate, not a bound.
+    pub fn signed_margins(&self, transforms: &LinkTransforms) -> Result<DVector<f64>> {
+        let rows = self
+            .pairs
+            .iter()
+            .map(|pair| {
+                let mut least = f64::INFINITY;
+                for (a, frame_from_a, b, frame_from_b) in self.placed_pairs(pair, transforms)? {
+                    let closest = placed_plane(a, &frame_from_a, b, &frame_from_b);
+                    ensure!(
+                        closest.margin.is_finite(),
+                        "non-finite clearance for pair {:?}",
+                        pair.links
+                    );
+                    let value = if closest.normal != Vector3::zeros() {
+                        closest.margin
+                    } else {
+                        penetration(a, &frame_from_a, b, &frame_from_b).unwrap_or(0.0)
+                    };
+                    least = least.min(value);
+                }
+                Ok(least - pair.gap)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(DVector::from_vec(rows))
+    }
+
     /// Bound the geometric margin for every retained pair throughout an
     /// interval. Supply transforms at a reference pose and per-link bounds
     /// on motion relative to that pose, including zeros for fixed links. The
@@ -1059,6 +1091,31 @@ fn witness(
             }))
         }
     })
+}
+
+/// The signed distance of two shapes in contact, zero or negative: minus
+/// the depth the contact query reports. `None` when it reports none.
+fn penetration(
+    a: &Collider,
+    frame_from_a: &Matrix4<f64>,
+    b: &Collider,
+    frame_from_b: &Matrix4<f64>,
+) -> Option<f64> {
+    let pose_ab = (pose(frame_from_a) * a.shape_from_geometry)
+        .inv_mul(&(pose(frame_from_b) * b.shape_from_geometry));
+    let contact = match (a.as_shape(), b.as_shape()) {
+        (Some(shape_a), Some(shape_b)) => DefaultQueryDispatcher
+            .contact(&pose_ab, shape_a, shape_b, f64::MAX)
+            .ok()
+            .flatten(),
+        _ => contact_support_map_support_map(
+            &pose_ab,
+            a.as_support_map(),
+            b.as_support_map(),
+            f64::MAX,
+        ),
+    }?;
+    contact.dist.is_finite().then_some(contact.dist.min(0.0))
 }
 
 /// A lower bound on the separation of two convex shapes in metres, at most
