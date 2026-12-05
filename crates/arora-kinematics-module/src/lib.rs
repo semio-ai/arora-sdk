@@ -21,5 +21,6 @@ pub mod device;
 pub mod kinematics;
 pub mod mechanism;
 pub mod serial;
+pub mod speed;
 pub mod stewart;
 pub mod tracking;
