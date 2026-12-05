@@ -5,10 +5,12 @@ use arora_kinematics_module::{
 use nalgebra::{DMatrix, DVector, Matrix4, Translation3};
 use std::collections::BTreeMap;
 
+type SweepBound = fn(&[f64], &[f64]) -> Option<DVector<f64>>;
+
 struct Plane {
     variables: usize,
     mechanism: fn(&[f64]) -> DVector<f64>,
-    bound: Option<fn(&[f64], &[f64]) -> Option<DVector<f64>>>,
+    bound: Option<SweepBound>,
 }
 
 impl Problem for Plane {
