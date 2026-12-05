@@ -1715,4 +1715,53 @@ mod tests {
             (full.pose, full.motors, full.reached)
         );
     }
+
+    /// The largest motor step along an arc carried past reach, each request
+    /// projected from the previous answer as a drag does.
+    fn largest_motor_step_on_arc(
+        platform: &Stewart,
+        steps: usize,
+        project: impl Fn(&Isometry3<f64>, &Isometry3<f64>) -> (Isometry3<f64>, Vec<f64>),
+    ) -> f64 {
+        let radius = 0.04;
+        let at = |t: f64| {
+            let mut pose = platform.zero;
+            pose.translation.vector +=
+                Vector3::new(radius * (t.cos() - 1.0), radius * t.sin(), 0.0);
+            pose
+        };
+        let (from, to) = (1.0, 3.4);
+        let mut pose = at(from);
+        let mut motors = platform.valid(&pose).expect("the arc starts in reach");
+        let mut largest: f64 = 0.0;
+        for i in 1..=steps {
+            let request = at(from + (to - from) * i as f64 / steps as f64);
+            let (next, next_motors) = project(&request, &pose);
+            let step = motors
+                .iter()
+                .zip(&next_motors)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            largest = largest.max(step);
+            (pose, motors) = (next, next_motors);
+        }
+        largest
+    }
+
+    #[test]
+    fn projection_moves_continuously_with_a_smoothly_moving_request() {
+        let platform = platform();
+        let project = |request: &Isometry3<f64>, from: &Isometry3<f64>| {
+            let (pose, motors, _) = platform
+                .project_with_tracking(request, from, None, None)
+                .unwrap();
+            (pose, motors)
+        };
+        // Quartering the request's step quarters the largest motor step:
+        // the answer has no jump that a finer drag would still see.
+        let coarse = largest_motor_step_on_arc(&platform, 240, project);
+        let fine = largest_motor_step_on_arc(&platform, 960, project);
+        assert!(fine < 0.4 * coarse, "coarse {coarse}, fine {fine}");
+        assert!(coarse < 0.03, "coarse {coarse}");
+    }
 }
