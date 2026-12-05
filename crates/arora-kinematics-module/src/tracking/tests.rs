@@ -1,5 +1,5 @@
 //! Continuity, rate independence and reach of the tracking solve, on chains
-//! defined here: a six-revolute arm with the published UR5 link parameters,
+//! defined here: a six-revolute arm,
 //! a three-joint leg with a mimic ankle, and an eight-joint arm on a
 //! prismatic lift.
 
@@ -98,10 +98,10 @@ const Z: [f64; 3] = [0., 0., 1.];
 const Y: [f64; 3] = [0., 1., 0.];
 const X: [f64; 3] = [1., 0., 0.];
 
-/// Six revolute joints with the published UR5 Denavit–Hartenberg
+/// Six revolute joints with Denavit–Hartenberg
 /// parameters (each joint turns about z, then `d` along z, `a` along x and
 /// `alpha` about x), limited to ±π.
-fn ur5() -> Chain {
+fn six_joint_arm() -> Chain {
     let dh = [
         (0.089159, 0.0, PI / 2.0),
         (0.0, -0.425, 0.0),
@@ -179,7 +179,7 @@ fn long_arm() -> Chain {
 /// The chains under test, each with the kind of goal it is solved for.
 fn chains() -> Vec<(&'static str, Chain, Target)> {
     vec![
-        ("ur5", ur5(), Target::Pose),
+        ("six_joint_arm", six_joint_arm(), Target::Pose),
         ("leg", leg(), Target::Position),
         ("long arm", long_arm(), Target::Pose),
     ]
@@ -461,7 +461,7 @@ fn the_restarting_blend_breaks_the_bound_on_the_same_lines() {
     }
     // The leg has one solution near each pose and keeps the bound either
     // way; the arms jump between solutions.
-    assert_eq!(broken, ["ur5", "long arm"]);
+    assert_eq!(broken, ["six_joint_arm", "long arm"]);
 }
 
 /// Lines that leave reach, cross a singular pose or run into a limit, each
@@ -478,12 +478,12 @@ fn hard_lines() -> Vec<(&'static str, Chain, Line)> {
         })
     };
     let down = UnitQuaternion::from_euler_angles(PI, 0.0, 0.0);
-    let ur5 = ur5();
+    let six_joint_arm = six_joint_arm();
     let mut outward = 0;
     while outward < 4 {
         // Out from 0.5 m to 1.3 m from the shoulder along a random direction,
         // at the orientation of a random reachable pose.
-        let tip = fk(&ur5, &random_joints(&ur5, &mut rng));
+        let tip = fk(&six_joint_arm, &random_joints(&six_joint_arm, &mut rng));
         let d = rng.direction();
         let at = |r: f64| {
             Goal::Pose(Isometry3::from_parts(
@@ -491,8 +491,8 @@ fn hard_lines() -> Vec<(&'static str, Chain, Line)> {
                 tip.rotation,
             ))
         };
-        if let Some(line) = seeded(&ur5, at(0.5), at(1.3)) {
-            lines.push(("ur5 out of reach", ur5.clone(), line));
+        if let Some(line) = seeded(&six_joint_arm, at(0.5), at(1.3)) {
+            lines.push(("six_joint_arm out of reach", six_joint_arm.clone(), line));
             outward += 1;
         }
     }
@@ -504,8 +504,12 @@ fn hard_lines() -> Vec<(&'static str, Chain, Line)> {
                 down,
             ))
         };
-        let line = seeded(&ur5, at(-0.25), at(0.25)).expect("reachable");
-        lines.push(("ur5 across the shoulder axis", ur5.clone(), line));
+        let line = seeded(&six_joint_arm, at(-0.25), at(0.25)).expect("reachable");
+        lines.push((
+            "six_joint_arm across the shoulder axis",
+            six_joint_arm.clone(),
+            line,
+        ));
     }
     let leg = leg();
     let foot = |z: f64| Goal::Position(Vector3::new(0.05, 0.0, z));
@@ -898,9 +902,9 @@ fn tracking_leaves_a_stretched_singular_start() {
 
 #[test]
 fn tracking_reaches_a_goal_beside_a_singular_pose() {
-    // The UR5 at its zero pose is stretched out; a goal 1 cm inward at the
+    // The arm at its zero pose is stretched out; a goal 1 cm inward at the
     // same orientation has a solution about 0.26 rad away.
-    let arm = ur5();
+    let arm = six_joint_arm();
     let zero = vec![0.0; 6];
     let tip = fk(&arm, &zero);
     let p = tip.translation.vector;
@@ -1030,7 +1034,7 @@ fn a_far_catch_up_descends_without_wandering() {
     // Every call lowers the error, no call moves a joint past its cap, the
     // chain arrives, and its path in joint space is at most 2.2 times the
     // straight distance (a descent bends the arm out and back on the way).
-    let arm = ur5();
+    let arm = six_joint_arm();
     let home = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
     let tip = fk(&arm, &home);
     let turn = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 3.0);
@@ -1083,7 +1087,7 @@ fn a_prismatic_joint_has_its_own_cap() {
 
 #[test]
 fn out_of_range_options_take_their_defaults() {
-    let arm = ur5();
+    let arm = six_joint_arm();
     let goal = Goal::Pose(fk(&arm, &[0.3, -1.0, 1.2, 0.1, 1.4, 0.2]));
     let start = [0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
     let wild = Options {
@@ -1283,8 +1287,8 @@ fn the_core_keeps_two_margins_at_once() {
 
 #[test]
 fn tracking_handles_direction_goals_and_tiny_chains() {
-    // A look-at: the UR5's tool axis follows a point along a line.
-    let arm = ur5();
+    // A look-at: the arm's tool axis follows a point along a line.
+    let arm = six_joint_arm();
     let home = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
     let tip = fk(&arm, &home);
     let aim = Vector3::z();
@@ -1398,7 +1402,7 @@ fn assert_descends(chain: &Chain, goal: &Goal, calls: &[Tracked], start: &[f64])
 
 #[test]
 fn a_reachable_goal_in_another_basin_is_still_approached() {
-    let arm = ur5();
+    let arm = six_joint_arm();
     let start = [-0.352, -0.784, -0.506, -0.655, -2.044, -0.485];
     let goal = Goal::Pose(fk(&arm, &[0.682, -1.044, 2.089, -2.118, 1.854, -0.013]));
     let calls = settle(&arm, &goal, &start, 200);
@@ -1568,7 +1572,7 @@ fn a_redundant_arm_keeps_its_posture_over_repeated_loops() {
 
 #[test]
 fn checkpoints_agree_with_a_fresh_walk_on_a_reachable_path() {
-    let arm = ur5();
+    let arm = six_joint_arm();
     let start = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
     let tip = fk(&arm, &start);
     let to = Isometry3::from_parts(
@@ -1895,9 +1899,9 @@ fn slow_loop(chain: &Chain, start: &[f64], duration: f64) -> impl Fn(f64) -> Goa
 #[ignore]
 fn continuation_walk_timing() {
     use std::time::Instant;
-    let ur5_home = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
+    let six_joint_arm_home = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
     for (name, chain, start) in [
-        ("ur5", ur5(), ur5_home),
+        ("six_joint_arm", six_joint_arm(), six_joint_arm_home),
         ("long arm", long_arm(), long_arm().defaults()),
     ] {
         for duration in [10.0, 30.0] {
@@ -1955,7 +1959,7 @@ fn ten_seconds() -> Options {
 fn a_reachable_path_costs_its_coarse_grid() {
     // Ten seconds of slow motion, on target throughout: one call per coarse
     // grid step, however dense the catch-up grid.
-    let arm = ur5();
+    let arm = six_joint_arm();
     let start = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
     let goal = slow_loop(&arm, &start, 10.0);
     let spacing = Continuation::new(&arm, &goal, &start, Options::default())
@@ -2118,7 +2122,7 @@ fn excursion(arm: &Chain, start: &[f64], away: fn(f64) -> f64) -> impl Fn(f64) -
 /// the `settle` frames after each frame where `away` changes by more than a
 /// spacing (a jump, which a chain catches up a cap per frame).
 fn worst_error_at_1200_frames(away: fn(f64) -> f64, settle: usize) -> (f64, usize, usize) {
-    let arm = ur5();
+    let arm = six_joint_arm();
     let start = vec![0.0, -1.2, 1.4, -0.2, 1.57, 0.0];
     let path = excursion(&arm, &start, away);
     let mut c = Continuation::new(&arm, &path, &start, ten_seconds()).unwrap();
