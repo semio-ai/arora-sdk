@@ -106,6 +106,11 @@ fn gradients_within_the_difference_step_of_contact_are_one_sided() {
         .gradients(&[apart], &[0], |x| transforms(0.0, x[0]))
         .unwrap();
     assert!((gradient[(0, 0)] - 1.0).abs() < 1e-6, "{gradient}");
+    // Approached from the other side, the forward probe overlaps instead.
+    let gradient = clearance
+        .gradients(&[-apart], &[0], |x| transforms(0.0, -x[0]))
+        .unwrap();
+    assert!((gradient[(0, 0)] + 1.0).abs() < 1e-6, "{gradient}");
     // Overlapping on both sides, the clamped margin has no slope.
     let gradient = clearance
         .gradients(&[0.05], &[0], |x| transforms(0.0, x[0]))
