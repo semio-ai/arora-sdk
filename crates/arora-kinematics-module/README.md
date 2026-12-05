@@ -154,6 +154,27 @@ and whether it also satisfies the enforced declared margins. The tracker
 still returns its capped local answer. Reaching the goal or moving toward
 it clears the stall; clear it also when changing constraints or reseeding.
 
+`Stewart::project_with_tracking` projects a pose request onto what the
+platform and an optional `MarginSource` allow, from the previous pose.
+`Stewart::project_with_budget` is the same call with a bound on how many
+times the margins are evaluated; when it runs out, the answer is the best
+pose found so far, marked as cut short.
+
+### Limit and discontinuity modes
+
+`tracking::continue_step` applies a `DiscontinuityMode` (stop short, lag
+toward an alternate, or allow the jump) and a `LimitsMode` (report only, or
+keep within limits) to one tracking result. `constrain_step` advances along
+a proposed segment and stops at the last state it can certify against the
+declared margins and the mechanism's own: from lower bounds over the
+segment where they hold, or, for a move leaving a margin it rests on, from
+the margin not decreasing over the segment's first stretch and holding at
+its midpoint and end. A start that already breaks a declared margin is
+returned held with `start_outside_limits`. With
+`TransitionConstraints::declared_signed` and margins that stay signed where
+broken, such as `clearance::Clearance::signed_margins`, it may move as long
+as the broken margin does not decrease.
+
 ## Validation and external models
 
 ```sh
