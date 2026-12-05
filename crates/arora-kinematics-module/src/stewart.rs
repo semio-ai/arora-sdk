@@ -1591,6 +1591,31 @@ mod tests {
     }
 
     #[test]
+    fn platform_sweep_bounds_enclose_a_rotation() {
+        use crate::tracking::Problem;
+        let platform = platform();
+        let start = platform.zero;
+        let problem = PlatformProblem::new(&platform, &start, &start);
+        let from = [0.0; 6];
+        for axis in 3..6 {
+            let mut to = [0.0; 6];
+            to[axis] = 0.08;
+            let bounds = problem.mechanism_sweep_lower_bounds(&from, &to).unwrap();
+            for sample in 0..=40 {
+                let fraction = sample as f64 / 40.0;
+                let x: Vec<f64> = to.iter().map(|v| v * fraction).collect();
+                let margins = problem.mechanism_margins(&x);
+                for (row, (&margin, &bound)) in margins.iter().zip(bounds.iter()).enumerate() {
+                    assert!(
+                        margin >= bound,
+                        "axis {axis}, row {row}: {margin} < {bound}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn projection_returns_a_valid_request_verbatim() {
         let platform = platform();
         let mut desired = platform.zero;
