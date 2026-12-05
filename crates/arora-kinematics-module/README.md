@@ -141,9 +141,11 @@ platform, decode the result with `pose` before re-centring the chart on it
 for the next step. `motors` resolves the platform's configured assembly
 branch through the closed form.
 
-Attach a `MarginSource` to enforce additional inequalities. A trial
-evaluates their values alone when it respects all margins, and restoration
-requests gradients only for the rows it needs. For reporting alone, evaluate
+Attach a `MarginSource` to enforce additional inequalities. Each tracking
+iteration evaluates the margins and the gradients of every row at its
+current state (a source without gradients is differenced, two evaluations
+per variable); each trial step then evaluates the values, and restoring a
+trial that broke a margin asks for gradients of the broken rows only. For reporting alone, evaluate
 the same source on the returned state, separately from the solve. Joint
 bounds and the platform's rod reach and motor limits apply in every mode.
 
