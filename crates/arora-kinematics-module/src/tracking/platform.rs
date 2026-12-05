@@ -4,7 +4,7 @@ use nalgebra::{
 
 use super::{differentiate_margins, goal_is_finite, valid_margins, MarginSource, Options, Problem};
 use crate::kinematics::{pose_to_array, Goal};
-use crate::stewart::Stewart;
+use crate::stewart::{Stewart, MOTOR_SLACK};
 
 /// A Stewart platform tracking a full pose in its root frame.
 ///
@@ -95,10 +95,14 @@ impl<'a> PlatformProblem<'a> {
 
     fn rod_margins(&self, pose: &Isometry3<f64>) -> DVector<f64> {
         let mut margins = self.platform.margins(pose);
-        for margin in &mut margins {
+        for (row, margin) in margins.iter_mut().enumerate() {
             // An unbounded motor side contributes a constant satisfied row.
             if *margin == f64::INFINITY {
                 *margin = 1.0;
+            } else if row % 3 != 0 {
+                // Each rod's reach row is followed by its two motor rows,
+                // which allow what `Stewart::valid` allows.
+                *margin += MOTOR_SLACK;
             }
         }
         DVector::from_vec(margins)
@@ -196,8 +200,9 @@ impl Problem for PlatformProblem<'_> {
                 + solver.rotation_weight.powi(2) * rotation.norm_squared()
                 <= 1e-18;
         }
-        translation.norm() <= solver.position_tolerance
-            && rotation.norm() <= solver.rotation_tolerance
+        // The same strict comparison as a serial chain's tolerance check.
+        translation.norm() < solver.position_tolerance
+            && rotation.norm() < solver.rotation_tolerance
     }
 
     fn target_is_valid(&self) -> bool {
