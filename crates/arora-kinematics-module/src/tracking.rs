@@ -587,10 +587,14 @@ pub trait Problem {
         self.margins(x)
     }
 
-    /// Certified lower bounds for the mechanism margins across the
-    /// coordinate segment. `None` means the segment cannot be certified
-    /// by this method. The sweep can query the same segment in either
-    /// direction and use the tighter bound for each row.
+    /// Lower bounds for the mechanism margins across the coordinate
+    /// segment. `None` means this segment has no bound. A problem that
+    /// returns `None` even for the zero-length segment at a move's start
+    /// has no bound function: a constrained move then holds under
+    /// [`LimitsMode::KeepWithinLimits`] and proceeds flagged
+    /// `uncertified_sweep` under [`LimitsMode::ReportOnly`]. The sweep can
+    /// query the same segment in either direction and use the tighter
+    /// bound for each row.
     fn mechanism_sweep_lower_bounds(&self, _from: &[f64], _to: &[f64]) -> Option<DVector<f64>> {
         None
     }
