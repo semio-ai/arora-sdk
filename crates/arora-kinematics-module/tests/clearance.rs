@@ -3,6 +3,13 @@ use arora_kinematics_module::clearance::{
 };
 use nalgebra::Translation3;
 
+const IDENTITY: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
 fn transforms(a: f64, b: f64) -> LinkTransforms {
     [
         (
@@ -104,4 +111,45 @@ fn gradients_within_the_difference_step_of_contact_are_one_sided() {
         .gradients(&[0.05], &[0], |x| transforms(0.0, x[0]))
         .unwrap();
     assert_eq!(gradient[(0, 0)], 0.0);
+}
+
+#[test]
+fn signed_margins_deepen_with_overlap() {
+    let spec = ClearanceSpec {
+        shapes: vec![
+            LinkShape {
+                link: "a".to_owned(),
+                shape: Shape::Sphere { radius: 0.05 },
+                link_from_shape: IDENTITY,
+            },
+            LinkShape {
+                link: "b".to_owned(),
+                shape: Shape::Box {
+                    half_extents: [0.05, 0.05, 0.05],
+                },
+                link_from_shape: IDENTITY,
+            },
+        ],
+        pairs: vec![LinkPair {
+            links: ["a".to_owned(), "b".to_owned()],
+            gap: 0.01,
+        }],
+    };
+    let clearance = Clearance::prepare(&spec, &[], &transforms(0.0, 0.3)).unwrap();
+    let apart = transforms(0.0, 0.2);
+    assert_eq!(
+        clearance.signed_margins(&apart).unwrap(),
+        clearance.evaluate(&apart).unwrap()
+    );
+    let signed = |b: f64| clearance.signed_margins(&transforms(0.0, b)).unwrap()[0];
+    // Centres 0.1 apart is contact; each millimetre closer is a millimetre
+    // deeper.
+    for (b, depth) in [(0.099, 0.001), (0.095, 0.005), (0.08, 0.02)] {
+        assert!(
+            (signed(b) - (-depth - 0.01)).abs() < 1e-6,
+            "{b}: {}",
+            signed(b)
+        );
+        assert_eq!(clearance.evaluate(&transforms(0.0, b)).unwrap()[0], -0.01);
+    }
 }
