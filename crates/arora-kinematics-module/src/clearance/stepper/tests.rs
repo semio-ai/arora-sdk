@@ -301,3 +301,44 @@ fn recovering_rotation_cannot_deepen_a_breach_between_improving_endpoints() {
         );
     }
 }
+
+#[test]
+fn outward_rotation_departs_contact_and_a_near_floor_start() {
+    let joints = [dof("turn")];
+    let chains = [
+        chain("a", &joints, vec![fixed(1.0, -0.2, 0.0)]),
+        chain(
+            "b",
+            &joints,
+            vec![
+                joint(JointKind::Revolute, 0, [0.0, 0.0, 1.0], 1.0),
+                fixed(1.0, 0.0, 0.0),
+            ],
+        ),
+    ];
+    let clearance = geometry(&chains, &[0.5], 0.0, 0.1);
+    let mut model = ClearanceStepper::new(clearance.clone(), &chains, &joints, None).unwrap();
+    for start in [0.0, 1e-5] {
+        let sample = model.step(&[start], &[0.1], &[true], KEEP).unwrap();
+        assert!(
+            sample.variables[0] > start + 0.001
+                && !sample.sampled_departure
+                && sample.iterations <= MAX_SUBSTEPS,
+            "{sample:?}"
+        );
+        for i in 0..=64 {
+            let q = start + (sample.variables[0] - start) * f64::from(i) / 64.0;
+            assert!(clearance.signed_margins(&frames(&chains, &[q])).unwrap()[0] >= -1e-14);
+        }
+    }
+}
+
+#[test]
+fn a_near_floor_tangent_progresses_when_gaining_the_standoff_would_move_away() {
+    let (_, mut model) = plane();
+    let start = [0.25001, 0.0];
+    let target = [0.15, 0.001];
+    let sample = model.step(&start, &target, &[true, true], KEEP).unwrap();
+    assert!(sample.variables[1] > 0.0009, "{sample:?}");
+    assert!(sample.variables[0] >= start[0] - 1e-14 && sample.variables[0] < 0.252);
+}
