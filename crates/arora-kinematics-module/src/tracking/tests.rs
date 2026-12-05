@@ -2331,3 +2331,28 @@ fn a_dragged_serial_goal_keeps_its_alternate_through_a_stall() {
         "{statuses:?}"
     );
 }
+
+#[test]
+fn a_start_outside_its_margins_is_refused_even_without_progress() {
+    struct BentElbow;
+
+    impl MarginSource<[f64]> for BentElbow {
+        fn values(&self, joints: &[f64]) -> DVector<f64> {
+            DVector::from_element(1, joints[1] - 1.0)
+        }
+    }
+
+    // Every joint held, so the step cannot move from the start.
+    let arm = planar().holding(&["shoulder".into(), "elbow".into()]);
+    let goal = Goal::Position(Vector3::new(0.3, 0.3, 0.0));
+    let outside = [0.0, 0.5];
+    let problem = SerialProblem::new(&arm, &goal, &outside).with_margins(&BentElbow);
+    assert!(!problem.is_valid(&outside));
+    assert!(track_problem(
+        &problem,
+        problem.start(),
+        &Options::default(),
+        &mut Stall::default()
+    )
+    .is_none());
+}
