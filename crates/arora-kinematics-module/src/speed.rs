@@ -22,6 +22,14 @@ pub struct SpeedStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpeedError;
 
+impl std::fmt::Display for SpeedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid speed limiter input")
+    }
+}
+
+impl std::error::Error for SpeedError {}
+
 /// Advance toward `target`, using the same displacement fraction for each
 /// joint. Each missing acceleration limit defaults to reaching its velocity
 /// limit in 0.2 seconds. All limits and `dt` must be finite and positive;
