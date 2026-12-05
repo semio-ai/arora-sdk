@@ -560,6 +560,18 @@ pub(crate) fn wraps(chain: &Chain, i: usize) -> bool {
 /// `reference` has it. It runs every descent, so it costs several times
 /// what [`ik`] does on a goal its start reaches.
 pub fn solve_near(chain: &Chain, goal: &Goal, reference: &[f64]) -> Solution {
+    solve_near_preferring(chain, goal, reference, |_| true)
+}
+
+/// Prefer the nearest reached answer that satisfies `preferred`. When
+/// none do, keep the nearest reached answer as a witness that a declared
+/// constraint separates the reference from an on-target endpoint.
+pub(crate) fn solve_near_preferring(
+    chain: &Chain,
+    goal: &Goal,
+    reference: &[f64],
+    preferred: impl Fn(&[f64]) -> bool,
+) -> Solution {
     let reference = chain.sanitize(reference);
     let cost = |q: &[f64]| {
         let (p, r) = residual(chain, q, goal);
@@ -592,7 +604,9 @@ pub fn solve_near(chain: &Chain, goal: &Goal, reference: &[f64]) -> Solution {
     let starts = [reference.clone(), chain.defaults()]
         .into_iter()
         .chain(seeds(chain));
-    // The nearest answer that reaches, and the least-error answer overall.
+    // The nearest reached answer in each group, and the least-error answer
+    // overall when no seed reaches the goal.
+    let mut nearest_preferred: Option<(Vec<f64>, f64)> = None;
     let mut nearest: Option<(Vec<f64>, f64)> = None;
     let mut closest: Option<(Vec<f64>, f64)> = None;
     for mut seed in starts {
@@ -604,8 +618,13 @@ pub fn solve_near(chain: &Chain, goal: &Goal, reference: &[f64]) -> Solution {
         let q = unwrap(descend(chain, seed, goal));
         if converged(chain, &q, goal) {
             let d = distance(&q);
-            if nearest.as_ref().is_none_or(|(_, best)| d < *best) {
-                nearest = Some((q.clone(), d));
+            let group = if preferred(&q) {
+                &mut nearest_preferred
+            } else {
+                &mut nearest
+            };
+            if group.as_ref().is_none_or(|(_, best)| d < *best) {
+                *group = Some((q.clone(), d));
             }
         }
         let c = cost(&q);
@@ -613,7 +632,8 @@ pub fn solve_near(chain: &Chain, goal: &Goal, reference: &[f64]) -> Solution {
             closest = Some((q, c));
         }
     }
-    let best = nearest
+    let best = nearest_preferred
+        .or(nearest)
         .or(closest)
         .map(|(q, _)| q)
         .expect("at least the reference is tried");

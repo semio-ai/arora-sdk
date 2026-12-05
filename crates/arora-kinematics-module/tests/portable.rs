@@ -8,12 +8,15 @@ use arora_kinematics_module::{
     mechanism::{self, Constraint},
     serial::{self, Serial},
     stewart::{Stewart, StewartSpec},
+    tracking::{
+        track_problem, MarginSource, Options, PlatformProblem, Problem, Stall, TrackStatus,
+    },
 };
 use arora_types::{
     data::{Key, StateChange},
     value::Value,
 };
-use nalgebra::{Translation3, UnitQuaternion};
+use nalgebra::{DVector, Isometry3, Translation3, UnitQuaternion, Vector3};
 use serde_json::{json, Value as Json};
 use std::time::Duration;
 
@@ -125,6 +128,126 @@ fn stewart_geometry_roundtrips_and_preserves_feasible_sliding() {
             .iter()
             .zip(&h.rods)
             .all(|(m, r)| *m >= r.motor.min - 1e-9 && *m <= r.motor.max + 1e-9));
+    }
+}
+
+/// The half-space limiting the platform's root-frame x coordinate.
+struct TranslationLimit(f64);
+
+impl MarginSource<Isometry3<f64>> for TranslationLimit {
+    fn values(&self, pose: &Isometry3<f64>) -> DVector<f64> {
+        DVector::from_element(1, self.0 - pose.translation.x)
+    }
+}
+
+#[test]
+fn platform_tracking_distinguishes_declared_limits_from_mechanical_reach() {
+    let platform = platform();
+    let origin = platform.zero;
+    let goal = Translation3::new(0.002, 0.0, 0.0) * origin;
+    let limit = TranslationLimit(origin.translation.x + 0.0004);
+    let options = Options {
+        max_slide: 0.0006,
+        ..Options::default()
+    };
+    let mut previous = origin;
+    let mut stall = Stall::default();
+    let blocked = (0..8).find_map(|_| {
+        let problem = PlatformProblem::new(&platform, &goal, &previous).with_margins(&limit);
+        let answer = track_problem(&problem, problem.start(), &options, &mut stall).unwrap();
+        assert!(problem.is_valid(&answer.variables));
+        assert!(problem.motors(&answer.variables).is_some());
+        assert!(answer.variables[0].abs() <= options.max_slide);
+        let pose = problem.pose(&answer.variables);
+        if answer.status == TrackStatus::Blocked {
+            let alternate = answer.alternate.unwrap();
+            assert!(!alternate.within_limits);
+            assert!(problem.motors(&alternate.variables).is_some());
+            assert!(problem.converged(&alternate.variables));
+            Some(pose)
+        } else {
+            previous = pose;
+            None
+        }
+    });
+    let blocked = blocked.expect("mechanically reachable target is blocked by its declaration");
+    assert!((blocked.translation.x - limit.0).abs() < 1e-7);
+
+    let moved_goal = Translation3::new(0.0025, 0.0, 0.0) * origin;
+    let problem = PlatformProblem::new(&platform, &moved_goal, &blocked).with_margins(&limit);
+    let answer = track_problem(&problem, problem.start(), &options, &mut stall).unwrap();
+    assert_eq!(answer.status, TrackStatus::Blocked);
+    assert!(problem.converged(&answer.alternate.unwrap().variables));
+
+    let mut previous = origin;
+    let mut stall = Stall::default();
+    for _ in 0..8 {
+        let problem = PlatformProblem::new(&platform, &goal, &previous);
+        let answer = track_problem(&problem, problem.start(), &options, &mut stall).unwrap();
+        assert!(answer.variables[0].abs() <= options.max_slide);
+        assert!(problem.motors(&answer.variables).is_some());
+        previous = problem.pose(&answer.variables);
+        if answer.status == TrackStatus::OnTarget {
+            assert!(previous.translation.x > limit.0);
+            return;
+        }
+    }
+    panic!("mechanically reachable target should track with no enforced declaration");
+}
+
+#[test]
+fn platform_tracking_caps_translation_and_rotation_by_norm() {
+    let platform = platform();
+    let origin = platform.zero;
+    let mut goal = Translation3::new(0.002, 0.002, 0.002) * origin;
+    goal.rotation = UnitQuaternion::from_scaled_axis(Vector3::repeat(0.1)) * origin.rotation;
+    let problem = PlatformProblem::new(&platform, &goal, &origin);
+    let options = Options {
+        max_slide: 0.001,
+        max_step: 0.05,
+        ..Options::default()
+    };
+    let check = |variables: &[f64]| {
+        let pose = problem.pose(variables);
+        let distance = (pose.translation.vector - origin.translation.vector).norm();
+        let angle = pose.rotation.angle_to(&origin.rotation);
+        assert!(distance <= options.max_slide + 1e-12, "{distance}");
+        assert!(angle <= options.max_step + 1e-12, "{angle}");
+        assert!(distance > options.max_slide * 0.5, "{distance}");
+        assert!(angle > options.max_step * 0.5, "{angle}");
+    };
+
+    let tracked =
+        track_problem(&problem, problem.start(), &options, &mut Stall::default()).unwrap();
+    assert_eq!(tracked.status, TrackStatus::Lagging);
+    check(&tracked.variables);
+}
+
+#[test]
+fn platform_tracking_linearizes_in_its_current_pose_chart() {
+    let platform = platform();
+    let mut origin = platform.zero;
+    origin.rotation *= UnitQuaternion::from_euler_angles(0.1, -0.07, 0.05);
+    let mut goal = Translation3::new(0.003, -0.001, 0.002) * origin;
+    goal.rotation *= UnitQuaternion::from_euler_angles(-0.2, 0.3, 0.1);
+    let problem = PlatformProblem::new(&platform, &goal, &origin);
+    assert_eq!(problem.pose(problem.start()), origin);
+
+    let x = [0.001, 0.002, -0.001, -0.04, 0.05, 0.06];
+    let restored = problem.coordinates(&problem.pose(&x));
+    for (a, b) in x.iter().zip(restored) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    let (residual, jacobian) = problem.linearize(&x);
+    assert_eq!(residual, problem.residual(&x));
+    let h = 1e-6;
+    for c in 0..x.len() {
+        let mut ahead = x;
+        let mut behind = x;
+        ahead[c] += h;
+        behind[c] -= h;
+        let difference = (problem.residual(&ahead) - problem.residual(&behind)) / (2.0 * h);
+        assert!((difference - jacobian.column(c)).amax() < 1e-8);
     }
 }
 
