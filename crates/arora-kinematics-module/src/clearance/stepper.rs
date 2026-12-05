@@ -1,6 +1,8 @@
 //! A bounded joint-space move through prepared link geometry.
 
-use super::{placed_contact, placed_plane, pose, Clearance, LinkTransforms, PairClearance};
+use super::{
+    placed_contact, placed_plane, placed_support, pose, Clearance, LinkTransforms, PairClearance,
+};
 use crate::{
     chain::{fixed_isometry, Chain, Dof, JointKind, Step},
     kinematics::joint_motion,
@@ -341,6 +343,7 @@ impl ClearanceStepper {
                 // Use the same signed contact as the clearance reporter.
                 let c =
                     placed_contact(a, &fa, b, &fb).context("indeterminate clearance contact")?;
+                ensure!(c.dist.is_finite(), "non-finite signed clearance");
                 let ta = pose(&fa) * a.shape_from_geometry;
                 let tb = pose(&fb) * b.shape_from_geometry;
                 let vector = |p: super::ParryVector| Vector3::new(p.x, p.y, p.z);
@@ -395,6 +398,48 @@ impl ClearanceStepper {
             }
         }
         gradient
+    }
+
+    /// In their common frame, two links whose relative orientation is
+    /// constant and whose only changing joints translate move linearly.
+    /// A separating plane that holds at both ends then holds throughout.
+    fn translated_apart(&self, i: usize, from: &At, to: &At) -> Result<bool> {
+        let row = &self.rows[i];
+        let Some(w) = from.witnesses[i] else {
+            return Ok(false);
+        };
+        for link in row.links {
+            for &n in &self.links[link].path[row.common..] {
+                if let Motion::Joint {
+                    kind: JointKind::Revolute,
+                    dof,
+                    gain,
+                    ..
+                } = self.nodes[n].motion
+                {
+                    if gain != 0.0 && from.q[dof] != to.q[dof] {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let pair = &self.clearance.pairs()[i];
+        let common = self.links[row.links[0]].path[..row.common]
+            .last()
+            .copied()
+            .unwrap_or(0);
+        let normal = from.frames[common].rotation.inverse() * w.normal;
+        for state in [from, to] {
+            let n = state.frames[common].rotation * normal;
+            for (a, fa, b, fb) in self.clearance.placed_pairs(pair, &state.transforms)? {
+                let a = placed_support(&a.shape, &fa, -n);
+                let b = placed_support(&b.shape, &fb, n);
+                if n.dot(&(a - b)) < pair.gap * n.norm() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Advance from `start` toward `target`, in full model joint order.
@@ -527,7 +572,7 @@ impl ClearanceStepper {
                             fraction = 0.0;
                             break;
                         }
-                        if slope < 0.0 {
+                        if slope < -1e-14 {
                             fraction = fraction.min((room - self.standoff).max(0.0) / -slope);
                         }
                     }
@@ -568,17 +613,26 @@ impl ClearanceStepper {
                 let mut next = self.pose(&candidate, lower)?;
                 self.refresh(&mut next)?;
                 iterations += 1;
-                let accepted = (0..self.rows.len()).all(|i| {
-                    if travel[i] == 0.0 {
-                        return true;
+                let mut accepted = true;
+                for (i, distance) in travel.iter().copied().enumerate() {
+                    if distance == 0.0 {
+                        continue;
                     }
-                    if at.lower[i] < 0.0 {
-                        return next.lower[i] >= at.lower[i];
+                    let valid = if at.lower[i] < 0.0 {
+                        next.lower[i] >= at.lower[i]
+                    } else {
+                        // Either endpoint bounds the full segment. At exact
+                        // contact a separating plane can prove a translation
+                        // whose length exceeds both endpoint clearances.
+                        next.lower[i] >= 0.0
+                            && (at.lower[i].max(next.lower[i]) >= distance
+                                || self.translated_apart(i, &at, &next)?)
+                    };
+                    if !valid {
+                        accepted = false;
+                        break;
                     }
-                    // Either endpoint's lower bound less point travel proves
-                    // the entire piece, including a retreat from contact.
-                    at.lower[i].max(next.lower[i]) >= travel[i] && next.lower[i] >= 0.0
-                });
+                }
                 if !accepted {
                     blocked = true;
                     uncertified = true;
@@ -631,3 +685,6 @@ impl ClearanceStepper {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests;

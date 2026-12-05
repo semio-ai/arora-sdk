@@ -175,14 +175,26 @@ stops at the end of the last accepted piece. One stretch is not bounded: a
 row resting on its limit whose value rises at the first thousandth of the
 move is excused from its bound over that thousandth, and the result is
 flagged `sampled_departure`; the rest of the move is bounded. A move along
-a flat limit gains nothing and is held. Rows with no bound function are held
-under keep within limits and reported with `uncertified_sweep` under report
-only. A start that already breaks a declared margin is returned held with
+a flat limit gains nothing and is held. A mechanism row without a bound
+holds a move in either mode. An unbounded declared row holds a move under
+keep within limits and is flagged under report only. A start that already breaks a declared margin is returned held with
 `start_outside_limits`. With `TransitionConstraints::declared_signed`,
 margins that stay signed where broken, such as
 `clearance::Clearance::signed_margins`, and a lower bound on those signed
 values, it may leave as long as the bound shows the broken margin stays at
 or above its starting value.
+
+For serial links, prepare a `clearance::ClearanceStepper` from the
+clearance, one common-root chain per shape link, and the full joint order.
+Its `step` takes the current and requested joint vectors and a movable-joint
+mask. Retain the stepper between calls so distant pairs reuse their margin
+bounds. Active rows use witness-point Jacobians to project the request at a
+working standoff (2 mm by default). The delivered straight joint segment is
+checked in at most 16 substeps; a new call can continue a lagging move.
+Overlapping starts use signed contact depths and may move when the start
+gradient and the measured endpoint allow recovery. Joint boxes apply in
+both limit modes. In report-only mode the returned violations include the
+observed endpoints and `uncertified_sweep` flags any unresolved interval.
 
 ## Validation and external models
 
