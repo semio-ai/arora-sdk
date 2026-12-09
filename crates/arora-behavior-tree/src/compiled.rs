@@ -197,6 +197,9 @@ struct Leaf {
     ret: Option<(CellRef, bool)>,
     /// The `activated: bool` parameter the node leaves unbound.
     activated: Option<Uuid>,
+    /// The function computed in place, for a leaf whose arguments all read
+    /// cells and whose return is bound.
+    inline: Option<Inline>,
 }
 
 /// What a node does when it ticks.
@@ -315,6 +318,7 @@ impl CompiledTree {
                 tree: &tree,
                 node: &node,
                 map: &mut map,
+                inlining,
             }
             .compile(functions)?;
             if let Some((cell, seed)) = reset {
@@ -715,6 +719,34 @@ impl CompiledTree {
         first: bool,
         caller: &mut dyn CallBridge,
     ) -> Result<Status, BehaviorTreeError> {
+        // Inlined: its answer computed from the cells in place and written
+        // to its bound return, as the call's would be, when the function
+        // answers these values.
+        if let (Some(inline), Some((ret, optional))) = (&leaf.inline, &leaf.ret) {
+            let answer = {
+                let mut owned: [Option<Value>; INLINED_ARGUMENTS] = Default::default();
+                for (argument, owned) in leaf.arguments.iter().zip(owned.iter_mut()) {
+                    if let Arg::Cell(CellRef::Stored(slot)) = &argument.source {
+                        *owned = slot.get();
+                    }
+                }
+                let mut lent: [Option<&Value>; INLINED_ARGUMENTS] = [None; INLINED_ARGUMENTS];
+                for ((argument, owned), lent) in
+                    leaf.arguments.iter().zip(owned.iter()).zip(lent.iter_mut())
+                {
+                    let value = match &argument.source {
+                        Arg::Cell(CellRef::Local(at)) => self.cells.locals[*at as usize].as_ref(),
+                        _ => owned.as_ref(),
+                    };
+                    *lent = Some(value.unwrap_or(&Value::Unit));
+                }
+                inline(&lent[..leaf.arguments.len()])
+            };
+            if let Some(answer) = answer {
+                self.cells.write_back(ret, answer, *optional);
+                return Ok(Status::Success);
+            }
+        }
         let mut args: Vec<(Uuid, Value)> = Vec::with_capacity(leaf.arguments.len() + 1);
         for argument in &leaf.arguments {
             let value = match &argument.source {
@@ -780,6 +812,7 @@ struct Compiler<'a> {
     tree: &'a BehaviorTree,
     node: &'a Node,
     map: &'a mut CellMap,
+    inlining: Option<&'a Inlining>,
 }
 
 impl Compiler<'_> {
@@ -983,13 +1016,34 @@ impl Compiler<'_> {
                             optional,
                         });
                     }
+                    let activated = activated_parameter(node, signature);
+                    // Inlined: a leaf whose return is bound, whose arguments
+                    // all read cells, none of them optional, and that is not
+                    // told its activation.
+                    let inline = self.inlining.and_then(|inlining| {
+                        if ret.is_none()
+                            || activated.is_some()
+                            || arguments.len() > INLINED_ARGUMENTS
+                            || arguments.iter().any(|argument| {
+                                argument.optional || !matches!(argument.source, Arg::Cell(_))
+                            })
+                        {
+                            return None;
+                        }
+                        let parameters: Vec<Uuid> = arguments
+                            .iter()
+                            .map(|argument| argument.parameter)
+                            .collect();
+                        inlining(function, &parameters)
+                    });
                     Op::Leaf(Box::new(Leaf {
                         module: module_function.module_id,
                         function,
                         arguments,
                         written,
                         ret,
-                        activated: activated_parameter(node, signature),
+                        activated,
+                        inline,
                     }))
                 }
             },

@@ -369,6 +369,12 @@ const MIXED: &str = r#"parallel
       boom(x: {in/c})
       is_true(value: lessthan(lhs: @h._ret, rhs: 0.3f64))
   sequence
+    {.sum} = add(operand_0: {in/a}, operand_1: {in/b})
+    {out/scaled} = multiply(operand_0: {.sum}, operand_1: 2.0f32)
+    {.far} = greaterthan(lhs: {out/scaled}, rhs: 1.5f32)
+    is_true(value: {.far})
+    {out/pick} = if(cond: {.far}, then: {in/a}, else: {in/c})
+  sequence
     set_string(variable: {.said}, value: {in/name})
     equal(a: {.said}, b: "hi")
     set_string(variable: {out/heard}, value: {.said})
@@ -423,7 +429,7 @@ fn robot_like(branches: usize) -> String {
     let mut text = String::from("parallel\n  fallback\n");
     for b in 0..branches {
         text.push_str(&format!(
-            "    sequence\n      is_true(value: greaterthan(lhs: subtract(lhs: multiply(operand_0: {{in/a}}, operand_1: {b}.5f64), rhs: @g{b}._ret), rhs: 0.5f32))\n      is_true(value: lessthan(lhs: add(operand_0: {{in/b}}, operand_1: 0.25f64), rhs: 0.75f32))\n      work(need: 3f64, done: {{.n{b}}})\n"
+            "    sequence\n      {{.d{b}}} = subtract(lhs: {{in/a}}, rhs: {{in/c}})\n      {{.e{b}}} = multiply(operand_0: {{.d{b}}}, operand_1: 0.{b}f32)\n      {{.f{b}}} = lessthan(lhs: {{.e{b}}}, rhs: 0.9f32)\n      is_true(value: {{.f{b}}})\n      is_true(value: greaterthan(lhs: subtract(lhs: multiply(operand_0: {{in/a}}, operand_1: {b}.5f64), rhs: @g{b}._ret), rhs: 0.5f32))\n      is_true(value: lessthan(lhs: add(operand_0: {{in/b}}, operand_1: 0.25f64), rhs: 0.75f32))\n      work(need: 3f64, done: {{.n{b}}})\n"
         ));
     }
     text.push_str("    running\n");
