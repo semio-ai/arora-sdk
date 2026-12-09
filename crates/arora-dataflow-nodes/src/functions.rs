@@ -1228,6 +1228,10 @@ pub struct DataflowNodes {
     /// decode to. Boxed, as a site is large and the map grows with the
     /// graph.
     sites: HashMap<String, Box<Site>>,
+    /// The call sites of calls naming no graph node (a behaviour tree's expressions), by function: each function's
+    /// own, so calls of different functions do not decode their statics again (nao-rl perf 2026-12-09: one shared
+    /// site was prepared again on every call)
+    anonymous_sites: HashMap<(Uuid, usize), Box<Site>>,
     /// The runtime a call evaluates its node in, kept between calls.
     scratch: Context,
     /// The buffer a call collects its inputs in, kept between calls.
@@ -1317,12 +1321,14 @@ impl DataflowNodes {
         call: Call,
         inner: &mut dyn CallBridge,
     ) -> Result<CallResult, CallError> {
-        let args: Vec<(Uuid, &Value)> = call
+        // owned: the inputs are moved into the call site, not copied (perf)
+        let mut args: Vec<(Uuid, std::borrow::Cow<'_, Value>)> = call
             .args
-            .iter()
-            .map(|field| (field.id, &*field.value))
+            .into_iter()
+            .map(|field| (field.id, std::borrow::Cow::Owned(*field.value)))
             .collect();
-        self.call_borrowed(call.id, &args, inner)
+        self.evaluate(call.id, &mut args, inner)
+            .map_err(|message| CallError::Generic { message })
     }
 
     /// Answer a call of `function`, one of this module's functions, with
@@ -1333,20 +1339,28 @@ impl DataflowNodes {
         args: &[(Uuid, &Value)],
         inner: &mut dyn CallBridge,
     ) -> Result<CallResult, CallError> {
-        self.evaluate(function, args, inner)
+        let mut args: Vec<(Uuid, std::borrow::Cow<'_, Value>)> = args
+            .iter()
+            .map(|(id, value)| (*id, std::borrow::Cow::Borrowed(*value)))
+            .collect();
+        self.evaluate(function, &mut args, inner)
             .map_err(|message| CallError::Generic { message })
     }
 
+    /// A call of `function` on `args`: an input is moved out of its argument when the argument is owned, copied when
+    /// it is borrowed.
     fn evaluate(
         &mut self,
         function: Uuid,
-        args: &[(Uuid, &Value)],
+        args: &mut [(Uuid, std::borrow::Cow<'_, Value>)],
         inner: &mut dyn CallBridge,
     ) -> Result<CallResult, String> {
         let kind = if function == external_function() {
             Kind::ExternalFunction
         } else if function == select_function() {
-            return select(args);
+            let view: Vec<(Uuid, &Value)> =
+                args.iter().map(|(id, value)| (*id, &**value)).collect();
+            return select(&view);
         } else {
             kind_of(function)
                 .cloned()
@@ -1354,25 +1368,42 @@ impl DataflowNodes {
         };
         let roles = roles();
         let ports_table = input_ports();
-        let mut args = args.iter();
-
         // The call site: the graph node, named by the first argument. Its
         // static arguments (the node's parameters, ports and declared
         // shapes) are decoded once, and again only when one changes.
-        let first = args.next();
-        let node: &str = match first.map(|(id, value)| (roles.get(id), value)) {
+        let node_owned: Option<String>;
+        let node: &str = match args.first().map(|(id, value)| (roles.get(id), value)) {
             Some((Some(Role::Node), value)) => {
-                present_ref(value).and_then(as_string).unwrap_or_default()
+                node_owned = present_ref(value).and_then(as_string).map(str::to_string);
+                node_owned.as_deref().unwrap_or_default()
             }
             _ => "",
         };
-        let mut pending = first.filter(|(id, _)| !matches!(roles.get(id), Some(Role::Node)));
-        let site = match self.sites.get_mut(node) {
-            Some(site) => site,
-            None => self
-                .sites
-                .entry(node.to_string())
-                .or_insert_with(|| Box::new(Site::new(node))),
+        // a tree's scalar arithmetic, logic and comparisons: answered at once, without the call site's layouts
+        if node.is_empty() {
+            if let Some(ret) =
+                fast::scalar(&kind, args.iter().map(|(id, value)| (*id, &**value)), roles)
+            {
+                return Ok(CallResult {
+                    ret,
+                    mutated: Vec::new(),
+                });
+            }
+        }
+        let site = if node.is_empty() {
+            // by function and number of arguments: calls of one function with different ports (an `add` of two
+            // operands, one of three) keep their own input layouts
+            self.anonymous_sites
+                .entry((function, args.len()))
+                .or_insert_with(|| Box::new(Site::new(node)))
+        } else {
+            match self.sites.get_mut(node) {
+                Some(site) => site,
+                None => self
+                    .sites
+                    .entry(node.to_string())
+                    .or_insert_with(|| Box::new(Site::new(node))),
+            }
         };
         let mut inputs = std::mem::take(&mut self.inputs);
         inputs.clear();
@@ -1381,7 +1412,9 @@ impl DataflowNodes {
         let mut statics = 0;
         let mut changed = site.function != function;
         let mut port_set: PortSet = [0; PORT_SET_BITS / 64];
-        while let Some(&(id, value)) = pending.take().or_else(|| args.next()) {
+        for (id, argument) in args.iter_mut() {
+            let id = *id;
+            let value: &Value = argument;
             let Some(role) = roles.get(&id) else {
                 return Err(format!("{} has no parameter {id}", kind_name(&kind)));
             };
@@ -1402,17 +1435,24 @@ impl DataflowNodes {
                 Role::Node | Role::Selector => continue,
                 _ => {}
             }
-            let Some(value) = present_ref(value) else {
+            if present_ref(value).is_none() {
                 continue;
-            };
+            }
             match role {
                 Role::Input(at) => {
                     port_set[at / 64] |= 1 << (at % 64);
-                    inputs.push((*at, value.clone()));
+                    let taken = std::mem::replace(argument, std::borrow::Cow::Owned(Value::Unit));
+                    inputs.push((
+                        *at,
+                        present(taken.into_owned()).expect("present, checked above"),
+                    ));
                 }
-                Role::State => state = Some(value.clone()),
-                Role::Time => t = seconds(value),
-                Role::Dt => dt = seconds(value),
+                Role::State => {
+                    let taken = std::mem::replace(argument, std::borrow::Cow::Owned(Value::Unit));
+                    state = present(taken.into_owned());
+                }
+                Role::Time => t = seconds(present_ref(argument).expect("present")),
+                Role::Dt => dt = seconds(present_ref(argument).expect("present")),
                 _ => {}
             }
         }
@@ -1631,6 +1671,231 @@ impl Site {
     }
 }
 
+/// The scalar nodes of a behaviour tree's expressions (nao-rl perf 2026-12-09: a tree's expression is a call per
+/// node, and the call site's layouts cost ten times its arithmetic). Each answer is the general evaluation's for the
+/// same arguments, to the bit: the same `f32` operations in the same order, on the same conversions
+/// (`numeric::as_float`, `numeric::as_bool`, a scalar number read as `value_layout`'s `number` reads it). Anything
+/// else (a vector operand, a static parameter, state, time, an absent input) takes the general path.
+mod fast {
+    use super::{input_ports, present_ref, Kind, Role};
+    use crate::eval::numeric::{as_bool, as_float};
+    use crate::eval::variadic::parse_variadic_key;
+    use arora_types::value::Value;
+    use std::sync::OnceLock;
+    use uuid::Uuid;
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Port {
+        Operand(usize),
+        Lhs,
+        Rhs,
+        In,
+        Cond,
+        Then,
+        Else,
+        V,
+        Index,
+        Other,
+    }
+
+    fn ports() -> &'static [Port] {
+        static PORTS: OnceLock<Vec<Port>> = OnceLock::new();
+        PORTS.get_or_init(|| {
+            input_ports()
+                .iter()
+                .map(|name| match name.as_str() {
+                    "lhs" => Port::Lhs,
+                    "rhs" => Port::Rhs,
+                    "in" => Port::In,
+                    "cond" => Port::Cond,
+                    "then" => Port::Then,
+                    "else" => Port::Else,
+                    "v" => Port::V,
+                    "index" => Port::Index,
+                    name => match parse_variadic_key(name) {
+                        ("operand", Some(i)) => Port::Operand(i),
+                        _ => Port::Other,
+                    },
+                })
+                .collect()
+        })
+    }
+
+    /// A named port's place among the named ports.
+    fn slot(port: Port) -> usize {
+        match port {
+            Port::Lhs => 0,
+            Port::Rhs => 1,
+            Port::In => 2,
+            Port::Cond => 3,
+            Port::Then => 4,
+            Port::Else => 5,
+            Port::V => 6,
+            Port::Index => 7,
+            Port::Operand(_) | Port::Other => 8,
+        }
+    }
+
+    /// A scalar number, as `value_layout::number` reads one.
+    fn number(value: &Value) -> Option<f32> {
+        Some(match value {
+            Value::F32(x) => *x,
+            Value::F64(x) => *x as f32,
+            Value::U8(x) => *x as f32,
+            Value::U16(x) => *x as f32,
+            Value::U32(x) => *x as f32,
+            Value::U64(x) => *x as f32,
+            Value::I8(x) => *x as f32,
+            Value::I16(x) => *x as f32,
+            Value::I32(x) => *x as f32,
+            Value::I64(x) => *x as f32,
+            _ => return None,
+        })
+    }
+
+    /// Whether [`scalar`] answers a node of `kind` (for some arguments).
+    pub(super) fn is_scalar(kind: &Kind) -> bool {
+        matches!(
+            kind,
+            Kind::Add
+                | Kind::Multiply
+                | Kind::Subtract
+                | Kind::Divide
+                | Kind::Min
+                | Kind::Max
+                | Kind::Abs
+                | Kind::Sqrt
+                | Kind::And
+                | Kind::Or
+                | Kind::Not
+                | Kind::GreaterThan
+                | Kind::LessThan
+                | Kind::If
+                | Kind::VectorIndex
+        )
+    }
+
+    /// The answer of a scalar node of `kind` to `args`, or `None` for the general path.
+    pub(super) fn scalar<'v>(
+        kind: &Kind,
+        args: impl ExactSizeIterator<Item = (Uuid, &'v Value)>,
+        roles: &hashbrown::HashMap<Uuid, Role>,
+    ) -> Option<Value> {
+        let count = args.len();
+        if !is_scalar(kind) {
+            return None;
+        }
+        let ports = ports();
+        // the operands by index, the named ports
+        let mut operands: [(usize, Option<&Value>); 8] = [(0, None); 8];
+        let mut n = 0;
+        let mut named: [Option<&Value>; 9] = [None; 9];
+        for (id, value) in args {
+            let at = match roles.get(&id)? {
+                Role::Input(at) => *at,
+                Role::Node => continue,
+                _ => return None,
+            };
+            let value = present_ref(value)?;
+            match ports[at] {
+                Port::Operand(i) => {
+                    if n == operands.len() {
+                        return None;
+                    }
+                    operands[n] = (i, Some(value));
+                    n += 1;
+                }
+                Port::Other => return None,
+                port => named[slot(port)] = Some(value),
+            }
+        }
+        let operands = &mut operands[..n];
+        operands.sort_by_key(|(i, _)| *i);
+        compute(kind, operands, &named, count)
+    }
+
+    /// The answer of a node of `kind` (one [`scalar`] answers) to its operands in index order and its named ports;
+    /// `count`: the call's number of arguments.
+    fn compute(
+        kind: &Kind,
+        operands: &[(usize, Option<&Value>)],
+        named: &[Option<&Value>; 9],
+        count: usize,
+    ) -> Option<Value> {
+        let get = |port: Port| named[slot(port)];
+        let fold = |op: fn(f32, f32) -> f32, empty: f32| -> Option<Value> {
+            match operands.len() {
+                0 => Some(Value::F32(empty)),
+                1 => operands[0].1.cloned(),
+                _ => {
+                    let mut acc = number(operands[0].1?)?;
+                    for &(_, v) in &operands[1..] {
+                        acc = op(acc, number(v?)?);
+                    }
+                    Some(Value::F32(acc))
+                }
+            }
+        };
+        let binary = |op: fn(f32, f32) -> f32| -> Option<Value> {
+            Some(Value::F32(op(
+                number(get(Port::Lhs)?)?,
+                number(get(Port::Rhs)?)?,
+            )))
+        };
+        match kind {
+            Kind::Add if operands.len() == count => fold(|x, y| x + y, 0.0),
+            Kind::Multiply if operands.len() == count => fold(|x, y| x * y, 1.0),
+            Kind::Min if operands.len() == count => fold(f32::min, f32::NAN),
+            Kind::Max if operands.len() == count => fold(f32::max, f32::NAN),
+            Kind::Subtract => binary(|x, y| x - y),
+            Kind::Divide => binary(|x, y| {
+                if y.abs() <= f32::EPSILON {
+                    f32::NAN
+                } else {
+                    x / y
+                }
+            }),
+            Kind::Abs => Some(Value::F32(number(get(Port::In)?)?.abs())),
+            Kind::Sqrt => Some(Value::F32(number(get(Port::In)?)?.sqrt())),
+            Kind::And => Some(Value::Boolean(
+                as_bool(get(Port::Lhs)?) && as_bool(get(Port::Rhs)?),
+            )),
+            Kind::Or => Some(Value::Boolean(
+                as_bool(get(Port::Lhs)?) || as_bool(get(Port::Rhs)?),
+            )),
+            Kind::Not => Some(Value::Boolean(!as_bool(get(Port::In)?))),
+            Kind::GreaterThan => Some(Value::Boolean(
+                as_float(get(Port::Lhs)?) > as_float(get(Port::Rhs)?),
+            )),
+            Kind::LessThan => Some(Value::Boolean(
+                as_float(get(Port::Lhs)?) < as_float(get(Port::Rhs)?),
+            )),
+            Kind::If => {
+                let branch = if as_bool(get(Port::Cond)?) {
+                    get(Port::Then)?
+                } else {
+                    get(Port::Else)?
+                };
+                Some(branch.clone())
+            }
+            Kind::VectorIndex => {
+                let index = as_float(get(Port::Index)?);
+                let data: &[f32] = match get(Port::V)? {
+                    Value::ArrayF32(xs) => xs,
+                    _ => return None,
+                };
+                let i = index.floor() as isize;
+                Some(Value::F32(if i >= 0 && i < data.len() as isize {
+                    data[i as usize]
+                } else {
+                    f32::NAN
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The variadic output groups a node of `kind` with the output ports
 /// `ports` has, each with its range of slots: where its evaluation writes
 /// them.
@@ -1824,6 +2089,136 @@ impl CallBridge for Bridge<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scalar fast path answers a tree's call (no node name) exactly as
+    /// the general evaluation answers the same call under a node name, to the
+    /// bit: every kind it serves, on random arguments (`f32` with NaN,
+    /// infinities, signed zeros and subnormals; `f64`, `i32`, booleans,
+    /// arrays, optionals, absent operands), compared by their debug text and
+    /// the bits of an `f32` answer. Ported from nao-rl's check of the same.
+    #[test]
+    fn the_scalar_fast_path_answers_as_the_general_evaluation() {
+        struct NoModules;
+        impl CallBridge for NoModules {
+            fn arora_call(&mut self, _: Call) -> Result<CallResult, CallError> {
+                Err(CallError::Generic {
+                    message: "none".into(),
+                })
+            }
+            fn arora_register_callable(&mut self, _: std::rc::Rc<dyn Callable>) -> CallableId {
+                CallableId { id: u64::MAX }
+            }
+            fn arora_unregister_callable(&mut self, _: &CallableId) {}
+            fn arora_call_indirect(&mut self, _: &CallableId) -> Result<Value, CallError> {
+                Err(CallError::Generic {
+                    message: "none".into(),
+                })
+            }
+        }
+        /// xorshift
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+            fn f32(&mut self) -> f32 {
+                match self.below(12) {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    3 => 0.0,
+                    4 => -0.0,
+                    5 => f32::from_bits(self.below(0x007f_ffff) as u32 + 1),
+                    6 => f32::EPSILON * (self.below(3) as f32 - 1.0),
+                    7 => (self.below(9) as f32) - 4.0,
+                    _ => f32::from_bits(self.next() as u32),
+                }
+            }
+            fn value(&mut self) -> Option<Value> {
+                Some(match self.below(14) {
+                    0 => return None,
+                    1 => Value::F64(self.f32() as f64 * 1.000_000_1),
+                    2 => Value::I32(self.below(11) as i32 - 5),
+                    3 => Value::Boolean(self.below(2) == 1),
+                    4 => Value::ArrayF32((0..self.below(5)).map(|_| self.f32()).collect()),
+                    5 => Value::Option(Some(Box::new(Value::F32(self.f32())))),
+                    6 => Value::Option(None),
+                    7 => Value::Unit,
+                    _ => Value::F32(self.f32()),
+                })
+            }
+        }
+        fn text(result: &Result<CallResult, CallError>) -> String {
+            match result {
+                Ok(result) => {
+                    let bits = match &result.ret {
+                        Value::F32(x) => format!(" bits {:08x}", x.to_bits()),
+                        _ => String::new(),
+                    };
+                    format!("{:?}{bits} {:?}", result.ret, result.mutated)
+                }
+                Err(e) => format!("error {e}"),
+            }
+        }
+        let kinds: [(Kind, &[&str]); 15] = [
+            (Kind::Add, &["operand_0", "operand_1", "operand_2"]),
+            (Kind::Multiply, &["operand_0", "operand_1", "operand_2"]),
+            (Kind::Min, &["operand_0", "operand_1", "operand_2"]),
+            (Kind::Max, &["operand_0", "operand_1", "operand_2"]),
+            (Kind::Subtract, &["lhs", "rhs"]),
+            (Kind::Divide, &["lhs", "rhs"]),
+            (Kind::Abs, &["in"]),
+            (Kind::Sqrt, &["in"]),
+            (Kind::And, &["lhs", "rhs"]),
+            (Kind::Or, &["lhs", "rhs"]),
+            (Kind::Not, &["in"]),
+            (Kind::GreaterThan, &["lhs", "rhs"]),
+            (Kind::LessThan, &["lhs", "rhs"]),
+            (Kind::If, &["cond", "then", "else"]),
+            (Kind::VectorIndex, &["v", "index"]),
+        ];
+        let mut nodes = DataflowNodes::new();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut differences = Vec::new();
+        for (kind, ports) in &kinds {
+            let function = function_id(kind);
+            for case in 0..2000 {
+                let count = if ports[0].starts_with("operand") {
+                    1 + rng.below(ports.len() as u64) as usize
+                } else {
+                    ports.len()
+                };
+                let args: Vec<(Uuid, Value)> = ports[..count]
+                    .iter()
+                    .filter_map(|port| Some((input_param(port), rng.value()?)))
+                    .collect();
+                let fast: Vec<(Uuid, &Value)> = args.iter().map(|(id, v)| (*id, v)).collect();
+                let site = Value::String(format!("check{case}"));
+                let mut general: Vec<(Uuid, &Value)> = vec![(node_param(), &site)];
+                general.extend(fast.iter().copied());
+                let a = text(&nodes.call_borrowed(function, &fast, &mut NoModules));
+                let b = text(&nodes.call_borrowed(function, &general, &mut NoModules));
+                if a != b {
+                    differences.push(format!("{kind:?} {args:?}\n  fast {a}\n  general {b}"));
+                }
+                if case % 500 == 499 {
+                    nodes.retain_sites(|_| false);
+                }
+            }
+        }
+        assert!(
+            differences.is_empty(),
+            "{} differences, the first: {}",
+            differences.len(),
+            differences.iter().take(5).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
 
     /// Each node kind's function is described under the module it belongs
     /// to, as are `select` and `external` under [`DATAFLOW`], and the three
