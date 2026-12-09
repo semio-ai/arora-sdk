@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "recordedBy": "hand",
+  "cases": [
+    {
+      "level": "static",
+      "name": "chains",
+      "outputs": {
+        "exact": {
+          "chains": []
+        }
+      }
+    }
+  ]
+}

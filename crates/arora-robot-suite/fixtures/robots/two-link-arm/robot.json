@@ -1,0 +1,8 @@
+{
+  "format": 1,
+  "name": "Two-link arm",
+  "family": "two-link-arm",
+  "layers": [
+    "rig"
+  ]
+}

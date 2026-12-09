@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "recordedBy": "hand",
+  "cases": [
+    {
+      "level": "static",
+      "name": "chains",
+      "outputs": {
+        "exact": {
+          "chains": [
+            "finger"
+          ],
+          "chains/finger/kind": "serial",
+          "chains/finger/joints": [
+            "wrist",
+            "grip"
+          ]
+        },
+        "closed-form": {
+          "chains/finger/joints/wrist/min": null,
+          "chains/finger/joints/wrist/max": null,
+          "chains/finger/joints/wrist/default": 0.7,
+          "chains/finger/joints/grip/min": 0,
+          "chains/finger/joints/grip/max": 1.2,
+          "chains/finger/joints/grip/default": 0.5
+        }
+      }
+    }
+  ]
+}
