@@ -193,6 +193,7 @@ dependencies = [
  "env_logger",
  "futures",
  "gloo-timers",
+ "hashbrown 0.17.1",
  "libc",
  "log",
  "ratatui",
