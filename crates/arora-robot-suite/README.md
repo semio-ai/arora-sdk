@@ -33,8 +33,9 @@ robots/
     cases.json
 ```
 
-A robot's folder name is its id. Every JSON file states the format it is
-written in, `"format": 1`, and the harness refuses any other.
+A robot's folder name is its id; hidden entries of `robots/`, such as a
+`.gitkeep`, are skipped. Every JSON file states the format it is written in,
+`"format": 1`, and the harness refuses any other.
 
 ### `robot.json`
 
