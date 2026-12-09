@@ -791,22 +791,46 @@ fn tick_behavior(
 /// [`StateChange`]. Changes are drained in order, so later ones win: a set
 /// overrides an earlier unset of the same key (and vice versa).
 fn flush(changes: &Subscription) -> StateChange {
-    let mut merged = StateChange::new();
-    while let Some(change) = changes.try_recv() {
+    // The first change is the merge's start as it is, but for a key it both
+    // sets and unsets, which it unsets; the others are merged into it, its
+    // maps first sized for them all, so a step's many one-key changes hash
+    // each key once and grow no map as they come.
+    let Some(mut merged) = changes.try_recv() else {
+        return StateChange::new();
+    };
+    if !merged.unset.is_empty() && !merged.set.is_empty() {
+        let unset: Vec<Key> = merged.unset.iter().cloned().collect();
+        for key in &unset {
+            merged.set.remove(key);
+        }
+    }
+    let rest: Vec<StateChange> = std::iter::from_fn(|| changes.try_recv()).collect();
+    merged
+        .set
+        .reserve(rest.iter().map(|change| change.set.len()).sum());
+    merged
+        .unset
+        .reserve(rest.iter().map(|change| change.unset.len()).sum());
+    for change in rest {
         merge(&mut merged, change);
     }
     merged
 }
 
-/// Apply `later` over `into`, moving its values: a key `later` sets or unsets
-/// takes that state, whatever `into` held for it.
+/// Merge `later` into `into`: each key `later` sets or unsets takes that
+/// state, whatever `into` held for it. A map with nothing in it is not
+/// searched, which spares the key's hash.
 fn merge(into: &mut StateChange, later: StateChange) {
     for (key, value) in later.set {
-        into.unset.remove(&key);
+        if !into.unset.is_empty() {
+            into.unset.remove(&key);
+        }
         into.set.insert(key, value);
     }
     for key in later.unset {
-        into.set.remove(&key);
+        if !into.set.is_empty() {
+            into.set.remove(&key);
+        }
         into.unset.insert(key);
     }
 }
@@ -1190,6 +1214,49 @@ mod metronome_tests {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    /// A step's changes coalesce as they always did: in order, a later set
+    /// or unset of a key winning, and a change that both sets and unsets a
+    /// key unsetting it, whether it comes first or later.
+    #[test]
+    fn flush_coalesces_in_order() {
+        let store = SimpleDataStore::new();
+        let changes = store.subscribe();
+        let _ = changes.try_recv();
+        let both = |key: &str| {
+            let mut change = StateChange::set(key, Value::U32(1));
+            change.unset.insert(Key::from(key));
+            change
+        };
+        let send = |change: StateChange| store.write(change).expect("write");
+        // A key set then unset in one change, first.
+        send(StateChange::set("a", Value::U32(0)));
+        let _ = changes.try_recv();
+        send(both("a"));
+        send(StateChange::set("b", Value::U32(2)));
+        send(StateChange::set("c", Value::U32(3)));
+        send(StateChange {
+            set: Default::default(),
+            unset: [Key::from("b")].into(),
+        });
+        send(StateChange::set("b", Value::U32(4)));
+        send(StateChange::set("c", Value::U32(5)));
+        let merged = flush(&changes);
+        assert_eq!(merged.unset, [Key::from("a")].into());
+        assert_eq!(
+            merged.set,
+            [
+                (Key::from("b"), Some(Value::U32(4))),
+                (Key::from("c"), Some(Value::U32(5))),
+            ]
+            .into()
+        );
+        // Nothing to drain: an empty change.
+        assert!(flush(&changes).is_empty());
+        // One change alone, as it is.
+        send(StateChange::set("d", Value::U32(6)));
+        assert_eq!(flush(&changes), StateChange::set("d", Value::U32(6)));
+    }
     use arora_behavior::interpreter_module;
     use arora_behavior_tree::behavior::BehaviorTreeInterpreter;
     use arora_bridge::{BridgeResult, DeviceInfo, FakeBridge, InboundStream};

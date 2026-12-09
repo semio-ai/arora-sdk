@@ -11,6 +11,9 @@ All notable changes to `arora-simple-data-store`. The format follows
 - A write copies each changed value once, into its cell: the written change
   itself becomes the notification, and the last subscriber notified takes it
   rather than a copy. `NamespacedStore::write` moves the values it prefixes.
+- The cells are found by `hashbrown`'s foldhash rather than std's SipHash:
+  a write looks each key up, and on a 32-bit Atom SipHash was a fifth of a
+  robot's step. Nothing public changes.
 
 ## [3.2.0] - 2026-10-06
 

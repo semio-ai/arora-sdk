@@ -24,7 +24,10 @@ type Cell = Arc<RwLock<Option<Value>>>;
 
 #[derive(Default)]
 struct Inner {
-    cells: RwLock<HashMap<Key, Cell>>,
+    /// The cells, by key: hashed by `hashbrown`'s foldhash rather than std's
+    /// SipHash, as a write looks each of its keys up (a robot's step writes
+    /// hundreds). Private: nothing outside the store sees the map.
+    cells: RwLock<hashbrown::HashMap<Key, Cell>>,
     /// What each key is, for the keys something has described. Kept beside the
     /// cells rather than in them: a key is describable before it holds a value,
     /// and clearing a value says nothing about what the key is.

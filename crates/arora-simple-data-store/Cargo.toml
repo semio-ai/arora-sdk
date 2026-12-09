@@ -7,6 +7,8 @@ license = "Apache-2.0"
 
 [dependencies]
 arora-types = { path = "../arora-types", version = "3.4" }
+# The cells' map, hashed by foldhash.
+hashbrown = "0.17"
 
 [[bench]]
 name = "namespaced_fanout"

@@ -36,6 +36,10 @@ All notable changes to `arora`. The format follows
   `retry`, `inverter`, `fallback_star`, `timeout` and `is_true` are native;
   a module function may declare `activated: bool` to be told the first tick
   of each activation.
+- A step hashes each changed key less: its changes merge into the first one,
+  sized for them all, without searching a map with nothing in it, and the
+  HAL's readings likewise. On NAO's Atom std's SipHash of store keys was a
+  fifth of a step's instructions (nao-rl's cachegrind, 2026-12-09).
 - The dataflow nodes answer a call with its arguments lent (arora-engine
   7.2's `borrowed_function`), so a tree's call of one copies none of them.
 
