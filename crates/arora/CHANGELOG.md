@@ -19,6 +19,11 @@ All notable changes to `arora`. The format follows
   text with an error is refused, each error at its `line:column`.
 - `Arora::function_index()`: the device's method index, read-only, which
   both resolve names against.
+- `compiled_interpreter()`: a behavior interpreter that compiles the behavior
+  it loads (arora-behavior-tree's `CompiledInterpreter`) and computes the
+  scalar dataflow nodes in place, for `with_behavior_interpreter`: the same
+  ticks, writes and errors as the default interpreter, about half the time
+  per step on a 40-branch tree. It hosts no task run and takes no edit.
 - `Arora::prepare_behavior()`: the behavior's lowering after a load, done
   outside any step, so a host with a hard step budget keeps it out of its
   first step (a 2000-line tree took 0.8 s on NAO's Atom).
