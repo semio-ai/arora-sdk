@@ -11,10 +11,9 @@
 //! it loaded, its main behavior.
 //!
 //! The compiled program supports the control nodes, the status leaves,
-//! `retry`, `inverter`, `timeout`, `is_true`, `equal`, the core string nodes
-//! and module leaves; the detached nodes are the interpreter's own. A tree
-//! naming another native (a task-run node, `unpack`, `scatter`) is refused
-//! when compiled.
+//! `retry`, `inverter`, `timeout`, `is_true`, `equal`, `unpack`, `scatter`,
+//! the core string nodes and module leaves. A tree naming another native (a
+//! task-run node) is refused when compiled.
 //!
 //! [`prepare`]: arora_behavior::BehaviorInterpreter::prepare
 
@@ -88,6 +87,17 @@ enum Op {
     },
     IsTrue(Arg),
     Equal(Arg, Arg),
+    /// `unpack`: its values, and the cells its bound ports write.
+    Unpack {
+        values: Arg,
+        outputs: Option<crate::Outputs>,
+    },
+    /// `scatter`: its keys and values, and the slots its keys resolve to.
+    Scatter {
+        keys: Arg,
+        values: Arg,
+        outputs: Option<crate::Outputs>,
+    },
     /// A core string node: its parameters' cells, a selection's computed
     /// into a cell of its own at each tick.
     Core {
@@ -463,6 +473,40 @@ impl CompiledTree {
                     Status::Failure
                 }
             }
+            Op::Unpack { values, outputs } => {
+                let Some(crate::Outputs::Ports(outputs)) = outputs else {
+                    return Err(inconsistent(format!(
+                        "Unpack node {id} has no bound outputs"
+                    )));
+                };
+                match self
+                    .argument(values, id, UNPACK_VALUES_PARAM_ID, caller)?
+                    .into_elements()
+                {
+                    Ok(values) if values.len() >= outputs.len() => {
+                        for (cell, value) in outputs.iter().zip(values) {
+                            if let Some(cell) = cell.as_ref().filter(|_| value != Value::Unit) {
+                                cell.set(value);
+                            }
+                        }
+                        Status::Success
+                    }
+                    _ => Status::Failure,
+                }
+            }
+            Op::Scatter {
+                keys,
+                values,
+                outputs,
+            } => {
+                let Some(crate::Outputs::Keys(scatter)) = outputs else {
+                    return Err(inconsistent(format!("Scatter node {id} is not bound")));
+                };
+                scatter.write(
+                    self.argument(keys, id, SCATTER_KEYS_PARAM_ID, caller)?,
+                    self.argument(values, id, SCATTER_VALUES_PARAM_ID, caller)?,
+                )?
+            }
             Op::Core {
                 function,
                 parameters,
@@ -699,6 +743,15 @@ fn compile_node(
             ));
         }
         IS_TRUE_FUNCTION_ID => Op::IsTrue(arg_of(tree, node, IS_TRUE_VALUE_PARAM_ID)?),
+        UNPACK_FUNCTION_ID => Op::Unpack {
+            values: arg_of(tree, node, UNPACK_VALUES_PARAM_ID)?,
+            outputs: tree.outputs.get(&node.id).cloned(),
+        },
+        SCATTER_FUNCTION_ID => Op::Scatter {
+            keys: arg_of(tree, node, SCATTER_KEYS_PARAM_ID)?,
+            values: arg_of(tree, node, SCATTER_VALUES_PARAM_ID)?,
+            outputs: tree.outputs.get(&node.id).cloned(),
+        },
         EQUAL_FUNCTION_ID => Op::Equal(
             arg_of(tree, node, EQUAL_A_PARAM_ID)?,
             arg_of(tree, node, EQUAL_B_PARAM_ID)?,
