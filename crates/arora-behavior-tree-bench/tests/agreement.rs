@@ -255,7 +255,7 @@ fn tree_written_values_change_the_digest() {
 fn timed_actions_progress_at_thirty_hz() {
     for text in [
         "sequence\n  hold(t: {clock}, duration: 0.05, state: ())\n  unpack(values: f64[2], out_0: {out})",
-        "unpack(values: @frame, out_0: {out})\n\nlate: greaterthan(lhs: {clock}, rhs: 0.09f32)\nframe: if(cond: @late, then: f64[2], else: f64[1])",
+        "unpack(values: @frame._ret, out_0: {out})\n\nlate: greaterthan(lhs: {clock}, rhs: 0.09f32)\nframe: if(cond: @late._ret, then: f64[2], else: f64[1])",
     ] {
         let mut raw = write_raw();
         raw["text"] = text.into(); raw["dt"] = (1.0/30.0).into(); raw["events"] = serde_json::json!([]);
@@ -276,7 +276,7 @@ fn timed_actions_progress_at_thirty_hz() {
 #[test]
 fn a_tree_call_leaves_its_last_write_to_an_output() {
     let mut raw = write_raw();
-    raw["text"] = "unpack(values: @frame, out_0: {out})\n\ndue: greaterthan(lhs: {clock}, rhs: 0f32)\nframe: if(cond: @due, then: f64[0], else: f64[1])".into();
+    raw["text"] = "unpack(values: @frame._ret, out_0: {out})\n\ndue: greaterthan(lhs: {clock}, rhs: 0f32)\nframe: if(cond: @due._ret, then: f64[0], else: f64[1])".into();
     raw["events"] = serde_json::json!([]);
     let workload = Workload::parse(&raw.to_string()).unwrap();
     for row in measure::measure(&workload, FORMS, 1, &Monotonic::default()).unwrap() {
@@ -291,7 +291,7 @@ fn a_tree_call_leaves_its_last_write_to_an_output() {
 #[test]
 fn counting_includes_reentrant_dataflow_host_and_real_calls_once() {
     let mut raw = write_raw();
-    raw["text"] = "parallel\n  hold(t: {clock}, duration: 0, state: ())\n  parallel\n    unpack(values: @values, out_0: {out})\n    unpack(values: @values, out_0: {observed})\n  say(text: \"\", voice: \"\", viseme: {viseme})\n\nvalues: constant(param.value: f64[3])".into();
+    raw["text"] = "parallel\n  hold(t: {clock}, duration: 0, state: ())\n  parallel\n    unpack(values: @values._ret, out_0: {out})\n    unpack(values: @values._ret, out_0: {observed})\n  say(text: \"\", voice: \"\", viseme: {viseme})\n\nvalues: constant(param.value: f64[3])".into();
     raw["keys"]
         .as_array_mut()
         .unwrap()
@@ -318,7 +318,7 @@ fn counting_includes_reentrant_dataflow_host_and_real_calls_once() {
 #[test]
 fn attached_transform_orders_calls_and_replaces_return_ports() {
     let mut raw = write_raw();
-    raw["text"] = "unpack(values: f64[4], out_0: {out})\n\nlast: {observed} = add(operand_0: @first)\nfirst: add(operand_0: {out}, operand_1: 1f32)\nunused: add(operand_0: 9f32)".into();
+    raw["text"] = "unpack(values: f64[4], out_0: {out})\n\nlast: {observed} = add(operand_0: @first._ret)\nfirst: add(operand_0: {out}, operand_1: 1f32)\nunused: add(operand_0: 9f32)".into();
     raw["events"] = serde_json::json!([]);
     let workload = Workload::parse(&raw.to_string()).unwrap();
     let rows = measure::measure(&workload, FORMS, 1, &Monotonic::default()).unwrap();
@@ -538,7 +538,7 @@ fn a_stand_in_reads_f32_inputs_and_rejects_others() {
         measure::replay(&workload, FORMS[0], true, &Monotonic::default())
     };
     assert_eq!(
-        replay("@v").unwrap().written,
+        replay("@v._ret").unwrap().written,
         replay("0.75").unwrap().written
     );
     // A literal of another kind is the loader's error; a key holding one is

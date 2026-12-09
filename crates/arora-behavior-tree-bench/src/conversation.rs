@@ -109,7 +109,7 @@ impl Builder {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        format!("@{id}")
+        format!("@{id}._ret")
     }
     fn variadic(&mut self, op: &str, values: &[String], sink: Option<&str>) -> String {
         let names: Vec<_> = (0..values.len()).map(|i| format!("operand_{i}")).collect();

@@ -9,7 +9,7 @@
    "initial": 0.0
   }
  ],
- "text": "sequence\n  {k} = add(node: \"w\", operand_0: 1f32)\n  {o} = add(node: \"r\", operand_0: @g)\n\ng: {S} = add(node: \"g\", operand_0: {k})",
+ "text": "sequence\n  {k} = add(node: \"w\", operand_0: 1f32)\n  {o} = add(node: \"r\", operand_0: @g._ret)\n\ng: {S} = add(node: \"g\", operand_0: {k})",
  "ticks": 5,
  "warmUp": 0,
  "clock": "clock",

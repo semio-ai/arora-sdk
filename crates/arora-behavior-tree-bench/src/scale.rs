@@ -86,7 +86,7 @@ impl Scenario {
                         let back = (random.next() * i.min(32) as f64).floor() as usize;
                         let source = first + i - 1 - back;
                         read.insert(source);
-                        format!("@n{source}")
+                        format!("@n{source}._ret")
                     } else {
                         format!("{{{}}}", names[(random.next() * k as f64).floor() as usize])
                     };
@@ -110,7 +110,7 @@ impl Scenario {
                     let x = if i < k {
                         format!("{{{}}}", names[i])
                     } else {
-                        format!("@n{}", i - k)
+                        format!("@n{}._ret", i - k)
                     };
                     if self == Self::Clock && i < k {
                         "oscillator(frequency: 0.7f32, t: {arora/time})".into()
@@ -148,7 +148,7 @@ impl Scenario {
                 for &c in &published {
                     let name = format!("{prefix}output/b{part}_n{}", c - first);
                     keys.push(json!({"name":name,"initial":null}));
-                    tree.push_str(&format!("      {{{name}}} = add(operand_0: @n{c})\n"));
+                    tree.push_str(&format!("      {{{name}}} = add(operand_0: @n{c}._ret)\n"));
                 }
                 tree.push_str("      running\n");
                 keys.push(json!({"name":name,"initial":part == 0}));

@@ -5,7 +5,7 @@
    "initial": 0.0
   }
  ],
- "text": "sequence\n  scatter(keys: str[\"unrelated\"], values: f64[1])\n  {o} = add(node: \"r\", operand_0: @g)\n\ng: add(node: \"g\", operand_0: {clock})",
+ "text": "sequence\n  scatter(keys: str[\"unrelated\"], values: f64[1])\n  {o} = add(node: \"r\", operand_0: @g._ret)\n\ng: add(node: \"g\", operand_0: {clock})",
  "ticks": 4,
  "warmUp": 0,
  "clock": "clock",

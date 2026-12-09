@@ -11,8 +11,8 @@ parallel
     sequence
       equal(a: {mode}, b: 0f64)
       parallel
-        {target} = add(operand_0: @mixed)
-        {branch/output} = add(operand_0: @n17)
+        {target} = add(operand_0: @mixed._ret)
+        {branch/output} = add(operand_0: @n17._ret)
         running
     sequence
       equal(a: {mode}, b: 1f64)
@@ -23,25 +23,25 @@ parallel
       equal(a: {mode}, b: 2f64)
       parallel
         hold(t: {arora/time}, duration: 0, value: 0.6, out: {target}, state: ())
-        unpack(values: @frames, out_0: {branch/output})
+        unpack(values: @frames._ret, out_0: {branch/output})
     sequence
       equal(a: {mode}, b: 3f64)
       parallel
         unpack(values: f32[-0.25], out_0: {target})
-        equal(a: @above, b: true)
-        {branch/output} = add(operand_0: @n17)
+        equal(a: @above._ret, b: true)
+        {branch/output} = add(operand_0: @n17._ret)
   running
   say(text: {speech/text}, voice: \"\", viseme: {speech/viseme})
 
 input_sum: add(node: \"input_sum\", operand_0: {input}, operand_1: 0.3f32)
-gain: multiply(node: \"gain\", operand_0: @input_sum, operand_1: 0.8f32)
+gain: multiply(node: \"gain\", operand_0: @input_sum._ret, operand_1: 0.8f32)
 wave: oscillator(node: \"wave\", frequency: 2f32, phase: 0.1f32, t: {arora/time})
-mixed: add(node: \"mixed\", operand_0: @gain, operand_1: @wave)
+mixed: add(node: \"mixed\", operand_0: @gain._ret, operand_1: @wave._ret)
 damped: {graph/damped} = damp(node: \"damped\", in: {target}, param.half_life: 0.12f32, dt: 0.016666667f32, state: ())
-output: {graph/mixed} = add(node: \"output\", operand_0: @damped, operand_1: @gain)
+output: {graph/mixed} = add(node: \"output\", operand_0: @damped._ret, operand_1: @gain._ret)
 above: greaterthan(node: \"above\", lhs: {input}, rhs: -1f32)
 frame_time: greaterthan(node: \"frame_time\", lhs: {arora/time}, rhs: 1.55f32)
-frames: if(node: \"frames\", cond: @frame_time, then: f32[0.9], else: f32[0.2])
+frames: if(node: \"frames\", cond: @frame_time._ret, then: f32[0.9], else: f32[0.2])
 ");
     for i in 6..18 {
         let previous = if i == 6 {
@@ -50,7 +50,7 @@ frames: if(node: \"frames\", cond: @frame_time, then: f32[0.9], else: f32[0.2])
             format!("n{}", i - 1)
         };
         text.push_str(&format!(
-            "n{i}: add(node: \"n{i}\", operand_0: @{previous}, operand_1: 0.02f32)\n"
+            "n{i}: add(node: \"n{i}\", operand_0: @{previous}._ret, operand_1: 0.02f32)\n"
         ));
     }
     let mut events: Vec<_> = (0..TICKS)

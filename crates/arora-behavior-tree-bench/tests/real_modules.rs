@@ -26,9 +26,9 @@ fn loader_diagnostics_reach_workload_errors() {
         ("say(text: 3f64)", "type str"),
         ("say(text: false)", "type str"),
         ("say(state: ())", "parameter"),
-        ("running\n\nx: add(operand_0: @x)", "own"),
+        ("running\n\nx: add(operand_0: @x._ret)", "own"),
         (
-            "running\n\nx: add(operand_0: @y)\ny: add(operand_0: @x)",
+            "running\n\nx: add(operand_0: @y._ret)\ny: add(operand_0: @x._ret)",
             "cycle",
         ),
         ("say(text:", "expected"),
