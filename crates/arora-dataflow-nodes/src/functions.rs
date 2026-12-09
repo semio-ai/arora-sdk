@@ -1765,40 +1765,116 @@ mod fast {
         })
     }
 
-    /// Whether [`scalar`] answers a node of `kind` (for some arguments).
-    pub(super) fn is_scalar(kind: &Kind) -> bool {
-        matches!(
-            kind,
-            Kind::Add
-                | Kind::Multiply
-                | Kind::Subtract
-                | Kind::Divide
-                | Kind::Min
-                | Kind::Max
-                | Kind::Abs
-                | Kind::Sqrt
-                | Kind::And
-                | Kind::Or
-                | Kind::Not
-                | Kind::GreaterThan
-                | Kind::LessThan
-                | Kind::If
-                | Kind::VectorIndex
-        )
+    /// The node kinds [`scalar`] answers (for some arguments).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(u8)]
+    enum ScalarKind {
+        Add,
+        Multiply,
+        Subtract,
+        Divide,
+        Min,
+        Max,
+        Abs,
+        Sqrt,
+        And,
+        Or,
+        Not,
+        GreaterThan,
+        LessThan,
+        If,
+        VectorIndex,
+    }
+
+    const SCALAR_KINDS: [ScalarKind; 15] = [
+        ScalarKind::Add,
+        ScalarKind::Multiply,
+        ScalarKind::Subtract,
+        ScalarKind::Divide,
+        ScalarKind::Min,
+        ScalarKind::Max,
+        ScalarKind::Abs,
+        ScalarKind::Sqrt,
+        ScalarKind::And,
+        ScalarKind::Or,
+        ScalarKind::Not,
+        ScalarKind::GreaterThan,
+        ScalarKind::LessThan,
+        ScalarKind::If,
+        ScalarKind::VectorIndex,
+    ];
+
+    /// The scalar kind `kind` is, if [`scalar`] answers it.
+    fn scalar_kind(kind: &Kind) -> Option<ScalarKind> {
+        Some(match kind {
+            Kind::Add => ScalarKind::Add,
+            Kind::Multiply => ScalarKind::Multiply,
+            Kind::Subtract => ScalarKind::Subtract,
+            Kind::Divide => ScalarKind::Divide,
+            Kind::Min => ScalarKind::Min,
+            Kind::Max => ScalarKind::Max,
+            Kind::Abs => ScalarKind::Abs,
+            Kind::Sqrt => ScalarKind::Sqrt,
+            Kind::And => ScalarKind::And,
+            Kind::Or => ScalarKind::Or,
+            Kind::Not => ScalarKind::Not,
+            Kind::GreaterThan => ScalarKind::GreaterThan,
+            Kind::LessThan => ScalarKind::LessThan,
+            Kind::If => ScalarKind::If,
+            Kind::VectorIndex => ScalarKind::VectorIndex,
+            _ => return None,
+        })
+    }
+
+    /// A port as a plan's code holds it: an operand's index above
+    /// [`OPERAND`], a named port its slot.
+    const OPERAND: u16 = 0x100;
+    const OTHER: u16 = 0xff;
+
+    const fn port_code(port: Port) -> u16 {
+        match port {
+            Port::Operand(i) => OPERAND + i as u16,
+            Port::Lhs => 0,
+            Port::Rhs => 1,
+            Port::In => 2,
+            Port::Cond => 3,
+            Port::Then => 4,
+            Port::Else => 5,
+            Port::V => 6,
+            Port::Index => 7,
+            Port::Other => OTHER,
+        }
+    }
+
+    const fn port_of(code: u16) -> Port {
+        match code {
+            0 => Port::Lhs,
+            1 => Port::Rhs,
+            2 => Port::In,
+            3 => Port::Cond,
+            4 => Port::Then,
+            5 => Port::Else,
+            6 => Port::V,
+            7 => Port::Index,
+            code if code >= OPERAND => Port::Operand((code - OPERAND) as usize),
+            _ => Port::Other,
+        }
     }
 
     /// A call of a scalar node with given parameters, resolved once: what
     /// [`scalar`] finds of each argument (its port) before reading the
     /// values. [`ScalarPlan::eval`] answers as [`scalar`] does on the same
     /// arguments.
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Copy, Debug)]
     pub struct ScalarPlan {
-        kind: Kind,
-        /// By argument: its port.
-        ports: Vec<Port>,
+        kind: ScalarKind,
+        /// By argument: its port, the first `arguments` of them.
+        ports: [Port; 9],
+        arguments: u8,
         /// The operands' argument positions, in operand order (as `scalar`
-        /// sorts them).
-        order: Vec<usize>,
+        /// sorts them), the first `operands` of them.
+        order: [u8; 8],
+        operands: u8,
     }
 
     impl ScalarPlan {
@@ -1810,7 +1886,8 @@ mod fast {
             parameters: &[Uuid],
             roles: &hashbrown::HashMap<Uuid, Role>,
         ) -> Option<ScalarPlan> {
-            if !is_scalar(kind) {
+            let kind = scalar_kind(kind)?;
+            if parameters.len() > 9 {
                 return None;
             }
             let table = ports();
@@ -1833,18 +1910,70 @@ mod fast {
             }
             // Stable, as `scalar`'s sort of the same pairs.
             operands.sort_by_key(|(i, _)| *i);
-            Some(ScalarPlan {
-                kind: kind.clone(),
-                ports,
-                order: operands.into_iter().map(|(_, k)| k).collect(),
-            })
+            let mut plan = ScalarPlan {
+                kind,
+                ports: [Port::Other; 9],
+                arguments: ports.len() as u8,
+                order: [0; 8],
+                operands: operands.len() as u8,
+            };
+            plan.ports[..ports.len()].copy_from_slice(&ports);
+            for (n, (_, k)) in operands.into_iter().enumerate() {
+                plan.order[n] = k as u8;
+            }
+            Some(plan)
+        }
+
+        /// The plan as a constant expression, for code generated ahead of
+        /// time: [`from_raw`](Self::from_raw) of its parts.
+        pub fn rust(&self) -> String {
+            let ports: Vec<String> = self
+                .ports
+                .iter()
+                .map(|port| port_code(*port).to_string())
+                .collect();
+            let order: Vec<String> = self.order.iter().map(|k| k.to_string()).collect();
+            format!(
+                "::arora_dataflow_nodes::functions::ScalarPlan::from_raw({}, [{}], {}, [{}], {})",
+                self.kind as u8,
+                ports.join(", "),
+                self.arguments,
+                order.join(", "),
+                self.operands
+            )
+        }
+
+        /// The plan [`rust`](Self::rust) wrote. Not for hand-written code:
+        /// its parts are this version's encoding.
+        #[doc(hidden)]
+        pub const fn from_raw(
+            kind: u8,
+            ports: [u16; 9],
+            arguments: u8,
+            order: [u8; 8],
+            operands: u8,
+        ) -> ScalarPlan {
+            let mut decoded = [Port::Other; 9];
+            let mut i = 0;
+            while i < 9 {
+                decoded[i] = port_of(ports[i]);
+                i += 1;
+            }
+            ScalarPlan {
+                kind: SCALAR_KINDS[kind as usize],
+                ports: decoded,
+                arguments,
+                order,
+                operands,
+            }
         }
 
         /// The answer to `values`, by argument in the plan's order (`None`:
         /// absent), or `None` when the call must answer them, exactly as
         /// `scalar` answers the same arguments.
+        #[inline]
         pub fn eval(&self, values: &[Option<&Value>]) -> Option<Value> {
-            if values.len() != self.ports.len() {
+            if values.len() != self.arguments as usize {
                 return None;
             }
             let mut named: [Option<&Value>; 9] = [None; 9];
@@ -1855,15 +1984,16 @@ mod fast {
                 }
             }
             let mut operands: [(usize, Option<&Value>); 8] = [(0, None); 8];
-            for (n, k) in self.order.iter().enumerate() {
-                let Port::Operand(i) = self.ports[*k] else {
+            for (n, k) in self.order[..self.operands as usize].iter().enumerate() {
+                let k = *k as usize;
+                let Port::Operand(i) = self.ports[k] else {
                     return None;
                 };
-                operands[n] = (i, Some(present_ref(values[*k]?)?));
+                operands[n] = (i, Some(present_ref(values[k]?)?));
             }
             compute(
-                &self.kind,
-                &operands[..self.order.len()],
+                self.kind,
+                &operands[..self.operands as usize],
                 &named,
                 values.len(),
             )
@@ -1877,9 +2007,7 @@ mod fast {
         roles: &hashbrown::HashMap<Uuid, Role>,
     ) -> Option<Value> {
         let count = args.len();
-        if !is_scalar(kind) {
-            return None;
-        }
+        let kind = scalar_kind(kind)?;
         let ports = ports();
         // the operands by index, the named ports
         let mut operands: [(usize, Option<&Value>); 8] = [(0, None); 8];
@@ -1911,8 +2039,9 @@ mod fast {
 
     /// The answer of a node of `kind` (one [`scalar`] answers) to its operands in index order and its named ports;
     /// `count`: the call's number of arguments.
+    #[inline]
     fn compute(
-        kind: &Kind,
+        kind: ScalarKind,
         operands: &[(usize, Option<&Value>)],
         named: &[Option<&Value>; 9],
         count: usize,
@@ -1938,34 +2067,34 @@ mod fast {
             )))
         };
         match kind {
-            Kind::Add if operands.len() == count => fold(|x, y| x + y, 0.0),
-            Kind::Multiply if operands.len() == count => fold(|x, y| x * y, 1.0),
-            Kind::Min if operands.len() == count => fold(f32::min, f32::NAN),
-            Kind::Max if operands.len() == count => fold(f32::max, f32::NAN),
-            Kind::Subtract => binary(|x, y| x - y),
-            Kind::Divide => binary(|x, y| {
+            ScalarKind::Add if operands.len() == count => fold(|x, y| x + y, 0.0),
+            ScalarKind::Multiply if operands.len() == count => fold(|x, y| x * y, 1.0),
+            ScalarKind::Min if operands.len() == count => fold(f32::min, f32::NAN),
+            ScalarKind::Max if operands.len() == count => fold(f32::max, f32::NAN),
+            ScalarKind::Subtract => binary(|x, y| x - y),
+            ScalarKind::Divide => binary(|x, y| {
                 if y.abs() <= f32::EPSILON {
                     f32::NAN
                 } else {
                     x / y
                 }
             }),
-            Kind::Abs => Some(Value::F32(number(get(Port::In)?)?.abs())),
-            Kind::Sqrt => Some(Value::F32(number(get(Port::In)?)?.sqrt())),
-            Kind::And => Some(Value::Boolean(
+            ScalarKind::Abs => Some(Value::F32(number(get(Port::In)?)?.abs())),
+            ScalarKind::Sqrt => Some(Value::F32(number(get(Port::In)?)?.sqrt())),
+            ScalarKind::And => Some(Value::Boolean(
                 as_bool(get(Port::Lhs)?) && as_bool(get(Port::Rhs)?),
             )),
-            Kind::Or => Some(Value::Boolean(
+            ScalarKind::Or => Some(Value::Boolean(
                 as_bool(get(Port::Lhs)?) || as_bool(get(Port::Rhs)?),
             )),
-            Kind::Not => Some(Value::Boolean(!as_bool(get(Port::In)?))),
-            Kind::GreaterThan => Some(Value::Boolean(
+            ScalarKind::Not => Some(Value::Boolean(!as_bool(get(Port::In)?))),
+            ScalarKind::GreaterThan => Some(Value::Boolean(
                 as_float(get(Port::Lhs)?) > as_float(get(Port::Rhs)?),
             )),
-            Kind::LessThan => Some(Value::Boolean(
+            ScalarKind::LessThan => Some(Value::Boolean(
                 as_float(get(Port::Lhs)?) < as_float(get(Port::Rhs)?),
             )),
-            Kind::If => {
+            ScalarKind::If => {
                 let branch = if as_bool(get(Port::Cond)?) {
                     get(Port::Then)?
                 } else {
@@ -1973,7 +2102,7 @@ mod fast {
                 };
                 Some(branch.clone())
             }
-            Kind::VectorIndex => {
+            ScalarKind::VectorIndex => {
                 let index = as_float(get(Port::Index)?);
                 let data: &[f32] = match get(Port::V)? {
                     Value::ArrayF32(xs) => xs,
@@ -1986,6 +2115,7 @@ mod fast {
                     f32::NAN
                 }))
             }
+            // A variadic kind whose arguments are not all operands.
             _ => None,
         }
     }
@@ -2278,6 +2408,29 @@ mod tests {
             (Kind::If, &["cond", "then", "else"]),
             (Kind::VectorIndex, &["v", "index"]),
         ];
+        // `ScalarPlan::from_raw(k, [p; 9], n, [o; 8], m)`, read back.
+        fn rebuild(rust: &str) -> ScalarPlan {
+            let numbers: Vec<u16> = rust
+                ["::arora_dataflow_nodes::functions::ScalarPlan::from_raw(".len()..]
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|part| !part.is_empty())
+                .map(|part| part.parse().expect("a number"))
+                .collect();
+            assert_eq!(numbers.len(), 1 + 9 + 1 + 8 + 1, "{rust}");
+            let mut ports = [0u16; 9];
+            ports.copy_from_slice(&numbers[1..10]);
+            let mut order = [0u8; 8];
+            for (o, n) in order.iter_mut().zip(&numbers[11..19]) {
+                *o = *n as u8;
+            }
+            ScalarPlan::from_raw(
+                numbers[0] as u8,
+                ports,
+                numbers[10] as u8,
+                order,
+                numbers[19] as u8,
+            )
+        }
         let mut nodes = DataflowNodes::new();
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut differences = Vec::new();
@@ -2308,6 +2461,21 @@ mod tests {
                 let parameters: Vec<Uuid> = args.iter().map(|(id, _)| *id).collect();
                 if let Some(plan) = scalar_plan(function, &parameters) {
                     let lent: Vec<Option<&Value>> = args.iter().map(|(_, v)| Some(v)).collect();
+                    // The plan as generated code holds it, rebuilt from
+                    // the constant expression it writes, answers alike.
+                    let rebuilt = rebuild(&plan.rust());
+                    assert_eq!(
+                        text(&Ok(CallResult {
+                            ret: rebuilt.eval(&lent).unwrap_or(Value::Unit),
+                            mutated: Vec::new(),
+                        })),
+                        text(&Ok(CallResult {
+                            ret: plan.eval(&lent).unwrap_or(Value::Unit),
+                            mutated: Vec::new(),
+                        })),
+                        "{kind:?}: the plan {} rebuilt",
+                        plan.rust()
+                    );
                     if let Some(ret) = plan.eval(&lent) {
                         planned += 1;
                         let c = text(&Ok(CallResult {

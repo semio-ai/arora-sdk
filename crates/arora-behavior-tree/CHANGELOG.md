@@ -45,6 +45,17 @@ activation afresh, as BehaviorTree.CPP halts it.
   a task-run node is refused. `Inlining` names the
   pure functions a compiled tree's detached nodes compute in place rather
   than call (`with_inlining`).
+- `compiled::codegen`: a behavior tree generated as Rust, ahead of time,
+  from its text, against a function index: `generate(text, &functions,
+  &Options)` writes a type implementing `compiled::rt::Program` whose nodes
+  are functions of their own, their children, arguments, detached reads and
+  write-backs spelled out, its tree-local cells in one array and its store
+  keys resolved once, by name. A device crate calls it from its `build.rs`
+  and includes the result with `include_behavior!`; `compiled::rt::Interpreter`
+  runs it as the device's behavior, loading only the graph it was generated
+  from. `CodeInlining` names the functions it computes in place, from a
+  constant expression. A tick of it does what a tick of the interpreter
+  does, to the same store writes in the same order.
 - `text::load(text, &functions)`: the `Graph` a text says, or every error
   at its `line:column`, as `load_behavior_tree_text` reports them; what a
   runtime loads through its interpreter.

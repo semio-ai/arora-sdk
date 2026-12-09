@@ -15,6 +15,7 @@ members = [
   "crates/arora-behavior-tree-types-yaml",
   "crates/arora-behavior-tree-types",
   "crates/arora-behavior-tree",
+  "crates/arora-behavior-tree-codegen-tests",
   "crates/arora-types",
   "crates/arora-types-derive",
   "crates/arora-module-macros",

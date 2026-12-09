@@ -1,0 +1,24 @@
+[package]
+name = "arora-behavior-tree-codegen-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Behavior trees generated as Rust by a build script, against the tree interpreter."
+
+[dependencies]
+arora = { path = "../arora", default-features = false }
+arora-behavior = { path = "../arora-behavior" }
+arora-behavior-tree = { path = "../arora-behavior-tree" }
+arora-dataflow-nodes = { path = "../arora-dataflow-nodes", default-features = false }
+arora-engine = { path = "../arora-engine", default-features = false }
+arora-simple-data-store = { path = "../arora-simple-data-store" }
+arora-types = { path = "../arora-types" }
+uuid = "1"
+
+[build-dependencies]
+arora-behavior = { path = "../arora-behavior" }
+arora-behavior-tree = { path = "../arora-behavior-tree" }
+arora-dataflow-nodes = { path = "../arora-dataflow-nodes", default-features = false }
+arora-engine = { path = "../arora-engine", default-features = false }
+arora-types = { path = "../arora-types" }
+uuid = "1"
