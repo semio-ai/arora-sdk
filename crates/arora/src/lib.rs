@@ -3110,6 +3110,36 @@ mod dataflow_tests {
             .any(|function| function.function_name == "greaterthan"));
     }
 
+    /// A behavior prepared before its first step runs as one that is not:
+    /// preparing only moves the lowering out of the step.
+    #[test]
+    fn a_prepared_behavior_steps_as_one_that_is_not() {
+        let text = "sequence\n  \
+                      is_true(value: greaterthan(lhs: {top}, rhs: 0.006f64))\n  \
+                      set_string(variable: {verdict}, value: \"above\")\n";
+        let verdict = |prepare: bool| {
+            let store = SimpleDataStore::new();
+            store
+                .write(StateChange::set("top", Value::F64(0.01)))
+                .expect("seed the input");
+            let mut arora = Arora::builder()
+                .with_data_store(Box::new(store.clone()))
+                .with_text(text)
+                .build()
+                .expect("the text loads at build");
+            if prepare {
+                arora.prepare_behavior();
+                arora.prepare_behavior();
+            }
+            arora
+                .step(std::time::Duration::from_millis(10))
+                .expect("one step ticks the tree");
+            store.read(&[Key::from("verdict")])
+        };
+        assert_eq!(verdict(true), verdict(false));
+        assert_eq!(verdict(true), vec![Some(Value::String("above".into()))]);
+    }
+
     /// A text with an error fails the build, the error at its line and
     /// column.
     #[test]

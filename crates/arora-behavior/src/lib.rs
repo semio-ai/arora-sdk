@@ -184,6 +184,14 @@ pub trait BehaviorInterpreter {
     /// *terminal*: the run has ended and will not be retried.
     fn tick(&mut self, ctx: &mut BehaviorContext) -> Result<BehaviorStatus, BehaviorError>;
 
+    /// Make ready what the next [`tick`](Self::tick) would make ready before ticking (a tree's lowering), so that
+    /// tick does only the tick: a host with a hard step budget calls it before its first step. The default does
+    /// nothing; the behavior is the same with or without it.
+    fn prepare(&mut self, ctx: &mut BehaviorContext) -> Result<(), BehaviorError> {
+        let _ = ctx;
+        Ok(())
+    }
+
     /// Edit the running behavior by applying a [`GraphDiff`](graph::GraphDiff):
     /// set or remove whole nodes, bind or unbind single ports, set the root.
     /// **Loading** a behavior is applying a diff onto an empty graph.

@@ -14,7 +14,7 @@ pub mod context;
 pub mod eval_node;
 mod node_function;
 mod noise;
-mod numeric;
+pub(crate) mod numeric;
 pub mod plan;
 #[cfg(feature = "urdf_ik")]
 pub(crate) mod urdfik;

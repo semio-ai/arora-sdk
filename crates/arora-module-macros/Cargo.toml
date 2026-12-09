@@ -1,6 +1,6 @@
 [package]
 name = "arora-module-macros"
-version = "3.1.1"
+version = "3.1.2"
 edition = "2021"
 description = "Declare an Arora module on a Rust module: #[module], #[export], #[param], declare_module!, #[contract], module_from_header!."
 license = "Apache-2.0"

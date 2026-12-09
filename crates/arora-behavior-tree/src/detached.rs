@@ -132,6 +132,9 @@ pub(crate) struct Detached {
     observed: RefCell<HashSet<Uuid>>,
     /// The stack a node is brought up to date with, kept between ticks.
     stack: RefCell<Vec<(usize, usize)>>,
+    /// A node's argument values are gathered in: the vector its cache gave back the last time (perf: no allocation
+    /// per evaluation)
+    values: RefCell<Vec<Value>>,
     /// Where each node records what it did, while a trace runs.
     record: Rc<crate::trace::TickRecord>,
 }
@@ -285,6 +288,7 @@ impl Detached {
             tick: Cell::new(1),
             observed: RefCell::default(),
             stack: RefCell::default(),
+            values: RefCell::default(),
             record,
         }
     }
@@ -300,6 +304,7 @@ impl Detached {
             tick: Cell::new(1),
             observed: RefCell::default(),
             stack: RefCell::default(),
+            values: RefCell::default(),
             record,
         }
     }
@@ -1036,7 +1041,8 @@ impl Detached {
                 return Ok(());
             }
         }
-        let mut values = Vec::with_capacity(lowered.arguments[at].len());
+        let mut values = std::mem::take(&mut *self.values.borrow_mut());
+        values.clear();
         for argument in &lowered.arguments[at] {
             // An argument reads its cell, as a module leaf's does; a call or
             // a selection is computed.
@@ -1055,6 +1061,7 @@ impl Detached {
         }
         let changed = known_changed || self.caches.borrow()[at].arguments.as_ref() != Some(&values);
         if !changed {
+            *self.values.borrow_mut() = values;
             if lowered.rewrites[at] {
                 self.rewrite(at, outputs);
             }
@@ -1105,8 +1112,13 @@ impl Detached {
             }
         }
         let mut caches = self.caches.borrow_mut();
-        caches[at].arguments = Some(values);
+        let old = caches[at].arguments.replace(values);
         caches[at].outputs = results;
+        drop(caches);
+        if let Some(mut old) = old {
+            old.clear();
+            *self.values.borrow_mut() = old;
+        }
         Ok(())
     }
 

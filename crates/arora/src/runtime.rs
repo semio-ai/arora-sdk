@@ -900,6 +900,26 @@ fn write_bridges(
 // =============================================================================
 
 impl Arora {
+    /// Make the behavior ready for its next step outside any step: what the
+    /// step would do before ticking it (a tree's lowering, after a load), so
+    /// that step only ticks. The device behaves the same with or without it;
+    /// a host with a hard step budget calls it once the behavior is loaded. A
+    /// failure is logged and left to the next step, which retries it.
+    pub fn prepare_behavior(&mut self) {
+        let mut interpreter = self.interpreter.borrow_mut();
+        let Some(behavior) = interpreter.as_mut() else {
+            return;
+        };
+        let mut ctx = BehaviorContext {
+            store: &*self.store,
+            call_bridge: &mut self.engine,
+            functions: &self.function_index,
+        };
+        if let Err(e) = behavior.prepare(&mut ctx) {
+            log::warn!("preparing the behavior: {e} (the next step retries)");
+        }
+    }
+
     /// Advance one step, applying everything the seams delivered since the
     /// previous one. Non-blocking; touches the state from this (single) thread
     /// only.

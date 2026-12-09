@@ -19,6 +19,9 @@ All notable changes to `arora`. The format follows
   text with an error is refused, each error at its `line:column`.
 - `Arora::function_index()`: the device's method index, read-only, which
   both resolve names against.
+- `Arora::prepare_behavior()`: the behavior's lowering after a load, done
+  outside any step, so a host with a hard step budget keeps it out of its
+  first step (a 2000-line tree took 0.8 s on NAO's Atom).
 
 ### Changed
 
@@ -28,6 +31,8 @@ All notable changes to `arora`. The format follows
   `retry`, `inverter`, `fallback_star`, `timeout` and `is_true` are native;
   a module function may declare `activated: bool` to be told the first tick
   of each activation.
+- The dataflow nodes answer a call with its arguments lent (arora-engine
+  7.2's `borrowed_function`), so a tree's call of one copies none of them.
 
 ## [18.0.1] - 2026-11-18
 

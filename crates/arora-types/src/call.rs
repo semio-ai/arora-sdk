@@ -76,6 +76,29 @@ pub trait CallBridge {
     })
   }
 
+  /// Dispatch a call of the function `id` of the module `module_id` with its
+  /// arguments as values by parameter id: a bridge answering in-process may
+  /// lend them to the function rather than box each one. By default it makes
+  /// the owned [`Call`] and dispatches it with [`arora_call`](Self::arora_call).
+  fn arora_call_values(
+    &mut self,
+    module_id: Option<Uuid>,
+    id: Uuid,
+    args: Vec<(Uuid, Value)>,
+  ) -> Result<CallResult, CallError> {
+    self.arora_call(Call {
+      module_id,
+      id,
+      args: args
+        .into_iter()
+        .map(|(id, value)| StructureField {
+          id,
+          value: Box::new(value),
+        })
+        .collect(),
+    })
+  }
+
   /// Registers the given function in the executor and associates it to an
   /// identifier generated on the fly. The function is made available to
   /// every module by calling `arora_dispatch_indirect(id: u64) -> Value`.

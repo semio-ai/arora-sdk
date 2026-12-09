@@ -28,6 +28,15 @@ format continues there, in `vizij-graph-core` 4.
   with a struct literal that names every field must name it, or end in
   `..Default::default()`. Every function of the three modules declares the
   parameter `param.spawn_on_load`.
+- A call naming no node (a behavior tree's expression) keeps its call site
+  by function and number of arguments, rather than one site shared by every
+  such call and decoded again on each, and an owned call's inputs are moved
+  into it rather than copied.
+- A tree's scalar `add`, `multiply`, `subtract`, `divide`, `min`, `max`,
+  `abs`, `sqrt`, `and`, `or`, `not`, `greaterthan`, `lessthan`, `if` and
+  `vectorindex` are answered without the call site's layouts: the same `f32`
+  operations in the same order, on the same conversions, to the bit; any
+  other argument takes the general evaluation.
 
 ## [2.0.0] - 2026-10-30
 

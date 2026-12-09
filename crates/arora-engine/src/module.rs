@@ -1,8 +1,7 @@
-use std::collections::HashMap;
-
 use arora_types::call::{Call, CallError, CallResult};
 use arora_types::module::declared::{AroraFunction, AroraModule};
 use arora_types::record::module::frozen::Function;
+use arora_types::value::Value;
 use derive_more::{Display, Error};
 use uuid::Uuid;
 
@@ -62,6 +61,31 @@ pub(crate) fn guest_error(buffer: &[u8]) -> Option<String> {
 pub trait Module {
     fn dispatch(&mut self, function_id: &Uuid, arg: &[u8]) -> Result<Box<[u8]>, DispatchError>;
 
+    /// Whether [`call_direct`](Self::call_direct) serves this module's calls: a module running in the host's
+    /// process, with no buffer boundary to cross (a [`HostModule`]).
+    fn direct(&self) -> bool {
+        false
+    }
+
+    /// A call without the buffer codec: what [`dispatch`](Self::dispatch) of the call's serialized argument
+    /// returns, decoded, without the round trip (perf, nao-rl 2026-12-09: the codec was a third of a host call).
+    /// Only called when [`direct`](Self::direct) says so.
+    fn call_direct(&mut self, function_id: &Uuid, call: Call) -> Result<CallResult, DispatchError> {
+        let _ = call;
+        Err(DispatchError::FunctionNotFound { id: *function_id })
+    }
+
+    /// A call with its arguments lent, when the module answers one so (`None`: it does not; the caller makes the
+    /// owned call). Only called when [`direct`](Self::direct) says so.
+    fn call_direct_borrowed(
+        &mut self,
+        function_id: &Uuid,
+        args: &[(Uuid, &Value)],
+    ) -> Option<Result<CallResult, DispatchError>> {
+        let _ = (function_id, args);
+        None
+    }
+
     /// The deadline the next call must end by, and the budget that gives it
     /// ([`crate::limits`]): the engine sets it before each dispatch. A module
     /// that can interrupt its guest stops a call still running at
@@ -76,6 +100,10 @@ pub trait Module {
 /// [`CallResult`] out. The buffer codec is the module's job, not the
 /// function's.
 pub type ModuleFn = Box<dyn FnMut(Call) -> Result<CallResult, CallError>>;
+
+/// One function of a [`HostModule`] answering a call whose arguments are lent: the function id and the arguments
+/// by parameter id. The same answer as its [`ModuleFn`], without the caller copying the arguments first.
+pub type BorrowedFn = Box<dyn FnMut(Uuid, &[(Uuid, &Value)]) -> Result<CallResult, CallError>>;
 
 /// The declared signature of one [`HostModule`] function — what a device
 /// publishes for it over method introspection (`DescribeMethods`), the way a
@@ -99,7 +127,8 @@ pub struct FunctionDescription {
 /// module's, buffers and all.
 pub struct HostModule {
     id: Uuid,
-    functions: HashMap<Uuid, ModuleFn>,
+    functions: crate::id_hash::IdMap<Uuid, ModuleFn>,
+    borrowed: crate::id_hash::IdMap<Uuid, BorrowedFn>,
     descriptions: Vec<FunctionDescription>,
 }
 
@@ -166,6 +195,43 @@ impl Module for HostModule {
         })?;
         Ok(encode_call_result(*function_id, result))
     }
+
+    fn direct(&self) -> bool {
+        true
+    }
+
+    fn call_direct_borrowed(
+        &mut self,
+        function_id: &Uuid,
+        args: &[(Uuid, &Value)],
+    ) -> Option<Result<CallResult, DispatchError>> {
+        let function = self.borrowed.get_mut(function_id)?;
+        Some(function(*function_id, args).map_err(|e| match e {
+            CallError::Guest { message } => DispatchError::Guest { message },
+            other => DispatchError::Guest {
+                message: other.to_string(),
+            },
+        }))
+    }
+
+    fn call_direct(&mut self, function_id: &Uuid, call: Call) -> Result<CallResult, DispatchError> {
+        let function = self
+            .functions
+            .get_mut(function_id)
+            .ok_or(DispatchError::FunctionNotFound { id: *function_id })?;
+        // as `decode_arg` hands it: no module id
+        let call = Call {
+            module_id: None,
+            id: call.id,
+            args: call.args,
+        };
+        function(call).map_err(|e| match e {
+            CallError::Guest { message } => DispatchError::Guest { message },
+            other => DispatchError::Guest {
+                message: other.to_string(),
+            },
+        })
+    }
 }
 
 /// Assembles a [`HostModule`]: a generic module with an id, and arbitrary
@@ -180,7 +246,8 @@ impl Module for HostModule {
 /// ```
 pub struct ModuleBuilder {
     id: Uuid,
-    functions: HashMap<Uuid, ModuleFn>,
+    functions: crate::id_hash::IdMap<Uuid, ModuleFn>,
+    borrowed: crate::id_hash::IdMap<Uuid, BorrowedFn>,
     descriptions: Vec<FunctionDescription>,
 }
 
@@ -189,7 +256,8 @@ impl ModuleBuilder {
     pub fn new(id: Uuid) -> Self {
         Self {
             id,
-            functions: HashMap::new(),
+            functions: Default::default(),
+            borrowed: Default::default(),
             descriptions: Vec::new(),
         }
     }
@@ -231,11 +299,23 @@ impl ModuleBuilder {
         self.function(function_id, function)
     }
 
+    /// Answer the calls of `function_id` with their arguments lent too: `function` must answer as the function
+    /// attached under the same id does (a caller holding its arguments copies none of them).
+    pub fn borrowed_function(
+        mut self,
+        function_id: Uuid,
+        function: impl FnMut(Uuid, &[(Uuid, &Value)]) -> Result<CallResult, CallError> + 'static,
+    ) -> Self {
+        self.borrowed.insert(function_id, Box::new(function));
+        self
+    }
+
     /// The finished module.
     pub fn build(self) -> HostModule {
         HostModule {
             id: self.id,
             functions: self.functions,
+            borrowed: self.borrowed,
             descriptions: self.descriptions,
         }
     }

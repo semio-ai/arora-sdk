@@ -4,6 +4,15 @@ All notable changes to `arora-behavior`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [10.2.0] - Unreleased
+
+### Added
+
+- `BehaviorInterpreter::prepare`: what the next `tick` would make ready
+  before ticking (a tree's lowering), done now, so that tick only ticks; a
+  host with a hard step budget calls it before its first step. The default
+  does nothing, and the behavior is the same with or without it.
+
 ## [10.1.0] - 2026-10-30
 
 ### Added
