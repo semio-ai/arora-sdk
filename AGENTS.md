@@ -347,6 +347,7 @@ the rules.
 | `arora-bridge-ws` | The open local bridge: JSON messages over a local WebSocket |
 | `arora-bridge-ros2`, `arora-msgs-ros2` | The ROS 2 bridge; ROS 2 messages, their CDR codec and type hashes |
 | `arora-hal-ros2`, `arora-hal-restful` | Robot HALs and their runners `arora-ros2`, `arora-restful` (unpublished) |
+| `arora-robot-suite` | The robot suite: robot fixtures, the cases recorded on them, and the harness checking Arora against them (unpublished) |
 | `arora-web` | The device in a browser, for JavaScript |
 | `arora-cli` | Load a module and call one of its functions from the command line (unpublished) |
 | `arora-animation`, `arora-animation-module` | Animations and their exact evaluation; the module `@arora/animation` |
