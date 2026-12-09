@@ -728,6 +728,7 @@ name = "arora-simple-data-store"
 version = "3.2.1"
 dependencies = [
  "arora-types",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
