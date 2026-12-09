@@ -141,7 +141,7 @@ layers depend on each other. Crates marked † are not published to crates.io.
 | **Modules** | [`arora-engine`](crates/arora-engine/readme.md) loads and calls them · [`arora-module`](crates/arora-module/readme.md) declares one in Rust · [`arora-module-authoring`](crates/arora-module-authoring/cli/readme.md) generates one from a `module.yaml` · [`arora-registry`](crates/arora-registry/readme.md) the type registry |
 | **Behaviors** | [`arora-behavior-tree`](crates/arora-behavior-tree/readme.md) behavior trees, as text, Groot XML or YAML |
 | **Bridges** | [`arora-bridge-ws`](crates/arora-bridge-ws/README.md) the open local bridge · [`arora-bridge-ros2`](crates/arora-bridge-ros2/README.md) ROS 2 · [`arora-msgs-ros2`](crates/arora-msgs-ros2/README.md) ROS 2 messages |
-| **Robots** | [`arora-hal-ros2`](crates/arora-hal-ros2/readme.md)† · [`arora-hal-restful`](crates/arora-hal-restful/readme.md)† |
+| **Robots** | [`arora-hal-ros2`](crates/arora-hal-ros2/readme.md)† · [`arora-hal-restful`](crates/arora-hal-restful/readme.md)† · [`arora-robot-suite`](crates/arora-robot-suite/README.md)† the robot suite |
 | **Front ends** | [`arora-web`](crates/arora-web/readme.md) the device in a browser · [`arora-cli`](crates/arora-cli/readme.md)† call a module from the command line |
 | **Libraries** | [`arora-animation`](crates/arora-animation/readme.md) and the module [`@arora/animation`](modules/animation/readme.md) · [`arora-geometry`](crates/arora-geometry/README.md) · [`arora-graphics-types`](crates/arora-graphics-types/README.md) · [`arora-dataflow-nodes`](crates/arora-dataflow-nodes/README.md) |
 

@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "recordedBy": "hand",
+  "cases": [
+    {
+      "level": "static",
+      "name": "chains",
+      "outputs": {
+        "exact": {
+          "chains": [
+            "arm"
+          ],
+          "chains/arm/kind": "serial",
+          "chains/arm/joints": [
+            "arm-shoulder",
+            "arm-elbow"
+          ]
+        },
+        "closed-form": {
+          "chains/arm/joints/arm-shoulder/min": -1.5,
+          "chains/arm/joints/arm-shoulder/max": 1.5,
+          "chains/arm/joints/arm-shoulder/default": 0.25,
+          "chains/arm/joints/arm-elbow/min": 0,
+          "chains/arm/joints/arm-elbow/max": 2.5,
+          "chains/arm/joints/arm-elbow/default": 2.5
+        }
+      }
+    }
+  ]
+}
