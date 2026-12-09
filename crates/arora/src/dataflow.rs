@@ -96,3 +96,14 @@ impl CallBridge for NoModules {
         })
     }
 }
+
+/// The dataflow nodes a compiled tree computes in place: the scalar
+/// arithmetic, logic and comparisons of `@arora/dataflow`, through their
+/// [`scalar_plan`](arora_dataflow_nodes::functions::scalar_plan), which
+/// answers as their call does, to the bit, or leaves the call to answer.
+pub(crate) fn inlining() -> arora_behavior_tree::compiled::Inlining {
+    Rc::new(|function, parameters| {
+        let plan = arora_dataflow_nodes::functions::scalar_plan(function, parameters)?;
+        Some(Box::new(move |values| plan.eval(values)))
+    })
+}

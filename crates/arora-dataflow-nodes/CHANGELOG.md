@@ -22,6 +22,11 @@ format continues there, in `vizij-graph-core` 4.
   the numbers it holds. In a structure only an `ArrayF32` flattens, as a
   structure keeps the field types it declares.
 
+- `functions::scalar_plan(function, parameters) -> Option<ScalarPlan>`: a
+  tree's calls of a scalar node with those parameters, resolved once;
+  `ScalarPlan::eval` answers their values as the call does, to the bit, or
+  says it does not: what a compiled tree computes in place.
+
 ### Changed
 
 - **Breaking:** `Params` has the `spawn_on_load` field. A `Params` built

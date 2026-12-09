@@ -33,6 +33,18 @@ activation afresh, as BehaviorTree.CPP halts it.
 - A module function declaring `activated: bool`, left unbound by its node,
   is passed `true` on the first tick of each of the node's activations and
   `false` on the next (`ACTIVATED_PARAM_NAME`).
+- `compiled`: a behavior tree compiled to a flat program. `CompiledTree`
+  holds the attached nodes in an array, each with its arguments, children
+  and reads resolved once, its activity in flags and its tree-local cells
+  side by side in one array; its detached nodes are
+  evaluated as the interpreter evaluates them. A tick of it does what a tick
+  of the interpreter does, to the same store writes in the same order, with
+  less work. `CompiledInterpreter` runs one as a device's behavior: it loads
+  a graph, compiles it at the next tick (or `prepare`), writes the
+  behavior's revision, and hosts no task run and takes no edit. A tree with
+  a task-run node is refused. `Inlining` names the
+  pure functions a compiled tree's detached nodes compute in place rather
+  than call (`with_inlining`).
 - `text::load(text, &functions)`: the `Graph` a text says, or every error
   at its `line:column`, as `load_behavior_tree_text` reports them; what a
   runtime loads through its interpreter.
