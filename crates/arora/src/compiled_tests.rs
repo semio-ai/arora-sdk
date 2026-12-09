@@ -264,6 +264,24 @@ fn same_on_both(text: &str, seed: u64, steps: usize) {
                 }
             }
         }
+        match rng.next() % 5 {
+            0 => {
+                inputs.unset.insert(Key::from("in/v"));
+            }
+            1 => {
+                inputs.set.insert(
+                    Key::from("in/v"),
+                    Some(Value::ArrayF32(vec![rng.unit() as f32])),
+                );
+            }
+            2 => {}
+            _ => {
+                inputs.set.insert(
+                    Key::from("in/v"),
+                    Some(Value::ArrayF32((0..3).map(|_| rng.unit() as f32).collect())),
+                );
+            }
+        }
         if key_flag(&mut rng) {
             inputs
                 .set
@@ -337,6 +355,10 @@ const MIXED: &str = r#"parallel
     sequence
       boom(x: {in/c})
       is_true(value: lessthan(lhs: @h._ret, rhs: 0.3f64))
+  sequence
+    unpack(values: {in/v}, out_0: {.v0}, out_2: {out/v2})
+    is_true(value: greaterthan(lhs: {.v0}, rhs: 0.5f32))
+    set_string(variable: {out/mode}, value: "unpacked")
   timeout(seconds: 0.05, t: {arora/time})
     fallback_star
       inverter

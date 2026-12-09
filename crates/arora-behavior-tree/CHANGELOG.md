@@ -41,7 +41,7 @@ activation afresh, as BehaviorTree.CPP halts it.
   less work. `CompiledInterpreter` runs one as a device's behavior: it loads
   a graph, compiles it at the next tick (or `prepare`), writes the
   behavior's revision, and hosts no task run and takes no edit. A tree with
-  a task-run node, `unpack` or `scatter` is refused. `Inlining` names the
+  a task-run node is refused. `Inlining` names the
   pure functions a compiled tree's detached nodes compute in place rather
   than call (`with_inlining`).
 - `text::load(text, &functions)`: the `Graph` a text says, or every error

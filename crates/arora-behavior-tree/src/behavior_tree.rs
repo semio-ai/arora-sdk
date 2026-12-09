@@ -90,7 +90,7 @@ pub struct BehaviorTree {
 
 /// Where a data node writes, bound when the tree is loaded.
 #[derive(Clone)]
-enum Outputs {
+pub(crate) enum Outputs {
     /// An `Unpack` node's output cells, by port index up to its last bound
     /// port: `None` for an unbound port.
     Ports(Rc<[Option<VariableCell>]>),
