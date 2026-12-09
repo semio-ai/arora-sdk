@@ -57,7 +57,7 @@ arora-engine = { path = "../arora-engine", version = "7.2", default-features = f
 # 10.1: the interpreter answers `read` and writes the behavior's revision.
 arora-behavior-tree = { path = "../arora-behavior-tree", version = "11" }
 # 10.1: `interpreter_module::READ`, `LoadedBehavior`.
-arora-behavior = { path = "../arora-behavior", version = "10.1" }
+arora-behavior = { path = "../arora-behavior", version = "10.2" }
 # 3.8: `PrimitiveKind::from_id`.
 arora-types = { path = "../arora-types", version = "3.8" }
 # 2.1: `LocalRegistry::module_at`, `missing_dependencies`.

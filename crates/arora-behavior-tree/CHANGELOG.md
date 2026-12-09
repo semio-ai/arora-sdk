@@ -47,6 +47,13 @@ activation afresh, as BehaviorTree.CPP halts it.
   child it had reached; a halted `retry` has made no attempt. An edit keeps
   which nodes are active for the nodes it leaves in place.
 - Groot reads a native's optional ports when it has no required one.
+- A tick does less, with the same result: each node's arguments are resolved
+  when the tree is lowered (no lookup per tick), a node ticks its children
+  directly rather than through the engine's callable registry, a leaf passes
+  its arguments as values (`arora_call_values`), which an in-process host
+  function takes lent, and an error is formatted only when raised.
+- `BehaviorTreeInterpreter` implements `prepare`: a changed graph is lowered
+  then rather than in the next tick.
 
 ## [10.1.0] - 2026-10-30
 

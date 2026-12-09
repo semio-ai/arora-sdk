@@ -39,7 +39,7 @@ use arora_types::record::ty::{FrozenTy, PrimitiveKind};
 use arora_types::AroraType;
 use arora_types::{
     call::Call,
-    value::{ConversionError, StructureField, Value},
+    value::{ConversionError, Value},
 };
 use error::BehaviorTreeError;
 use schema::{CallExpression, Expression, Node, NodeParameterId, _RET_PARAM_ID};
@@ -502,7 +502,8 @@ fn register_ticks(
             TraceTick::No
         },
         &mut callables,
-    );
+    )
+    .map(|child| child.id);
     match root {
         Ok(root) => Ok((root, callables)),
         Err(error) => {
@@ -556,13 +557,14 @@ fn setup_tick_function(
     // Every callable registered on behalf of this (sub)tree, collected so the
     // registration can be undone when the lowering is replaced.
     callables: &mut Vec<CallableId>,
-) -> Result<TickId, BehaviorTreeError> {
+) -> Result<Child, BehaviorTreeError> {
     let nof_children = node
         .children
         .as_ref()
         .map(|children| children.len())
         .unwrap_or(0);
     let mut children_ticks: Vec<TickId> = Vec::with_capacity(nof_children);
+    let mut direct: Vec<Child> = Vec::with_capacity(nof_children);
     if let Some(children) = &node.children {
         for child_id in children {
             let child_node = node_index
@@ -586,16 +588,34 @@ fn setup_tick_function(
                 trace,
                 callables,
             )?;
-            children_ticks.push(tick_function_with_id);
+            children_ticks.push(tick_function_with_id.id);
+            direct.push(tick_function_with_id);
         }
     }
-    let tick_function: Rc<dyn Callable> = Rc::new(TickFunction {
+    let argument_order: Rc<[Uuid]> =
+        crate::display::ordered(&node.arguments, functions.get(&node.function))
+            .into_iter()
+            .map(|(parameter, _)| parameter)
+            .collect();
+    let tick_function: Rc<TickFunction> = Rc::new(TickFunction {
         node: node.clone(),
         function: functions.get(&node.function).cloned(),
         calls: Rc::new(call_signatures(&node, functions)?),
-        argument_order: crate::display::ordered(&node.arguments, functions.get(&node.function))
-            .into_iter()
-            .map(|(parameter, _)| parameter)
+        argument_order: argument_order.clone(),
+        plan: argument_order
+            .iter()
+            .map(|parameter| ArgPlan {
+                expression: node.arguments[parameter].clone(),
+                cell: node_arg_variables
+                    .get(&NodeParameterId {
+                        node: node.id,
+                        parameter: *parameter,
+                    })
+                    .cloned(),
+                optional: functions
+                    .get(&node.function)
+                    .is_some_and(|f| is_optional(&f.function, parameter)),
+            })
             .collect(),
         locals: variables.to_owned(),
         node_arg_variables: node_arg_variables.to_owned(),
@@ -603,6 +623,7 @@ fn setup_tick_function(
         detached,
         outputs: outputs.get(&node.id).cloned(),
         children: children_ticks,
+        direct,
         record: record.clone(),
         activated: functions
             .get(&node.function)
@@ -610,12 +631,32 @@ fn setup_tick_function(
         activity: activity.clone(),
         trace,
     });
-    let callable_id = caller.arora_register_callable(tick_function);
+    let callable_id = caller.arora_register_callable(tick_function.clone());
     let tick = TickId {
         callable_id: callable_id.id,
     };
     callables.push(callable_id);
-    Ok(tick)
+    Ok(Child {
+        id: tick,
+        f: tick_function,
+    })
+}
+
+/// A child node: its tick id (what a module function's `children` receive), and its tick function, which its parent
+/// ticks directly rather than through the engine's callable registry and a `Value` round trip (perf; the same tick,
+/// the same error, as `CallableId::tick` gives).
+#[derive(Clone)]
+struct Child {
+    id: TickId,
+    f: Rc<TickFunction>,
+}
+
+impl Tickable for Child {
+    fn tick(&self, caller: &mut dyn CallBridge) -> Result<Status, BehaviorTreeError> {
+        self.f
+            .tick(caller)
+            .map_err(|e| BehaviorTreeError::CallError(Into::<CallError>::into(e)))
+    }
 }
 
 /// Whether `function` is a node this crate ticks natively — a control node, a
@@ -654,9 +695,10 @@ fn tick_builtin(
     caller: &mut dyn CallBridge,
     scope: Scope,
     outputs: Option<&Outputs>,
-    child_tick_ids: &[TickId],
+    child_tick_ids: &[Child],
     node: &Node,
     first: bool,
+    resolved: (&[Uuid], &[ArgPlan]),
 ) -> Result<Option<Status>, BehaviorTreeError> {
     // An argument's value: a call or a selection is computed, a selection
     // applying its path, and any other argument reads the argument's cell, as
@@ -668,12 +710,18 @@ fn tick_builtin(
             node: node.id,
             parameter,
         };
-        let expression = node.arguments.get(&parameter).ok_or_else(|| {
-            BehaviorTreeError::InconsistentTreeError {
-                message: format!("{node_parameter} has no argument"),
-            }
-        })?;
-        let cell = scope.node_parameters_variables.get(&node_parameter);
+        // the argument as lowering resolved it (perf: no hash lookups), else looked up
+        let (expression, cell) = match resolved.0.iter().position(|p| *p == parameter) {
+            Some(at) => (&resolved.1[at].expression, resolved.1[at].cell.as_ref()),
+            None => (
+                node.arguments.get(&parameter).ok_or_else(|| {
+                    BehaviorTreeError::InconsistentTreeError {
+                        message: format!("{node_parameter} has no argument"),
+                    }
+                })?,
+                scope.node_parameters_variables.get(&node_parameter),
+            ),
+        };
         let value = match (expression, cell) {
             (Expression::Call(_) | Expression::Select { .. }, _) | (_, None) => {
                 compute_expression(scope, expression, caller, &node_parameter)?
@@ -834,11 +882,12 @@ fn tick_builtin(
                     return Ok(Some(latched));
                 }
             }
-            let child = child_tick_ids
-                .first()
-                .ok_or(BehaviorTreeError::InconsistentTreeError {
-                    message: format!("run-status decorator {} needs one child", node.id),
-                })?;
+            let child =
+                child_tick_ids
+                    .first()
+                    .ok_or_else(|| BehaviorTreeError::InconsistentTreeError {
+                        message: format!("run-status decorator {} needs one child", node.id),
+                    })?;
             let ticked = child.tick(caller);
             let out = get_node_parameter_variable(
                 &NodeParameterId {
@@ -1093,12 +1142,14 @@ fn tick(
     function: Option<&ModuleFunction>,
     calls: &FunctionIndex,
     argument_order: &[Uuid],
-    variables: Rc<RefCell<HashMap<Uuid, VariableCell>>>,
-    node_parameters_variables: Rc<crate::id_hash::IdMap<NodeParameterId, VariableCell>>,
+    plan: &[ArgPlan],
+    variables: &RefCell<HashMap<Uuid, VariableCell>>,
+    node_parameters_variables: &crate::id_hash::IdMap<NodeParameterId, VariableCell>,
     detached: (&Detached, Option<&[usize]>),
     outputs: Option<&Outputs>,
     child_tick_ids: &[TickId],
-    node: Rc<Node>,
+    direct: &[Child],
+    node: &Node,
     record: &trace::TickRecord,
     activated: (Option<Uuid>, bool),
     trace: TraceTick,
@@ -1119,7 +1170,7 @@ fn tick(
             pulls,
             Scope {
                 variables: &variables.borrow(),
-                node_parameters_variables: &node_parameters_variables,
+                node_parameters_variables,
                 calls,
             },
             caller,
@@ -1131,13 +1182,14 @@ fn tick(
         caller,
         Scope {
             variables: &variables.borrow(),
-            node_parameters_variables: &node_parameters_variables,
+            node_parameters_variables,
             calls,
         },
         outputs,
-        child_tick_ids,
-        &node,
+        direct,
+        node,
         activated.1,
+        (argument_order, plan),
     )?;
     if let Some(status) = builtin {
         trace_line(status);
@@ -1150,13 +1202,9 @@ fn tick(
         }))?;
     let function = &module_function.function;
 
-    let mut call = Call {
-        module_id: Some(module_function.module_id),
-        id: node.function,
-        args: Vec::with_capacity(
-            node.arguments.len() + if node.children.is_some() { 1 } else { 0 },
-        ),
-    };
+    // the arguments by parameter id: lent to a dataflow node's call, boxed into a `Call` for any other
+    let mut args: Vec<(Uuid, Value)> =
+        Vec::with_capacity(node.arguments.len() + if node.children.is_some() { 2 } else { 1 });
 
     let nof_children = node
         .children
@@ -1167,18 +1215,18 @@ fn tick(
 
     if node.children.is_some() {
         // Check the presence of the `children` parameter, which must be the first one.
-        let first_parameter_id = function.parameter_ordering.first().ok_or(
+        let first_parameter_id = function.parameter_ordering.first().ok_or_else(|| {
             BehaviorTreeError::MissingChildrenParameter {
                 node: node.id.to_owned(),
                 function: node.function.to_owned(),
-            },
-        )?;
-        let first_parameter = function.parameters.get(first_parameter_id).ok_or(
+            }
+        })?;
+        let first_parameter = function.parameters.get(first_parameter_id).ok_or_else(|| {
             BehaviorTreeError::MissingChildrenParameter {
                 node: node.id,
                 function: node.function.to_owned(),
-            },
-        )?;
+            }
+        })?;
         if first_parameter.name != "children" {
             Err(BehaviorTreeError::MissingChildrenParameter {
                 node: node.id,
@@ -1188,7 +1236,7 @@ fn tick(
         let first_parameter_type_id = first_parameter
             .ty
             .as_array()
-            .ok_or(BehaviorTreeError::MissingChildrenParameter {
+            .ok_or_else(|| BehaviorTreeError::MissingChildrenParameter {
                 node: node.id,
                 function: node.function.to_owned(),
             })?
@@ -1202,19 +1250,20 @@ fn tick(
         }
 
         // Pass the tick ids of the children.
-        call.args.push(StructureField {
-            id: *first_parameter_id,
-            value: Box::new(Value::array_of_type::<TickId>(
+        args.push((
+            *first_parameter_id,
+            Value::array_of_type::<TickId>(
                 child_tick_ids.iter().copied().map(Value::from).collect(),
-            )),
-        })
+            ),
+        ))
     }
 
     // Resolving the remaining parameters, and passing them.
     // A local map of variables is maintained to update them when if mutated.
     // Some of them were setup to be shared, but it is transparent here.
     // They are indexed by parameter id.
-    let mut locals = HashMap::<Uuid, VariableCell>::new();
+    // a few parameters: a list, not a hash map (perf)
+    let mut locals: Vec<(Uuid, VariableCell, bool)> = Vec::with_capacity(argument_order.len());
     // Arguments read through a selection: the function receives the selected
     // part. A selection is read-only — the interpreter refuses one on a
     // mutable parameter — so a mutation reported for it is not written back
@@ -1224,17 +1273,19 @@ fn tick(
         let variables = variables.borrow();
         let scope = Scope {
             variables: &variables,
-            node_parameters_variables: &node_parameters_variables,
+            node_parameters_variables,
             calls,
         };
-        for param_id in argument_order {
-            let value_expression = &node.arguments[param_id];
+        for (param_id, plan) in argument_order.iter().zip(plan) {
+            let value_expression = &plan.expression;
             let node_parameter = NodeParameterId {
                 node: node.id.to_owned(),
                 parameter: param_id.to_owned(),
             };
-            let variable =
-                get_node_parameter_variable(&node_parameter, &node_parameters_variables)?;
+            let variable = match &plan.cell {
+                Some(cell) => cell,
+                None => get_node_parameter_variable(&node_parameter, node_parameters_variables)?,
+            };
 
             // A call is computed into the argument's cell.
             if matches!(value_expression, Expression::Call(_)) {
@@ -1243,7 +1294,7 @@ fn tick(
             };
 
             if param_id == &_RET_PARAM_ID {
-                locals.insert(*param_id, variable.clone());
+                locals.push((*param_id, variable.clone(), plan.optional));
                 continue;
             }
             let value = if let Expression::Select { .. } = value_expression {
@@ -1257,44 +1308,42 @@ fn tick(
                 )?)
                 .filter(|value| *value != Value::Unit)
             } else {
-                locals.insert(*param_id, variable.clone());
+                locals.push((*param_id, variable.clone(), plan.optional));
                 variable.get()
             };
-            call.args.push(StructureField {
-                id: *param_id,
-                value: Box::new(argument_value(value, is_optional(function, param_id))),
-            });
+            args.push((*param_id, argument_value(value, plan.optional)));
         }
     }
     if let (Some(parameter), first) = activated {
-        call.args.push(StructureField {
-            id: parameter,
-            value: Box::new(Value::Boolean(first)),
-        });
+        args.push((parameter, Value::Boolean(first)));
     }
 
+    // The arguments as values: a bridge answering in process lends them to a
+    // host function that takes them so, rather than boxing each one.
     let result = caller
-        .arora_call(call)
+        .arora_call_values(Some(module_function.module_id), node.function, args)
         .map_err(BehaviorTreeError::CallError)?;
 
     for mutated in result.mutated {
         if selected.contains(&mutated.id) {
             continue;
         }
-        let variable = locals
-            .get(&mutated.id)
-            .ok_or(BehaviorTreeError::InternalError {
+        let (variable, optional) = locals
+            .iter()
+            .find(|(id, _, _)| *id == mutated.id)
+            .map(|(_, cell, optional)| (cell, *optional))
+            .ok_or_else(|| BehaviorTreeError::InternalError {
                 message: format!(
                     "mutated parameter {} does not correspond to any local variable",
                     mutated.id
                 ),
             })?;
-        write_back(variable, *mutated.value, is_optional(function, &mutated.id));
+        write_back(variable, *mutated.value, optional);
     }
 
     // If the node has a _ret argument (function does not return a status),
     // write the return value to the bound variable.
-    let status = if let Some(var) = locals.get(&_RET_PARAM_ID) {
+    let status = if let Some((_, var, _)) = locals.iter().find(|(id, _, _)| *id == _RET_PARAM_ID) {
         write_back(var, result.ret.clone(), function.return_ty.is_option());
         Status::Success
     } else {
@@ -1456,6 +1505,13 @@ impl Tickable for CallableId {
 }
 
 /// The usual Tickable object in behavior trees, which is also Callable.
+/// A parameter of a node, resolved when the tree is lowered.
+struct ArgPlan {
+    expression: Expression,
+    cell: Option<VariableCell>,
+    optional: bool,
+}
+
 struct TickFunction {
     node: Rc<Node>,
     /// The module function the node calls, resolved against the device's
@@ -1470,6 +1526,9 @@ struct TickFunction {
     /// function's parameter order, then any others by id. A call in one
     /// argument runs before a call in the next, every tick.
     argument_order: Rc<[Uuid]>,
+    /// For each parameter of `argument_order`: its argument, its cell and whether it is optional, resolved once
+    /// (perf: no hash lookups per tick)
+    plan: Rc<[ArgPlan]>,
     locals: Rc<RefCell<HashMap<Uuid, VariableCell>>>,
     node_arg_variables: Rc<crate::id_hash::IdMap<NodeParameterId, VariableCell>>,
     detached: Rc<Detached>,
@@ -1478,6 +1537,8 @@ struct TickFunction {
     /// Where the node writes, for an `Unpack` or a `Scatter` node.
     outputs: Option<Outputs>,
     children: Vec<TickId>,
+    /// The same children, ticked directly
+    direct: Vec<Child>,
     /// Where the node records the status it returns, while a trace runs.
     record: Rc<trace::TickRecord>,
     /// The module function's `activated` parameter, which the node leaves
@@ -1495,12 +1556,14 @@ impl Tickable for TickFunction {
             self.function.as_ref(),
             &self.calls,
             &self.argument_order,
-            self.locals.clone(),
-            self.node_arg_variables.clone(),
+            &self.plan,
+            &self.locals,
+            &self.node_arg_variables,
             (&self.detached, self.pulls.as_deref()),
             self.outputs.as_ref(),
             &self.children,
-            self.node.clone(),
+            &self.direct,
+            &self.node,
             &self.record,
             (self.activated, !self.activity.was_active(self.node.id)),
             self.trace,
@@ -1740,7 +1803,7 @@ pub fn load_behavior_tree_nodes_with(
     let detached = Detached::new(detached_nodes, bindings, record.clone());
 
     Ok(BehaviorTree {
-        root: root.ok_or(BehaviorTreeError::InconsistentTreeError {
+        root: root.ok_or_else(|| BehaviorTreeError::InconsistentTreeError {
             message: "behavior tree has no nodes".to_string(),
         })?,
         node_index,
@@ -1780,7 +1843,7 @@ fn get_variable<'a>(
 ) -> Result<&'a VariableCell, BehaviorTreeError> {
     variables
         .get(variable_id)
-        .ok_or(BehaviorTreeError::VariableNotFound {
+        .ok_or_else(|| BehaviorTreeError::VariableNotFound {
             variable: variable_id.to_owned(),
             node: node_id.to_owned(),
         })
@@ -1872,7 +1935,7 @@ fn get_node_parameter_variable<'a>(
 ) -> Result<&'a VariableCell, BehaviorTreeError> {
     node_parameters_variables
         .get(node_parameter)
-        .ok_or(BehaviorTreeError::InconsistentTreeError {
+        .ok_or_else(|| BehaviorTreeError::InconsistentTreeError {
             message: format!("node parameter {} was not found", node_parameter),
         })
 }
@@ -1903,7 +1966,7 @@ pub(crate) fn setup_node_parameter_variable(
         }
         Expression::NodeArgument(other_node_parameter) => node_parameters_variables
             .get(other_node_parameter)
-            .ok_or(BehaviorTreeError::InconsistentTreeError {
+            .ok_or_else(|| BehaviorTreeError::InconsistentTreeError {
                 message: format!(
                     "node argument {} used by node argument {} was not found",
                     other_node_parameter,
@@ -2121,20 +2184,14 @@ fn call_expression(
             Some(cell) => written.push((arg_id, cell, optional)),
             None => unwritable.push(arg_id),
         }
-        args.push(StructureField {
-            id: arg_id,
-            value: Box::new(argument_value(
-                Some(value).filter(|value| *value != Value::Unit),
-                optional,
-            )),
-        });
+        args.push((
+            arg_id,
+            argument_value(Some(value).filter(|value| *value != Value::Unit), optional),
+        ));
     }
+    // lent to a host function that answers so (a dataflow node), boxed into a `Call` otherwise (perf)
     let result = caller
-        .arora_call(Call {
-            module_id: Some(module_id),
-            id: function_id,
-            args,
-        })
+        .arora_call_values(Some(module_id), function_id, args)
         .map_err(BehaviorTreeError::CallError)?;
     // Lowering refuses a mutable parameter fed by a selection or a call when
     // the call states its parameter; one it computes is checked here, when
