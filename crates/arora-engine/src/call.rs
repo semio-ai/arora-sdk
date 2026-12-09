@@ -1,4 +1,4 @@
-use std::{collections::HashMap, rc::Rc};
+use std::rc::Rc;
 
 use rand::{rng, Rng};
 use uuid::Uuid;
@@ -80,7 +80,7 @@ lazy_static::lazy_static! {
 }
 
 pub struct CallableRegistry {
-    callables_by_id: HashMap<CallableId, Rc<dyn Callable>>,
+    callables_by_id: crate::id_hash::IdMap<CallableId, Rc<dyn Callable>>,
 }
 
 impl Default for CallableRegistry {
@@ -92,7 +92,7 @@ impl Default for CallableRegistry {
 impl CallableRegistry {
     pub fn new() -> Self {
         Self {
-            callables_by_id: HashMap::new(),
+            callables_by_id: Default::default(),
         }
     }
 
@@ -111,16 +111,21 @@ impl CallableRegistry {
     }
 
     pub fn find_callable(&self, id: &CallableId) -> Result<Rc<dyn Callable>, CallError> {
-        let callable = self.callables_by_id.get(id).ok_or(CallError::Generic {
-            message: "cannot find callable".to_string(),
-        })?;
+        let callable = self
+            .callables_by_id
+            .get(id)
+            .ok_or_else(|| CallError::Generic {
+                message: "cannot find callable".to_string(),
+            })?;
         Ok(callable.clone())
     }
 
     pub fn unregister_callable(&mut self, id: &CallableId) -> Result<(), CallError> {
-        self.callables_by_id.remove(id).ok_or(CallError::Generic {
-            message: "cannot find callable".to_string(),
-        })?;
+        self.callables_by_id
+            .remove(id)
+            .ok_or_else(|| CallError::Generic {
+                message: "cannot find callable".to_string(),
+            })?;
         Ok(())
     }
 

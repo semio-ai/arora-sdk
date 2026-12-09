@@ -129,7 +129,7 @@ impl From<executor::LoadModuleError> for ReloadModuleError {
 /// It consists of a set of [`Executor`]s and [`Module`]s.
 pub struct Engine {
     executors: HashMap<&'static str, Box<dyn Executor>>,
-    modules: HashMap<Uuid, Loaded>,
+    modules: crate::id_hash::IdMap<Uuid, Loaded>,
     callables: CallableRegistry,
     /// The limits of a guest module whose own are not set.
     guest_limits: GuestLimits,
@@ -165,7 +165,7 @@ impl Engine {
     ) -> Pin<Box<Engine>> {
         let mut ret = Box::pin(Engine {
             executors,
-            modules: HashMap::new(),
+            modules: Default::default(),
             callables: CallableRegistry::new(),
             guest_limits,
             module_limits: HashMap::new(),
@@ -449,8 +449,6 @@ impl Engine {
         function_id: &Uuid,
         arg: &[u8],
     ) -> Result<Box<[u8]>, DispatchError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let (deadline, budget) = self.call_deadline(module_id);
         let module = self
             .modules
             .get_mut(module_id)
@@ -466,6 +464,12 @@ impl Engine {
         };
         #[cfg(not(target_arch = "wasm32"))]
         if guest {
+            // the clock is read for a guest's call only (a host module's call has no deadline)
+            let (deadline, budget) = self.call_deadline(module_id);
+            let module = self
+                .modules
+                .get_mut(module_id)
+                .expect("the module, found above");
             // A module called again while its call is under way ends by that
             // call's deadline, or its caller's if earlier: its own budget,
             // counted anew, would extend the call under way. A tighter
@@ -578,6 +582,15 @@ impl CallBridge for Engine {
             message: "call is missing its module id".to_string(),
         })?;
         let call_id = call.id;
+        // a host module: called directly, no buffer round trip (and no deadline: a host call has none)
+        if let Some(loaded) = self.modules.get_mut(&module) {
+            if loaded.signatures.is_none() && loaded.module.direct() {
+                return loaded
+                    .module
+                    .call_direct(&call_id, call)
+                    .map_err(Into::<CallError>::into);
+            }
+        }
         let result_data = self
             .dispatch(&module, &call_id, serialize_to_arg(call).as_ref())
             .map_err(Into::<CallError>::into)?;
@@ -601,7 +614,7 @@ impl CallBridge for Engine {
                     mutated.push(field);
                 }
             }
-            let ret = ret.ok_or(CallError::Internal {
+            let ret = ret.ok_or_else(|| CallError::Internal {
                 message: "call result did not contain a return value".to_string(),
             })?;
             Ok(CallResult { ret, mutated })
@@ -610,6 +623,62 @@ impl CallBridge for Engine {
                 message: "returned data was not a structure".to_string(),
             })
         }
+    }
+
+    fn arora_call_borrowed(
+        &mut self,
+        module_id: Option<Uuid>,
+        id: Uuid,
+        args: &[(Uuid, &Value)],
+    ) -> Result<CallResult, CallError> {
+        // a host module answering lent arguments: no copy, no buffer
+        if let Some(loaded) = module_id.and_then(|m| self.modules.get_mut(&m)) {
+            if loaded.signatures.is_none() && loaded.module.direct() {
+                if let Some(result) = loaded.module.call_direct_borrowed(&id, args) {
+                    return result.map_err(Into::<CallError>::into);
+                }
+            }
+        }
+        self.arora_call(Call {
+            module_id,
+            id,
+            args: args
+                .iter()
+                .map(|(id, value)| arora_types::value::StructureField {
+                    id: *id,
+                    value: Box::new((*value).clone()),
+                })
+                .collect(),
+        })
+    }
+
+    fn arora_call_values(
+        &mut self,
+        module_id: Option<Uuid>,
+        id: Uuid,
+        args: Vec<(Uuid, Value)>,
+    ) -> Result<CallResult, CallError> {
+        // a host module answering lent arguments: lent, not boxed
+        if let Some(loaded) = module_id.and_then(|m| self.modules.get_mut(&m)) {
+            if loaded.signatures.is_none() && loaded.module.direct() {
+                let lent: Vec<(Uuid, &Value)> =
+                    args.iter().map(|(id, value)| (*id, value)).collect();
+                if let Some(result) = loaded.module.call_direct_borrowed(&id, &lent) {
+                    return result.map_err(Into::<CallError>::into);
+                }
+            }
+        }
+        self.arora_call(Call {
+            module_id,
+            id,
+            args: args
+                .into_iter()
+                .map(|(id, value)| arora_types::value::StructureField {
+                    id,
+                    value: Box::new(value),
+                })
+                .collect(),
+        })
     }
 
     fn arora_register_callable(&mut self, callable: Rc<dyn Callable>) -> CallableId {
@@ -632,6 +701,24 @@ impl CallBridge for PinnedEngine {
         self.deref_mut().arora_call(call)
     }
 
+    fn arora_call_borrowed(
+        &mut self,
+        module_id: Option<Uuid>,
+        id: Uuid,
+        args: &[(Uuid, &Value)],
+    ) -> Result<CallResult, CallError> {
+        self.deref_mut().arora_call_borrowed(module_id, id, args)
+    }
+
+    fn arora_call_values(
+        &mut self,
+        module_id: Option<Uuid>,
+        id: Uuid,
+        args: Vec<(Uuid, Value)>,
+    ) -> Result<CallResult, CallError> {
+        self.deref_mut().arora_call_values(module_id, id, args)
+    }
+
     fn arora_register_callable(&mut self, callable: Rc<dyn Callable>) -> CallableId {
         self.deref_mut().arora_register_callable(callable)
     }
@@ -649,6 +736,74 @@ impl CallBridge for PinnedEngine {
 mod tests {
     use super::*;
     use crate::module::ModuleBuilder;
+
+    /// A host function given a lent form answers lent calls with it, and its
+    /// owned form answers the rest; one without a lent form answers every
+    /// call, its arguments copied into the call. Each answer is the one the
+    /// call's buffers would carry.
+    #[test]
+    fn host_functions_answer_lent_arguments() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let mut engine = EngineBuilder::new().build();
+        let module_id = Uuid::from_u128(1);
+        let (lending, owning) = (Uuid::from_u128(2), Uuid::from_u128(3));
+        let parameter = Uuid::from_u128(4);
+        let lent_calls = Rc::new(Cell::new(0));
+        let double = |value: &Value| match value {
+            Value::I32(n) => Ok(CallResult {
+                ret: Value::I32(n * 2),
+                mutated: Vec::new(),
+            }),
+            _ => Err(CallError::Guest {
+                message: "expected an i32".to_string(),
+            }),
+        };
+        let module = ModuleBuilder::new(module_id)
+            .function(lending, move |call: Call| double(&call.args[0].value))
+            .borrowed_function(lending, {
+                let lent_calls = lent_calls.clone();
+                move |_, args| {
+                    lent_calls.set(lent_calls.get() + 1);
+                    double(args[0].1)
+                }
+            })
+            .function(owning, move |call: Call| double(&call.args[0].value))
+            .build();
+        engine.register_module(module.id(), Box::new(module));
+
+        let n = Value::I32(21);
+        for function in [lending, owning] {
+            let owned = engine
+                .arora_call(Call {
+                    module_id: Some(module_id),
+                    id: function,
+                    args: vec![arora_types::value::StructureField {
+                        id: parameter,
+                        value: Box::new(n.clone()),
+                    }],
+                })
+                .unwrap();
+            let lent = engine
+                .arora_call_borrowed(Some(module_id), function, &[(parameter, &n)])
+                .unwrap();
+            let values = engine
+                .arora_call_values(Some(module_id), function, vec![(parameter, n.clone())])
+                .unwrap();
+            assert_eq!(owned.ret, Value::I32(42));
+            assert_eq!(lent.ret, owned.ret);
+            assert_eq!(values.ret, owned.ret);
+        }
+        assert_eq!(lent_calls.get(), 2, "the lent form answered the lent calls");
+        // A failure is the same failure whichever way the call came.
+        let wrong = Value::Boolean(true);
+        let owned = engine.arora_call_borrowed(Some(module_id), owning, &[(parameter, &wrong)]);
+        let lent = engine.arora_call_borrowed(Some(module_id), lending, &[(parameter, &wrong)]);
+        assert_eq!(
+            format!("{:?}", owned.unwrap_err()),
+            format!("{:?}", lent.unwrap_err())
+        );
+    }
 
     #[test]
     fn function_modules_dispatch_like_loaded_modules() {

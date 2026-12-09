@@ -28,6 +28,8 @@ All notable changes to `arora`. The format follows
   `retry`, `inverter`, `fallback_star`, `timeout` and `is_true` are native;
   a module function may declare `activated: bool` to be told the first tick
   of each activation.
+- The dataflow nodes answer a call with its arguments lent (arora-engine
+  7.2's `borrowed_function`), so a tree's call of one copies none of them.
 
 ## [18.0.0] - 2026-10-30
 

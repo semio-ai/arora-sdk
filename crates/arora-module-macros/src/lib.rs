@@ -713,8 +713,9 @@ fn function_items(export: &Export, callee: Callee) -> syn::Result<TokenStream2> 
         };
         quote! {
           let #mutability #ident = {
-            let __value = call.args.iter().find(|field| field.id == ids::#c)
-              .map(|field| (*field.value).clone())
+            // moved out of the owned call, not copied (perf)
+            let __value = call.args.iter_mut().find(|field| field.id == ids::#c)
+              .map(|field| ::std::mem::replace(&mut *field.value, arora_types::value::Value::Unit))
               #absent;
             #decode
           };
@@ -795,7 +796,8 @@ fn function_items(export: &Export, callee: Callee) -> syn::Result<TokenStream2> 
       /// The invocation: arguments out of the call by parameter id, the
       /// implementation, the result back. Shared by every way the function is
       /// reached — the ABI differs, the marshalling does not.
-      pub fn invoke #generics (#this call: arora_types::call::Call) -> ::std::result::Result<arora_types::call::CallResult, arora_types::call::CallError> {
+      #[allow(unused_mut)]
+      pub fn invoke #generics (#this mut call: arora_types::call::Call) -> ::std::result::Result<arora_types::call::CallResult, arora_types::call::CallError> {
         let mut __mutated: ::std::vec::Vec<arora_types::value::StructureField> = ::std::vec::Vec::new();
         #(#decode_params)*
         let __ret = #call;
