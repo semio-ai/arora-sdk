@@ -4,6 +4,12 @@ All notable changes to `arora`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [19.0.0-beta.1] - Unreleased
+
+Opens the 19.0.0 beta line on `a19/profiles`. Profiles, which replace
+animatables, ship in this beta. Until they land, it is 18.0.0 under a new
+number.
+
 ## [18.0.0] - 2026-10-30
 
 A runtime built with Semio Studio carries the device's Studio bridge from its
