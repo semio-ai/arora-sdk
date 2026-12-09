@@ -4,6 +4,24 @@ All notable changes to `arora-engine`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [7.2.0] - Unreleased
+
+### Added
+
+- `ModuleBuilder::borrowed_function`: a host function's answer to a call whose
+  arguments are lent, beside its owned form under the same id; the engine's
+  `arora_call_borrowed` and `arora_call_values` lend the arguments to it
+  rather than copying them into a `Call`.
+- `Module::direct`, `call_direct` and `call_direct_borrowed`, with defaults: a
+  module in the host's process answers a call without the buffer codec.
+
+### Changed
+
+- A host module's call skips the buffer round trip and the clock read of a
+  guest's deadline, and answers as before: the same result, the same errors.
+- Modules and callables are found by an id hasher folding the id's words
+  rather than SipHash's rounds.
+
 ## [7.1.0] - 2026-10-29
 
 ### Changed

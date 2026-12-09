@@ -837,13 +837,9 @@ impl BehaviorTreeInterpreter {
     }
 }
 
-impl BehaviorInterpreter for BehaviorTreeInterpreter {
-    fn tick(&mut self, ctx: &mut BehaviorContext) -> Result<BehaviorStatus, BehaviorError> {
-        self.ticks += 1;
-        // The halted runs' terminal status first: this tick owns the store.
-        self.write_halts(ctx.store)?;
-        self.write_revision(ctx.store)?;
-
+impl BehaviorTreeInterpreter {
+    /// The graph changed: its lowering replaced (the first part of a tick; all of `prepare`).
+    fn lower_if_dirty(&mut self, ctx: &mut BehaviorContext) -> Result<(), BehaviorError> {
         // The graph changed: replace the lowering. Finished fragments leave
         // first. The new tree is lowered beside the old one; once it is, it
         // takes over the old one's state but for the fresh nodes, then the old
@@ -890,7 +886,11 @@ impl BehaviorInterpreter for BehaviorTreeInterpreter {
             // Pruning the finished runs may have changed the main behavior.
             self.write_revision(ctx.store)?;
         }
+        Ok(())
+    }
 
+    /// The lowered tree's tick (the rest of a tick).
+    fn tick_lowered(&mut self, ctx: &mut BehaviorContext) -> Result<BehaviorStatus, BehaviorError> {
         // One runtime tick is one tree tick. The runner's own status is not an
         // interpreter outcome — the scaffold is a standing policy, so the
         // interpreter stays `Running` (it is never dropped).
@@ -923,6 +923,23 @@ impl BehaviorInterpreter for BehaviorTreeInterpreter {
         reported.map_err(behavior_error)?;
 
         Ok(BehaviorStatus::Running)
+    }
+}
+
+impl BehaviorInterpreter for BehaviorTreeInterpreter {
+    /// The lowering a changed graph needs, done now rather than in the next tick (the default tree's first tick took
+    /// ~0.8 s on tealk's Atom): the next tick finds the tree lowered and only ticks it.
+    fn prepare(&mut self, ctx: &mut BehaviorContext) -> Result<(), BehaviorError> {
+        self.lower_if_dirty(ctx)
+    }
+
+    fn tick(&mut self, ctx: &mut BehaviorContext) -> Result<BehaviorStatus, BehaviorError> {
+        self.ticks += 1;
+        // The halted runs' terminal status first: this tick owns the store.
+        self.write_halts(ctx.store)?;
+        self.write_revision(ctx.store)?;
+        self.lower_if_dirty(ctx)?;
+        self.tick_lowered(ctx)
     }
 
     fn apply(&mut self, diff: GraphDiff) -> Result<(), BehaviorError> {

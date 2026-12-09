@@ -53,7 +53,9 @@ impl Activity {
     pub(crate) fn end_tick(&self, root: &Node, nodes: &HashMap<Uuid, Rc<Node>>) -> Vec<Uuid> {
         let ticked = std::mem::take(&mut *self.ticked.borrow_mut());
         let running = |id: &Uuid| ticked.get(id) == Some(&Status::Running);
-        let mut active = IdSet::default();
+        // sized as the last tick's: no rehash while it fills (perf)
+        let mut active =
+            IdSet::with_capacity_and_hasher(self.active.borrow().len(), Default::default());
         let mut stack = Vec::new();
         if ticked.contains_key(&root.id) {
             stack.push(root);
@@ -75,6 +77,11 @@ impl Activity {
             .collect();
         halted.sort_unstable();
         halted.dedup();
+        drop(active);
+        // the map back, emptied, its capacity kept for the next tick (perf)
+        let mut ticked = ticked;
+        ticked.clear();
+        *self.ticked.borrow_mut() = ticked;
         halted
     }
 

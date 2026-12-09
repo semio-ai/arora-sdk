@@ -28,8 +28,8 @@ harness = false
 arora-buffers = { path = "../arora-buffers", version = "3" }
 # 10.1: `BehaviorInterpreter::read`, `built_in::BEHAVIOR_REVISION`,
 # `TraceReport::revision`.
-arora-behavior = { path = "../arora-behavior", version = "10.1" }
-arora-types = { path = "../arora-types", version = "3.9" }
+arora-behavior = { path = "../arora-behavior", version = "10.2" }
+arora-types = { path = "../arora-types", version = "3.11" }
 # 3: on arora-behavior 10, whose `Status` it re-exports.
 arora-behavior-tree-types = { path = "../arora-behavior-tree-types", version = "3" }
 lazy_static = "1"

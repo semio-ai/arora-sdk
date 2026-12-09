@@ -52,13 +52,18 @@ pub(crate) fn modules() -> Vec<HostModule> {
             functions.sort_by_key(|function| function.function_id);
             let mut builder = ModuleBuilder::new(module_id);
             for function in functions {
+                let lent = nodes.clone();
                 let nodes = nodes.clone();
-                builder = builder.described_function(
-                    function.function_id,
-                    function.function_name.clone(),
-                    function.function.clone(),
-                    move |call| nodes.borrow_mut().call(call, &mut NoModules),
-                );
+                builder = builder
+                    .described_function(
+                        function.function_id,
+                        function.function_name.clone(),
+                        function.function.clone(),
+                        move |call| nodes.borrow_mut().call(call, &mut NoModules),
+                    )
+                    .borrowed_function(function.function_id, move |id, args| {
+                        lent.borrow_mut().call_borrowed(id, args, &mut NoModules)
+                    });
             }
             builder.build()
         })

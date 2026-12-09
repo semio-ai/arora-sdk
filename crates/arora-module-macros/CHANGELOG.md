@@ -4,6 +4,13 @@ All notable changes to `arora-module-macros`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [3.1.2] - Unreleased
+
+### Changed
+
+- A declared function's `invoke` moves each argument out of its call rather
+  than copying it.
+
 ## [3.1.1] - 2026-10-30
 
 ### Changed

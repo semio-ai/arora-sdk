@@ -149,13 +149,13 @@ mod tests {
             self.registered.remove(&callable_id.id);
         }
         fn arora_call_indirect(&mut self, callable_id: &CallableId) -> Result<Value, CallError> {
-            let callable =
-                self.registered
-                    .get(&callable_id.id)
-                    .cloned()
-                    .ok_or(CallError::Generic {
-                        message: format!("unknown callable {}", callable_id.id),
-                    })?;
+            let callable = self
+                .registered
+                .get(&callable_id.id)
+                .cloned()
+                .ok_or_else(|| CallError::Generic {
+                    message: format!("unknown callable {}", callable_id.id),
+                })?;
             callable.call(self)
         }
     }

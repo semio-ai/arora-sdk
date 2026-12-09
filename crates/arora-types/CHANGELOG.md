@@ -4,6 +4,14 @@ All notable changes to `arora-types`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [3.11.0] - Unreleased
+
+### Added
+
+- `CallBridge::arora_call_values`: a call with its arguments as values by
+  parameter id, which a bridge answering in process may lend to the function
+  rather than box each one. By default it makes the owned `Call`.
+
 ## [3.10.0] - 2026-10-23
 
 ### Added

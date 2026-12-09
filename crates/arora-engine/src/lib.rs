@@ -5,6 +5,7 @@ pub mod call;
 pub mod compiled;
 pub mod component_layout;
 pub mod engine;
+mod id_hash;
 pub mod limits;
 pub mod load;
 pub mod module;
