@@ -728,6 +728,7 @@ dependencies = [
  "arora-kinematics-module",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

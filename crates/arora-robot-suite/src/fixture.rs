@@ -235,12 +235,18 @@ impl Fixture {
     }
 }
 
-/// Every robot folder under `root/robots`, sorted by name.
+/// Every robot folder under `root/robots`, sorted by name. Hidden entries,
+/// whose names start with `.` (a `.gitkeep` holding an empty folder), are
+/// skipped; anything else must be a folder.
 pub(crate) fn robot_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     let robots = root.join("robots");
     let mut dirs = Vec::new();
     for entry in fs::read_dir(&robots).with_context(|| format!("reading {}", robots.display()))? {
-        let path = entry?.path();
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
         ensure!(path.is_dir(), "{} is not a robot's folder", path.display());
         dirs.push(path);
     }
@@ -340,6 +346,19 @@ pub(crate) mod tests {
         glb.extend(b"JSON");
         glb.extend(text);
         glb
+    }
+
+    #[test]
+    fn hidden_entries_of_robots_are_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let robots = root.path().join("robots");
+        fs::create_dir_all(robots.join("arm")).unwrap();
+        fs::write(robots.join(".gitkeep"), "").unwrap();
+        assert_eq!(robot_dirs(root.path()).unwrap(), [robots.join("arm")]);
+
+        fs::write(robots.join("notes.txt"), "").unwrap();
+        let error = robot_dirs(root.path()).unwrap_err().to_string();
+        assert!(error.contains("is not a robot's folder"), "{error}");
     }
 
     #[test]
