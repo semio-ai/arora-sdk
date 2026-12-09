@@ -1,6 +1,7 @@
 //! Workload envelope around the behavior text language.
 use crate::{forms::Nodes, host::Bridge};
-use arora_behavior_tree::schema::{Expression, _RET_PARAM_ID};
+use arora_behavior::graph::Source;
+use arora_behavior_tree::schema::{Expression, Node, _RET_PARAM_ID};
 use arora_behavior_tree::{
     graph::graph_to_bt_nodes, load_behavior_tree_text, text, variable::is_tree_local,
 };
@@ -58,6 +59,33 @@ struct RawWorkload {
     events: Vec<(usize, String, Scalar)>,
     phases: RawPhases,
 }
+/// The store key each variable of the lowered nodes names, as the loader
+/// takes it. A graph keeps a key on the binding that names it, so each
+/// binding is read beside the argument it was lowered to.
+fn key_names(graph: &arora_behavior::Graph, nodes: &[Node]) -> HashMap<Uuid, String> {
+    fn pair(source: &Source, expr: &Expression, names: &mut HashMap<Uuid, String>) {
+        match (source, expr) {
+            (Source::Key(key), Expression::VariableId(id)) => {
+                names.entry(*id).or_insert_with(|| key.clone());
+            }
+            (Source::Select { source, .. }, Expression::Select { source: expr, .. }) => {
+                pair(source, expr, names)
+            }
+            _ => {}
+        }
+    }
+    let lowered: HashMap<_, _> = nodes.iter().map(|n| (n.id, n)).collect();
+    let mut names = HashMap::new();
+    for node in &graph.nodes {
+        for (port, source) in &node.bind {
+            if let Some(expr) = lowered.get(&node.id).and_then(|n| n.arguments.get(port)) {
+                pair(source, expr, &mut names);
+            }
+        }
+    }
+    names
+}
+
 /// Whether a call's parameter is one it writes: its return or a mutable
 /// parameter of its function or native.
 pub(crate) fn is_output(
@@ -106,6 +134,7 @@ impl Workload {
         load_behavior_tree_text(&raw.text, functions, &|_| None).map_err(|e| e.to_string())?;
         let loaded = text::resolve(&text::parse(&raw.text).document, functions);
         let nodes = graph_to_bt_nodes(&loaded.graph).map_err(|e| e.to_string())?;
+        let names = key_names(&loaded.graph, &nodes);
         let attached = loaded
             .nodes
             .iter()
@@ -158,7 +187,7 @@ impl Workload {
         }
         Ok(Self {
             keys,
-            nodes: (nodes, loaded.graph.variables),
+            nodes: (nodes, names),
             attached,
             clock,
             dt: raw.dt,
