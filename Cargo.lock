@@ -267,6 +267,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arora-behavior-tree-codegen-tests"
+version = "0.0.0"
+dependencies = [
+ "arora",
+ "arora-behavior",
+ "arora-behavior-tree",
+ "arora-dataflow-nodes",
+ "arora-engine",
+ "arora-simple-data-store",
+ "arora-types",
+ "uuid",
+]
+
+[[package]]
 name = "arora-behavior-tree-types"
 version = "3.0.0"
 dependencies = [
