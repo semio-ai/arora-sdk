@@ -1,8 +1,10 @@
 //! A behavior tree compiled to a flat program: its attached nodes in an array,
 //! each with its arguments, children and reads resolved once, its activity in
-//! two arrays of flags. A tick of it does what a tick of the interpreter does,
-//! node for node, to the same store writes in the same order; it walks no
-//! `Rc<Node>`, looks nothing up by id and registers no callable.
+//! two arrays of flags, its tree-local cells side by side in one array. A tick
+//! of it does what a tick of the interpreter does, node for node, to the same
+//! store writes in the same order; it walks no `Rc<Node>`, looks nothing up
+//! by id, registers no callable and reaches no cell through a pointer of its
+//! own.
 //!
 //! [`CompiledInterpreter`] runs one as a device's behavior, in place of
 //! [`BehaviorTreeInterpreter`](crate::behavior::BehaviorTreeInterpreter):
@@ -26,7 +28,7 @@ use arora_behavior::{
     LoadedBehavior, Status,
 };
 use arora_types::call::{CallBridge, CallError};
-use arora_types::data::{DataStore, Key, StateChange};
+use arora_types::data::{DataStore, Key, Slot, StateChange};
 use arora_types::value::Value;
 use uuid::Uuid;
 
@@ -35,15 +37,145 @@ use crate::nodes::*;
 use crate::schema::{Expression, Node, NodeParameterId, _RET_PARAM_ID};
 use crate::variable::VariableCell;
 use crate::{
-    activated_parameter, argument_value, attempts_bound, clock_seconds, compute_expression,
-    core_nodes, detached, is_native, seconds, write_back, BehaviorTree, Scope,
+    activated_parameter, argument_value, attempts_bound, clock_seconds, core_nodes, detached,
+    is_native, seconds, select, BehaviorTree,
 };
+
+/// A cell of the compiled tree: a tree-local cell, by its place in the
+/// tree's array of them, or a store key's slot.
+#[derive(Clone)]
+enum CellRef {
+    Local(u32),
+    Stored(Rc<dyn Slot>),
+}
+
+/// The tree-local cells, side by side.
+#[derive(Default)]
+struct Cells {
+    locals: Vec<Option<Value>>,
+}
+
+impl Cells {
+    fn get(&self, cell: &CellRef) -> Option<Value> {
+        match cell {
+            CellRef::Local(at) => self.locals[*at as usize].clone(),
+            CellRef::Stored(slot) => slot.get(),
+        }
+    }
+
+    fn get_or_unit(&self, cell: &CellRef) -> Value {
+        self.get(cell).unwrap_or(Value::Unit)
+    }
+
+    fn set_opt(&mut self, cell: &CellRef, value: Option<Value>) {
+        match cell {
+            CellRef::Local(at) => self.locals[*at as usize] = value,
+            CellRef::Stored(slot) => {
+                let _ = slot.set(value);
+            }
+        }
+    }
+
+    fn set(&mut self, cell: &CellRef, value: Value) {
+        self.set_opt(cell, Some(value));
+    }
+
+    /// As [`write_back`](crate::write_back) writes a cell.
+    fn write_back(&mut self, cell: &CellRef, value: Value, optional: bool) {
+        match value {
+            Value::Option(Some(value)) if optional => self.set(cell, *value),
+            Value::Option(None) if optional => {
+                let set = match cell {
+                    CellRef::Local(at) => self.locals[*at as usize].is_some(),
+                    CellRef::Stored(slot) => slot.get().is_some(),
+                };
+                if set {
+                    self.set_opt(cell, None);
+                }
+            }
+            value => self.set(cell, value),
+        }
+    }
+
+    /// As [`holds_argument`](detached::holds_argument) compares a cell with
+    /// the argument of a call.
+    fn holds_argument(&self, cell: Option<&CellRef>, cached: &Value, optional: bool) -> bool {
+        let matches = |value: Option<&Value>| match value {
+            Some(value @ Value::Option(_)) => cached == value,
+            Some(value) if optional => {
+                matches!(cached, Value::Option(Some(inner)) if **inner == *value)
+            }
+            Some(value) => cached == value,
+            None if optional => matches!(cached, Value::Option(None)),
+            None => matches!(cached, Value::Unit),
+        };
+        match cell {
+            Some(CellRef::Local(at)) => matches(self.locals[*at as usize].as_ref()),
+            Some(CellRef::Stored(slot)) => matches(slot.get().as_ref()),
+            None => matches(None),
+        }
+    }
+}
+
+/// The cells of a tree, each given its place as it is compiled.
+struct CellMap {
+    cells: Cells,
+    locals: HashMap<usize, u32>,
+}
+
+impl CellMap {
+    fn of(&mut self, cell: &VariableCell) -> CellRef {
+        match cell {
+            VariableCell::Local(local) => {
+                let key = Rc::as_ptr(local) as *const () as usize;
+                let cells = &mut self.cells;
+                let at = *self.locals.entry(key).or_insert_with(|| {
+                    cells.locals.push(local.borrow().clone());
+                    (cells.locals.len() - 1) as u32
+                });
+                CellRef::Local(at)
+            }
+            VariableCell::Stored(slot) => CellRef::Stored(slot.clone()),
+        }
+    }
+}
+
+/// An argument computed at each read: a cell's value, a literal, or a
+/// selection out of either.
+enum Expr {
+    Const(Value),
+    Cell(CellRef),
+    Select(Box<Expr>, Key),
+}
+
+impl Expr {
+    /// The expression's value, as [`compute_expression`](crate::compute_expression)
+    /// computes it.
+    fn value(&self, cells: &Cells) -> Result<Value, BehaviorTreeError> {
+        match self {
+            Expr::Const(value) => Ok(value.clone()),
+            Expr::Cell(cell) => Ok(cells.get_or_unit(cell)),
+            Expr::Select(source, path) => select(path, &source.value(cells)?),
+        }
+    }
+}
 
 /// Where a native reads an argument: its cell, or an expression computed at
 /// each read (a selection).
 enum Arg {
-    Cell(VariableCell),
-    Computed(Expression),
+    Cell(CellRef),
+    Computed(Expr),
+}
+
+impl Arg {
+    /// A native's argument: its cell's value, `()` when unset, or the
+    /// selection computed.
+    fn value(&self, cells: &Cells) -> Result<Value, BehaviorTreeError> {
+        match self {
+            Arg::Cell(cell) => Ok(cells.get_or_unit(cell)),
+            Arg::Computed(expression) => expression.value(cells),
+        }
+    }
 }
 
 /// An argument of a module leaf, in the order the call passes them.
@@ -60,9 +192,9 @@ struct Leaf {
     arguments: Vec<LeafArg>,
     /// The cells a mutated parameter writes back to: each bound parameter
     /// read from a cell, with whether it is optional.
-    written: Vec<(Uuid, VariableCell, bool)>,
+    written: Vec<(Uuid, CellRef, bool)>,
     /// The bound return's cell, and whether the function returns an optional.
-    ret: Option<(VariableCell, bool)>,
+    ret: Option<(CellRef, bool)>,
     /// The `activated: bool` parameter the node leaves unbound.
     activated: Option<Uuid>,
 }
@@ -74,23 +206,24 @@ enum Op {
     Parallel,
     Inverter,
     Status(Status),
-    SequenceStar(VariableCell),
-    FallbackStar(VariableCell),
+    SequenceStar(CellRef),
+    FallbackStar(CellRef),
     Retry {
         bound: Option<Arg>,
-        attempts: VariableCell,
+        attempts: CellRef,
     },
     Timeout {
         seconds: Arg,
         t: Arg,
-        started: VariableCell,
+        started: CellRef,
     },
     IsTrue(Arg),
     Equal(Arg, Arg),
-    /// `unpack`: its values, and the cells its bound ports write.
+    /// `unpack`: its values, and the cells its bound ports write, by port
+    /// index; `None` when the tree bound none.
     Unpack {
         values: Arg,
-        outputs: Option<crate::Outputs>,
+        outputs: Option<Vec<Option<CellRef>>>,
     },
     /// `scatter`: its keys and values, and the slots its keys resolve to.
     Scatter {
@@ -113,15 +246,14 @@ enum Op {
 /// The state cell of a node halting resets, and the value it resets to.
 struct Reset {
     node: usize,
-    cell: VariableCell,
+    cell: CellRef,
     seed: Value,
 }
 
 /// A behavior tree's main behavior, compiled.
 pub struct CompiledTree {
-    /// The tree the program was compiled from: its cells, which the program
-    /// reads and writes.
-    tree: BehaviorTree,
+    /// The tree-local cells.
+    cells: Cells,
     /// Its detached nodes.
     detached: DetachedProgram,
     /// The attached nodes, root first, each before its children.
@@ -150,6 +282,10 @@ impl CompiledTree {
         inlining: Option<&Inlining>,
     ) -> Result<Self, BehaviorTreeError> {
         tree.lower_detached(functions)?;
+        let mut map = CellMap {
+            cells: Cells::default(),
+            locals: HashMap::new(),
+        };
         let mut ops = Vec::new();
         let mut ids = Vec::new();
         let mut children: Vec<Vec<usize>> = Vec::new();
@@ -175,7 +311,12 @@ impl CompiledTree {
             }
             children.push(Vec::new());
             pulls.push(tree.detached.pulls_of(node.id));
-            let (op, reset) = compile_node(&tree, &node, functions)?;
+            let (op, reset) = Compiler {
+                tree: &tree,
+                node: &node,
+                map: &mut map,
+            }
+            .compile(functions)?;
             if let Some((cell, seed)) = reset {
                 resets.push(Reset {
                     node: at,
@@ -201,9 +342,9 @@ impl CompiledTree {
         }
         resets.sort_by_key(|reset| ids[reset.node]);
         let count = ops.len();
-        let detached = DetachedProgram::new(&tree, inlining);
+        let detached = DetachedProgram::new(&tree, &mut map, inlining)?;
         Ok(Self {
-            tree,
+            cells: map.cells,
             detached,
             ops: ops.into(),
             ids,
@@ -224,7 +365,7 @@ impl CompiledTree {
         self.detached.tick += 1;
         let status = self.tick_node(0, caller);
         self.end_tick();
-        let sinks = self.detached.tick_sinks(&self.tree, caller);
+        let sinks = self.detached.tick_sinks(&mut self.cells, caller);
         // The root is ticked through the engine, which hands its error back
         // as a call error.
         let status = status.map_err(|e| BehaviorTreeError::CallError(e.into()))?;
@@ -247,7 +388,7 @@ impl CompiledTree {
             let halted =
                 (self.active[at] || self.ticked[at] == Some(Status::Running)) && !active[at];
             if halted {
-                reset.cell.set(reset.seed.clone());
+                self.cells.set(&reset.cell, reset.seed.clone());
             }
         }
         self.next_active = std::mem::replace(&mut self.active, active);
@@ -283,7 +424,7 @@ impl CompiledTree {
     ) -> Result<Status, BehaviorTreeError> {
         let first = !self.active[at];
         if let Some(pulls) = self.pulls[at].clone() {
-            self.detached.pull(&pulls, &self.tree, caller)?;
+            self.detached.pull(&pulls, &mut self.cells, caller)?;
         }
         let id = self.ids[at];
         // Held apart from `self`, which a child's tick borrows.
@@ -360,7 +501,7 @@ impl CompiledTree {
                     Op::SequenceStar(_) => (Status::Success, Status::Success),
                     _ => (Status::Failure, Status::Failure),
                 };
-                let mut current = match index.get_or_unit() {
+                let mut current = match self.cells.get_or_unit(index) {
                     Value::U16(index) => index,
                     _ => 0,
                 };
@@ -377,7 +518,7 @@ impl CompiledTree {
                 if status != Status::Running {
                     current = 0;
                 }
-                index.set(Value::U16(current));
+                self.cells.set(index, Value::U16(current));
                 status
             }
             Op::Retry { bound, attempts } => {
@@ -385,35 +526,30 @@ impl CompiledTree {
                     return Err(inconsistent(format!("retry {id} needs exactly one child")));
                 };
                 let bound = match bound {
-                    Some(bound) => attempts_bound(&self.argument(
-                        bound,
-                        id,
-                        RETRY_NUM_ATTEMPTS_PARAM_ID,
-                        caller,
-                    )?),
+                    Some(bound) => attempts_bound(&bound.value(&self.cells)?),
                     None => None,
                 };
-                let count = match attempts.get_or_unit() {
+                let count = match self.cells.get_or_unit(attempts) {
                     Value::U32(attempts) => attempts,
                     _ => 0,
                 };
                 if bound == Some(0) {
-                    attempts.set(Value::U32(0));
+                    self.cells.set(attempts, Value::U32(0));
                     return Ok(Status::Failure);
                 }
                 match self.tick_child(child, caller)? {
                     Status::Success => {
-                        attempts.set(Value::U32(0));
+                        self.cells.set(attempts, Value::U32(0));
                         Status::Success
                     }
                     Status::Running => Status::Running,
                     Status::Failure => {
                         let count = count.saturating_add(1);
                         if bound.is_none_or(|bound| i64::from(count) < bound) {
-                            attempts.set(Value::U32(count));
+                            self.cells.set(attempts, Value::U32(count));
                             Status::Running
                         } else {
-                            attempts.set(Value::U32(0));
+                            self.cells.set(attempts, Value::U32(0));
                             Status::Failure
                         }
                     }
@@ -430,12 +566,12 @@ impl CompiledTree {
                     )));
                 };
                 let refuse = |what: String| inconsistent(format!("timeout {id}: {what}"));
-                let limit = self.argument(limit, id, TIMEOUT_SECONDS_PARAM_ID, caller)?;
+                let limit = limit.value(&self.cells)?;
                 let limit = seconds(&limit).ok_or_else(|| refuse(format!("seconds {limit:?}")))?;
-                let now = self.argument(t, id, TIMEOUT_T_PARAM_ID, caller)?;
+                let now = t.value(&self.cells)?;
                 let now_seconds = clock_seconds(&now)
                     .ok_or_else(|| refuse(format!("the clock t reads {now:?}")))?;
-                let mut since = started.get_or_unit();
+                let mut since = self.cells.get_or_unit(started);
                 if first || clock_seconds(&since).is_none() {
                     since = now.clone();
                 }
@@ -448,25 +584,32 @@ impl CompiledTree {
                 } else {
                     self.tick_child(child, caller)?
                 };
-                started.set(if status == Status::Running {
-                    since
-                } else {
-                    Value::Unit
-                });
+                self.cells.set(
+                    started,
+                    if status == Status::Running {
+                        since
+                    } else {
+                        Value::Unit
+                    },
+                );
                 status
             }
-            Op::IsTrue(value) => match self.argument(value, id, IS_TRUE_VALUE_PARAM_ID, caller)? {
-                Value::Boolean(true) => Status::Success,
-                Value::Boolean(false) => Status::Failure,
-                other => {
-                    return Err(inconsistent(format!(
-                        "is_true {id}: {other:?} is not a bool"
-                    )))
-                }
+            Op::IsTrue(value) => match value {
+                // A bool read in place.
+                Arg::Cell(CellRef::Local(at)) => match &self.cells.locals[*at as usize] {
+                    Some(Value::Boolean(true)) => Status::Success,
+                    Some(Value::Boolean(false)) => Status::Failure,
+                    other => return Err(not_a_bool(id, other.clone().unwrap_or(Value::Unit))),
+                },
+                value => match value.value(&self.cells)? {
+                    Value::Boolean(true) => Status::Success,
+                    Value::Boolean(false) => Status::Failure,
+                    other => return Err(not_a_bool(id, other)),
+                },
             },
             Op::Equal(a, b) => {
-                let a = self.argument(a, id, EQUAL_A_PARAM_ID, caller)?;
-                let b = self.argument(b, id, EQUAL_B_PARAM_ID, caller)?;
+                let a = a.value(&self.cells)?;
+                let b = b.value(&self.cells)?;
                 if a == b {
                     Status::Success
                 } else {
@@ -474,19 +617,16 @@ impl CompiledTree {
                 }
             }
             Op::Unpack { values, outputs } => {
-                let Some(crate::Outputs::Ports(outputs)) = outputs else {
+                let Some(outputs) = outputs else {
                     return Err(inconsistent(format!(
                         "Unpack node {id} has no bound outputs"
                     )));
                 };
-                match self
-                    .argument(values, id, UNPACK_VALUES_PARAM_ID, caller)?
-                    .into_elements()
-                {
+                match values.value(&self.cells)?.into_elements() {
                     Ok(values) if values.len() >= outputs.len() => {
                         for (cell, value) in outputs.iter().zip(values) {
                             if let Some(cell) = cell.as_ref().filter(|_| value != Value::Unit) {
-                                cell.set(value);
+                                self.cells.set(cell, value);
                             }
                         }
                         Status::Success
@@ -502,43 +642,13 @@ impl CompiledTree {
                 let Some(crate::Outputs::Keys(scatter)) = outputs else {
                     return Err(inconsistent(format!("Scatter node {id} is not bound")));
                 };
-                scatter.write(
-                    self.argument(keys, id, SCATTER_KEYS_PARAM_ID, caller)?,
-                    self.argument(values, id, SCATTER_VALUES_PARAM_ID, caller)?,
-                )?
+                scatter.write(keys.value(&self.cells)?, values.value(&self.cells)?)?
             }
             Op::Core {
                 function,
                 parameters,
-            } => {
-                let mut cells: Vec<(Uuid, VariableCell)> = Vec::with_capacity(parameters.len());
-                for (parameter, source) in parameters {
-                    let cell = match source {
-                        Arg::Cell(cell) => cell.clone(),
-                        Arg::Computed(_) => {
-                            VariableCell::local_with(self.argument(source, id, *parameter, caller)?)
-                        }
-                    };
-                    cells.push((*parameter, cell));
-                }
-                return core_nodes::tick_core_node(*function, id, |parameter| {
-                    cells
-                        .iter()
-                        .find(|(id, _)| *id == parameter)
-                        .map(|(_, cell)| cell.clone())
-                        .ok_or_else(|| {
-                            inconsistent(format!(
-                                "node parameter {} was not found",
-                                NodeParameterId {
-                                    node: id,
-                                    parameter
-                                }
-                            ))
-                        })
-                })?
-                .ok_or_else(|| inconsistent(format!("node {id} is no core node")));
-            }
-            Op::Leaf(leaf) => self.call_leaf(leaf, id, first, caller)?,
+            } => return self.tick_core(*function, parameters, id),
+            Op::Leaf(leaf) => self.call_leaf(leaf, first, caller)?,
             Op::Missing(function) => {
                 return Err(BehaviorTreeError::CallError(CallError::FunctionNotFound {
                     id: *function,
@@ -548,49 +658,69 @@ impl CompiledTree {
         Ok(status)
     }
 
-    /// The value of a native's argument: its cell's, `()` when unset, or the
-    /// selection computed.
-    fn argument(
-        &self,
-        source: &Arg,
-        node: Uuid,
-        parameter: Uuid,
-        caller: &mut dyn CallBridge,
-    ) -> Result<Value, BehaviorTreeError> {
-        match source {
-            Arg::Cell(cell) => Ok(cell.get_or_unit()),
-            Arg::Computed(expression) => {
-                let variables = self.tree.variables.borrow();
-                compute_expression(
-                    Scope {
-                        variables: &variables,
-                        node_parameters_variables: &self.tree.node_arg_variables,
-                        calls: &FunctionIndex::new(),
-                    },
-                    expression,
-                    caller,
-                    &NodeParameterId { node, parameter },
-                )
+    /// Tick a core string node over cells of its own: a tree-local cell's
+    /// value lent to one and taken back after, a store key's slot itself.
+    fn tick_core(
+        &mut self,
+        function: Uuid,
+        parameters: &[(Uuid, Arg)],
+        id: Uuid,
+    ) -> Result<Status, BehaviorTreeError> {
+        let mut cells: Vec<(Uuid, VariableCell, Option<u32>)> =
+            Vec::with_capacity(parameters.len());
+        for (parameter, source) in parameters {
+            let cell = match source {
+                Arg::Cell(CellRef::Local(at)) => (
+                    VariableCell::Local(Rc::new(std::cell::RefCell::new(
+                        self.cells.locals[*at as usize].clone(),
+                    ))),
+                    Some(*at),
+                ),
+                Arg::Cell(CellRef::Stored(slot)) => (VariableCell::Stored(slot.clone()), None),
+                Arg::Computed(expression) => (
+                    VariableCell::local_with(expression.value(&self.cells)?),
+                    None,
+                ),
+            };
+            cells.push((*parameter, cell.0, cell.1));
+        }
+        let status = core_nodes::tick_core_node(function, id, |parameter| {
+            cells
+                .iter()
+                .find(|(id, _, _)| *id == parameter)
+                .map(|(_, cell, _)| cell.clone())
+                .ok_or_else(|| {
+                    inconsistent(format!(
+                        "node parameter {} was not found",
+                        NodeParameterId {
+                            node: id,
+                            parameter
+                        }
+                    ))
+                })
+        });
+        for (_, cell, local) in &cells {
+            if let Some(at) = local {
+                self.cells.locals[*at as usize] = cell.get();
             }
         }
+        status?.ok_or_else(|| inconsistent(format!("node {id} is no core node")))
     }
 
     /// Call a module leaf: its arguments in its function's parameter order,
     /// then what it mutated and its return written back.
     fn call_leaf(
-        &self,
+        &mut self,
         leaf: &Leaf,
-        node: Uuid,
         first: bool,
         caller: &mut dyn CallBridge,
     ) -> Result<Status, BehaviorTreeError> {
         let mut args: Vec<(Uuid, Value)> = Vec::with_capacity(leaf.arguments.len() + 1);
         for argument in &leaf.arguments {
             let value = match &argument.source {
-                Arg::Cell(cell) => cell.get(),
-                Arg::Computed(_) => {
-                    Some(self.argument(&argument.source, node, argument.parameter, caller)?)
-                        .filter(|value| *value != Value::Unit)
+                Arg::Cell(cell) => self.cells.get(cell),
+                Arg::Computed(expression) => {
+                    Some(expression.value(&self.cells)?).filter(|value| *value != Value::Unit)
                 }
             };
             args.push((argument.parameter, argument_value(value, argument.optional)));
@@ -618,11 +748,11 @@ impl CompiledTree {
                         mutated.id
                     ),
                 })?;
-            write_back(cell, *mutated.value, optional);
+            self.cells.write_back(cell, *mutated.value, optional);
         }
         Ok(match &leaf.ret {
             Some((cell, optional)) => {
-                write_back(cell, result.ret, *optional);
+                self.cells.write_back(cell, result.ret, *optional);
                 Status::Success
             }
             None => result.ret.try_into().unwrap_or(Status::Success),
@@ -634,50 +764,8 @@ fn inconsistent(message: String) -> BehaviorTreeError {
     BehaviorTreeError::InconsistentTreeError { message }
 }
 
-/// The cell of `node`'s argument for `parameter`.
-fn cell_of(
-    tree: &BehaviorTree,
-    node: &Node,
-    parameter: Uuid,
-) -> Result<VariableCell, BehaviorTreeError> {
-    tree.node_arg_variables
-        .get(&NodeParameterId {
-            node: node.id,
-            parameter,
-        })
-        .cloned()
-        .ok_or_else(|| {
-            inconsistent(format!(
-                "node parameter {} was not found",
-                NodeParameterId {
-                    node: node.id,
-                    parameter
-                }
-            ))
-        })
-}
-
-/// Where a native reads `parameter`: a selection is computed, a call refused
-/// (no text or graph tree has one), anything else read from its cell.
-fn arg_of(tree: &BehaviorTree, node: &Node, parameter: Uuid) -> Result<Arg, BehaviorTreeError> {
-    match node.arguments.get(&parameter) {
-        Some(Expression::Call(_)) => Err(unsupported(node, "a call in an argument")),
-        Some(expression @ Expression::Select { .. }) => Ok(Arg::Computed(expression.clone())),
-        Some(_) => match tree.node_arg_variables.get(&NodeParameterId {
-            node: node.id,
-            parameter,
-        }) {
-            Some(cell) => Ok(Arg::Cell(cell.clone())),
-            None => Ok(Arg::Computed(node.arguments[&parameter].clone())),
-        },
-        None => Err(inconsistent(format!(
-            "{} has no argument",
-            NodeParameterId {
-                node: node.id,
-                parameter
-            }
-        ))),
-    }
+fn not_a_bool(node: Uuid, value: Value) -> BehaviorTreeError {
+    inconsistent(format!("is_true {node}: {value:?} is not a bool"))
 }
 
 fn unsupported(node: &Node, what: &str) -> BehaviorTreeError {
@@ -687,165 +775,262 @@ fn unsupported(node: &Node, what: &str) -> BehaviorTreeError {
     ))
 }
 
-/// The op of `node`, and the state cell halting resets with its seed.
-#[allow(clippy::type_complexity)]
-fn compile_node(
-    tree: &BehaviorTree,
-    node: &Node,
-    functions: &FunctionIndex,
-) -> Result<(Op, Option<(VariableCell, Value)>), BehaviorTreeError> {
-    let seeded = |parameter: Uuid| -> Result<(VariableCell, Value), BehaviorTreeError> {
-        let cell = cell_of(tree, node, parameter)?;
-        let (_, seed) = crate::text::seed(node.function)
-            .ok_or_else(|| inconsistent(format!("node {} has no seeded state", node.id)))?;
-        Ok((cell, seed))
-    };
-    let op = match node.function {
-        SEQ_FUNCTION_ID => Op::Sequence,
-        FALLBACK_FUNCTION_ID => Op::Fallback,
-        PARALLEL_FUNCTION_ID => Op::Parallel,
-        INVERTER_FUNCTION_ID => Op::Inverter,
-        SUCCEED_FUNCTION_ID => Op::Status(Status::Success),
-        FAIL_FUNCTION_ID => Op::Status(Status::Failure),
-        RUN_FUNCTION_ID => Op::Status(Status::Running),
-        SEQ_STAR_FUNCTION_ID => {
-            let (cell, seed) = seeded(SEQ_STAR_CURRENT_INDEX_PARAM_ID)?;
-            return Ok((Op::SequenceStar(cell.clone()), Some((cell, seed))));
-        }
-        FALLBACK_STAR_FUNCTION_ID => {
-            let (cell, seed) = seeded(FALLBACK_STAR_CURRENT_INDEX_PARAM_ID)?;
-            return Ok((Op::FallbackStar(cell.clone()), Some((cell, seed))));
-        }
-        RETRY_FUNCTION_ID => {
-            let (cell, seed) = seeded(RETRY_ATTEMPTS_PARAM_ID)?;
-            let bound = if node.arguments.contains_key(&RETRY_NUM_ATTEMPTS_PARAM_ID) {
-                Some(arg_of(tree, node, RETRY_NUM_ATTEMPTS_PARAM_ID)?)
-            } else {
-                None
-            };
-            return Ok((
-                Op::Retry {
-                    bound,
-                    attempts: cell.clone(),
-                },
-                Some((cell, seed)),
-            ));
-        }
-        TIMEOUT_FUNCTION_ID => {
-            let (cell, seed) = seeded(TIMEOUT_STARTED_PARAM_ID)?;
-            return Ok((
-                Op::Timeout {
-                    seconds: arg_of(tree, node, TIMEOUT_SECONDS_PARAM_ID)?,
-                    t: arg_of(tree, node, TIMEOUT_T_PARAM_ID)?,
-                    started: cell.clone(),
-                },
-                Some((cell, seed)),
-            ));
-        }
-        IS_TRUE_FUNCTION_ID => Op::IsTrue(arg_of(tree, node, IS_TRUE_VALUE_PARAM_ID)?),
-        UNPACK_FUNCTION_ID => Op::Unpack {
-            values: arg_of(tree, node, UNPACK_VALUES_PARAM_ID)?,
-            outputs: tree.outputs.get(&node.id).cloned(),
-        },
-        SCATTER_FUNCTION_ID => Op::Scatter {
-            keys: arg_of(tree, node, SCATTER_KEYS_PARAM_ID)?,
-            values: arg_of(tree, node, SCATTER_VALUES_PARAM_ID)?,
-            outputs: tree.outputs.get(&node.id).cloned(),
-        },
-        EQUAL_FUNCTION_ID => Op::Equal(
-            arg_of(tree, node, EQUAL_A_PARAM_ID)?,
-            arg_of(tree, node, EQUAL_B_PARAM_ID)?,
-        ),
-        function if core_nodes::core_node_parameters(function).is_some() => {
-            let writes = detached::native_writes(function);
-            let mut parameters = Vec::new();
-            for parameter in core_nodes::core_node_parameters(function).unwrap_or_default() {
-                let source = match node.arguments.get(&parameter.id) {
-                    Some(Expression::Call(_)) => {
-                        return Err(unsupported(node, "a call in an argument"))
-                    }
-                    Some(expression @ Expression::Select { .. })
-                        if !writes.contains(&parameter.id) =>
-                    {
-                        Arg::Computed(expression.clone())
-                    }
-                    _ => match tree.node_arg_variables.get(&NodeParameterId {
-                        node: node.id,
-                        parameter: parameter.id,
-                    }) {
-                        Some(cell) => Arg::Cell(cell.clone()),
-                        // An unbound parameter: the node fails as the
-                        // interpreter's does, finding no cell.
-                        None => continue,
-                    },
-                };
-                parameters.push((parameter.id, source));
+/// Compiles one attached node, its cells given places in `map`.
+struct Compiler<'a> {
+    tree: &'a BehaviorTree,
+    node: &'a Node,
+    map: &'a mut CellMap,
+}
+
+impl Compiler<'_> {
+    /// The cell of the node's argument for `parameter`.
+    fn cell(&mut self, parameter: Uuid) -> Result<CellRef, BehaviorTreeError> {
+        let id = NodeParameterId {
+            node: self.node.id,
+            parameter,
+        };
+        let cell = self
+            .tree
+            .node_arg_variables
+            .get(&id)
+            .ok_or_else(|| inconsistent(format!("node parameter {id} was not found")))?;
+        Ok(self.map.of(cell))
+    }
+
+    /// Where a native reads `parameter`: a selection is computed, a call
+    /// refused (no text or graph tree has one), anything else read from its
+    /// cell.
+    fn arg(&mut self, parameter: Uuid) -> Result<Arg, BehaviorTreeError> {
+        let node = self.node;
+        match node.arguments.get(&parameter) {
+            Some(Expression::Call(_)) => Err(unsupported(node, "a call in an argument")),
+            Some(expression @ Expression::Select { .. }) => {
+                Ok(Arg::Computed(self.expression(expression)?))
             }
-            Op::Core {
-                function,
-                parameters,
-            }
-        }
-        function if is_native(function) => {
-            return Err(unsupported(node, &format!("the native node {function}")))
-        }
-        function => match functions.get(&function) {
-            None => Op::Missing(function),
-            Some(module_function) => {
-                if node
-                    .children
-                    .as_ref()
-                    .is_some_and(|children| !children.is_empty())
-                {
-                    return Err(unsupported(node, "a module function with children"));
+            Some(expression) => match self.tree.node_arg_variables.get(&NodeParameterId {
+                node: node.id,
+                parameter,
+            }) {
+                Some(cell) => Ok(Arg::Cell(self.map.of(cell))),
+                None => Ok(Arg::Computed(self.expression(expression)?)),
+            },
+            None => Err(inconsistent(format!(
+                "{} has no argument",
+                NodeParameterId {
+                    node: node.id,
+                    parameter
                 }
-                let signature = &module_function.function;
-                let order: Vec<Uuid> =
-                    crate::display::ordered(&node.arguments, Some(module_function))
-                        .into_iter()
-                        .map(|(parameter, _)| parameter)
-                        .collect();
-                let mut arguments = Vec::new();
-                let mut written = Vec::new();
-                let mut ret = None;
-                for parameter in order {
-                    let optional = crate::is_optional(signature, &parameter);
-                    let source = match &node.arguments[&parameter] {
-                        Expression::Call(_) => {
+            ))),
+        }
+    }
+
+    /// An expression compiled: what it reads given its place.
+    fn expression(&mut self, expression: &Expression) -> Result<Expr, BehaviorTreeError> {
+        compile_expression(self.tree, self.map, expression, self.node)
+    }
+
+    /// The node's op, and the state cell halting resets with its seed.
+    fn compile(
+        mut self,
+        functions: &FunctionIndex,
+    ) -> Result<(Op, Option<(CellRef, Value)>), BehaviorTreeError> {
+        let node = self.node;
+        let seed = || -> Result<Value, BehaviorTreeError> {
+            crate::text::seed(node.function)
+                .map(|(_, seed)| seed)
+                .ok_or_else(|| inconsistent(format!("node {} has no seeded state", node.id)))
+        };
+        let op = match node.function {
+            SEQ_FUNCTION_ID => Op::Sequence,
+            FALLBACK_FUNCTION_ID => Op::Fallback,
+            PARALLEL_FUNCTION_ID => Op::Parallel,
+            INVERTER_FUNCTION_ID => Op::Inverter,
+            SUCCEED_FUNCTION_ID => Op::Status(Status::Success),
+            FAIL_FUNCTION_ID => Op::Status(Status::Failure),
+            RUN_FUNCTION_ID => Op::Status(Status::Running),
+            SEQ_STAR_FUNCTION_ID => {
+                let cell = self.cell(SEQ_STAR_CURRENT_INDEX_PARAM_ID)?;
+                return Ok((Op::SequenceStar(cell.clone()), Some((cell, seed()?))));
+            }
+            FALLBACK_STAR_FUNCTION_ID => {
+                let cell = self.cell(FALLBACK_STAR_CURRENT_INDEX_PARAM_ID)?;
+                return Ok((Op::FallbackStar(cell.clone()), Some((cell, seed()?))));
+            }
+            RETRY_FUNCTION_ID => {
+                let cell = self.cell(RETRY_ATTEMPTS_PARAM_ID)?;
+                let bound = if node.arguments.contains_key(&RETRY_NUM_ATTEMPTS_PARAM_ID) {
+                    Some(self.arg(RETRY_NUM_ATTEMPTS_PARAM_ID)?)
+                } else {
+                    None
+                };
+                return Ok((
+                    Op::Retry {
+                        bound,
+                        attempts: cell.clone(),
+                    },
+                    Some((cell, seed()?)),
+                ));
+            }
+            TIMEOUT_FUNCTION_ID => {
+                let cell = self.cell(TIMEOUT_STARTED_PARAM_ID)?;
+                return Ok((
+                    Op::Timeout {
+                        seconds: self.arg(TIMEOUT_SECONDS_PARAM_ID)?,
+                        t: self.arg(TIMEOUT_T_PARAM_ID)?,
+                        started: cell.clone(),
+                    },
+                    Some((cell, seed()?)),
+                ));
+            }
+            IS_TRUE_FUNCTION_ID => Op::IsTrue(self.arg(IS_TRUE_VALUE_PARAM_ID)?),
+            EQUAL_FUNCTION_ID => {
+                Op::Equal(self.arg(EQUAL_A_PARAM_ID)?, self.arg(EQUAL_B_PARAM_ID)?)
+            }
+            UNPACK_FUNCTION_ID => Op::Unpack {
+                values: self.arg(UNPACK_VALUES_PARAM_ID)?,
+                outputs: match self.tree.outputs.get(&node.id) {
+                    Some(crate::Outputs::Ports(ports)) => Some(
+                        ports
+                            .iter()
+                            .map(|cell| cell.as_ref().map(|cell| self.map.of(cell)))
+                            .collect(),
+                    ),
+                    _ => None,
+                },
+            },
+            SCATTER_FUNCTION_ID => Op::Scatter {
+                keys: self.arg(SCATTER_KEYS_PARAM_ID)?,
+                values: self.arg(SCATTER_VALUES_PARAM_ID)?,
+                outputs: self.tree.outputs.get(&node.id).cloned(),
+            },
+            function if core_nodes::core_node_parameters(function).is_some() => {
+                let writes = detached::native_writes(function);
+                let mut parameters = Vec::new();
+                for parameter in core_nodes::core_node_parameters(function).unwrap_or_default() {
+                    let source = match node.arguments.get(&parameter.id) {
+                        Some(Expression::Call(_)) => {
                             return Err(unsupported(node, "a call in an argument"))
                         }
-                        expression @ Expression::Select { .. } => Arg::Computed(expression.clone()),
-                        _ => {
-                            let cell = cell_of(tree, node, parameter)?;
-                            if parameter == _RET_PARAM_ID {
-                                ret = Some((cell, signature.return_ty.is_option()));
-                                continue;
-                            }
-                            written.push((parameter, cell.clone(), optional));
-                            Arg::Cell(cell)
+                        Some(expression @ Expression::Select { .. })
+                            if !writes.contains(&parameter.id) =>
+                        {
+                            Arg::Computed(self.expression(expression)?)
                         }
+                        _ => match self.tree.node_arg_variables.get(&NodeParameterId {
+                            node: node.id,
+                            parameter: parameter.id,
+                        }) {
+                            Some(cell) => Arg::Cell(self.map.of(cell)),
+                            // An unbound parameter: the node fails as the
+                            // interpreter's does, finding no cell.
+                            None => continue,
+                        },
                     };
-                    if parameter == _RET_PARAM_ID {
-                        return Err(unsupported(node, "a selection bound to a return"));
-                    }
-                    arguments.push(LeafArg {
-                        parameter,
-                        source,
-                        optional,
-                    });
+                    parameters.push((parameter.id, source));
                 }
-                Op::Leaf(Box::new(Leaf {
-                    module: module_function.module_id,
+                Op::Core {
                     function,
-                    arguments,
-                    written,
-                    ret,
-                    activated: activated_parameter(node, signature),
-                }))
+                    parameters,
+                }
             }
-        },
-    };
-    Ok((op, None))
+            function if is_native(function) => {
+                return Err(unsupported(node, &format!("the native node {function}")))
+            }
+            function => match functions.get(&function) {
+                None => Op::Missing(function),
+                Some(module_function) => {
+                    if node
+                        .children
+                        .as_ref()
+                        .is_some_and(|children| !children.is_empty())
+                    {
+                        return Err(unsupported(node, "a module function with children"));
+                    }
+                    let signature = &module_function.function;
+                    let order: Vec<Uuid> =
+                        crate::display::ordered(&node.arguments, Some(module_function))
+                            .into_iter()
+                            .map(|(parameter, _)| parameter)
+                            .collect();
+                    let mut arguments = Vec::new();
+                    let mut written = Vec::new();
+                    let mut ret = None;
+                    for parameter in order {
+                        let optional = crate::is_optional(signature, &parameter);
+                        let source = match &node.arguments[&parameter] {
+                            Expression::Call(_) => {
+                                return Err(unsupported(node, "a call in an argument"))
+                            }
+                            expression @ Expression::Select { .. } => {
+                                if parameter == _RET_PARAM_ID {
+                                    return Err(unsupported(node, "a selection bound to a return"));
+                                }
+                                Arg::Computed(self.expression(expression)?)
+                            }
+                            _ => {
+                                let cell = self.cell(parameter)?;
+                                if parameter == _RET_PARAM_ID {
+                                    ret = Some((cell, signature.return_ty.is_option()));
+                                    continue;
+                                }
+                                written.push((parameter, cell.clone(), optional));
+                                Arg::Cell(cell)
+                            }
+                        };
+                        arguments.push(LeafArg {
+                            parameter,
+                            source,
+                            optional,
+                        });
+                    }
+                    Op::Leaf(Box::new(Leaf {
+                        module: module_function.module_id,
+                        function,
+                        arguments,
+                        written,
+                        ret,
+                        activated: activated_parameter(node, signature),
+                    }))
+                }
+            },
+        };
+        Ok((op, None))
+    }
+}
+
+/// `expression` compiled: a literal, the cell a variable or another node's
+/// argument names, or a selection out of one. A call, or a name the tree
+/// does not have, is refused.
+fn compile_expression(
+    tree: &BehaviorTree,
+    map: &mut CellMap,
+    expression: &Expression,
+    node: &Node,
+) -> Result<Expr, BehaviorTreeError> {
+    Ok(match expression {
+        Expression::Value(value) => Expr::Const(value.clone()),
+        Expression::Uuid(uuid) => Expr::Const(Value::ArrayU8(uuid.as_bytes().to_vec())),
+        Expression::Variable(cell) => Expr::Cell(map.of(cell)),
+        Expression::VariableId(variable) => {
+            let variables = tree.variables.borrow();
+            let cell = variables
+                .get(variable)
+                .ok_or_else(|| unsupported(node, &format!("the unknown variable {variable}")))?;
+            Expr::Cell(map.of(cell))
+        }
+        Expression::NodeArgument(argument) => {
+            let cell = tree
+                .node_arg_variables
+                .get(argument)
+                .ok_or_else(|| unsupported(node, &format!("the unknown argument {argument}")))?;
+            Expr::Cell(map.of(cell))
+        }
+        Expression::Select { source, path } => Expr::Select(
+            Box::new(compile_expression(tree, map, source, node)?),
+            path.clone(),
+        ),
+        Expression::Call(_) => return Err(unsupported(node, "a call in an argument")),
+    })
 }
 
 /// A device's behavior run as a compiled tree: the graph it loads, compiled
@@ -958,6 +1143,48 @@ pub type Inline = Box<dyn Fn(&[Option<&Value>]) -> Option<Value>>;
 /// passes, in order, its [`Inline`] form, if it has one.
 pub type Inlining = Rc<dyn Fn(Uuid, &[Uuid]) -> Option<Inline>>;
 
+/// The most arguments an inlined node passes.
+const INLINED_ARGUMENTS: usize = 9;
+
+/// An argument of a detached node: its parameter, whether it is optional,
+/// and where its value comes from.
+struct DetachedArg {
+    parameter: Uuid,
+    optional: bool,
+    source: DetachedSource,
+}
+
+enum DetachedSource {
+    /// The cell it reads, if any.
+    Cell(Option<CellRef>),
+    /// A selection, computed.
+    Computed(Expr),
+}
+
+/// An output port of a detached node: the tree-local cell it writes, the
+/// store key it publishes to after the tree ticks, and whether it writes an
+/// optional back.
+struct DetachedOutput {
+    port: Uuid,
+    cell: CellRef,
+    publish: Option<CellRef>,
+    optional: bool,
+}
+
+/// A detached node, compiled.
+struct DetachedNode {
+    id: Uuid,
+    function: Uuid,
+    module: Option<Uuid>,
+    arguments: Vec<DetachedArg>,
+    outputs: Vec<DetachedOutput>,
+    reads: Box<[usize]>,
+    cells_only: bool,
+    rewrites: bool,
+    sink: bool,
+    inline: Option<Inline>,
+}
+
 /// A detached node's cache, as the interpreter keeps it.
 #[derive(Default)]
 struct DetachedCache {
@@ -971,114 +1198,129 @@ struct DetachedCache {
 /// They are evaluated as the interpreter evaluates them, but for a node whose
 /// function is inlined, computed in place rather than called.
 struct DetachedProgram {
-    ids: Vec<Uuid>,
-    /// Whether each node is a sink, whose outputs its cache keeps to publish.
-    sinks: Vec<bool>,
-    functions: Vec<Uuid>,
-    lowered: detached::Lowered,
-    inline: Vec<Option<Inline>>,
+    nodes: Vec<DetachedNode>,
+    sinks: Vec<usize>,
+    observed: Vec<usize>,
     caches: Vec<DetachedCache>,
     tick: u64,
     stack: Vec<(usize, usize)>,
 }
 
 impl DetachedProgram {
-    fn new(tree: &BehaviorTree, inlining: Option<&Inlining>) -> Self {
+    fn new(
+        tree: &BehaviorTree,
+        map: &mut CellMap,
+        inlining: Option<&Inlining>,
+    ) -> Result<Self, BehaviorTreeError> {
         let lowered = std::mem::take(&mut *tree.detached.lowered.borrow_mut());
-        let nodes = &tree.detached.nodes;
-        let inline = (0..nodes.len())
-            .map(|at| {
-                let inlining = inlining?;
-                let outputs = &lowered.outputs[at];
-                // Only a node whose arguments all read cells and that
-                // outputs its return alone.
+        let mut nodes = Vec::with_capacity(tree.detached.nodes.len());
+        for (at, node) in tree.detached.nodes.iter().enumerate() {
+            let mut arguments = Vec::with_capacity(lowered.arguments[at].len());
+            for argument in &lowered.arguments[at] {
+                arguments.push(DetachedArg {
+                    parameter: argument.parameter,
+                    optional: argument.optional,
+                    source: match &argument.source {
+                        detached::Source::Cell(cell) => {
+                            DetachedSource::Cell(cell.as_ref().map(|cell| map.of(cell)))
+                        }
+                        detached::Source::Computed(expression) => DetachedSource::Computed(
+                            compile_expression(tree, map, expression, node)?,
+                        ),
+                    },
+                });
+            }
+            let outputs: Vec<DetachedOutput> = lowered.outputs[at]
+                .iter()
+                .map(|output| DetachedOutput {
+                    port: output.port,
+                    cell: map.of(&output.cell),
+                    publish: output.publish.as_ref().map(|cell| map.of(cell)),
+                    optional: output.optional,
+                })
+                .collect();
+            // Inlined: a node whose arguments all read cells, none of them
+            // optional, and that outputs its return alone.
+            let inline = inlining.and_then(|inlining| {
                 if !lowered.cells_only[at]
                     || outputs.len() != 1
                     || outputs[0].port != _RET_PARAM_ID
-                    || lowered.arguments[at].len() > INLINED_ARGUMENTS
-                    || lowered.arguments[at]
-                        .iter()
-                        .any(|argument| argument.optional)
+                    || arguments.len() > INLINED_ARGUMENTS
+                    || arguments.iter().any(|argument| argument.optional)
                 {
                     return None;
                 }
-                let parameters: Vec<Uuid> = lowered.arguments[at]
+                let parameters: Vec<Uuid> = arguments
                     .iter()
                     .map(|argument| argument.parameter)
                     .collect();
-                inlining(nodes[at].function, &parameters)
-            })
-            .collect();
-        let mut sinks = vec![false; nodes.len()];
-        for &at in &lowered.sinks {
-            sinks[at] = true;
+                inlining(node.function, &parameters)
+            });
+            nodes.push(DetachedNode {
+                id: node.id,
+                function: node.function,
+                module: lowered.modules[at],
+                arguments,
+                outputs,
+                reads: lowered.reads[at].clone().into_boxed_slice(),
+                cells_only: lowered.cells_only[at],
+                rewrites: lowered.rewrites[at],
+                sink: lowered.sinks.contains(&at),
+                inline,
+            });
         }
-        Self {
-            ids: nodes.iter().map(|node| node.id).collect(),
-            sinks,
-            functions: nodes.iter().map(|node| node.function).collect(),
+        Ok(Self {
             caches: (0..nodes.len()).map(|_| DetachedCache::default()).collect(),
-            inline,
-            lowered,
+            nodes,
+            sinks: lowered.sinks,
+            observed: lowered.observed,
             tick: 0,
             stack: Vec::new(),
-        }
-    }
-
-    fn scope<'a>(
-        &'a self,
-        tree: &'a BehaviorTree,
-        variables: &'a HashMap<Uuid, VariableCell>,
-    ) -> Scope<'a> {
-        Scope {
-            variables,
-            node_parameters_variables: &tree.node_arg_variables,
-            calls: &self.lowered.signatures,
-        }
+        })
     }
 
     fn pull(
         &mut self,
         nodes: &[usize],
-        tree: &BehaviorTree,
+        cells: &mut Cells,
         caller: &mut dyn CallBridge,
     ) -> Result<(), BehaviorTreeError> {
         for &at in nodes {
-            self.bring_up_to_date(at, tree, caller)?;
+            self.bring_up_to_date(at, cells, caller)?;
         }
         Ok(())
     }
 
     fn tick_sinks(
         &mut self,
-        tree: &BehaviorTree,
+        cells: &mut Cells,
         caller: &mut dyn CallBridge,
     ) -> Result<(), BehaviorTreeError> {
         let mut failure = None;
-        for i in 0..self.lowered.sinks.len() {
-            let at = self.lowered.sinks[i];
-            if let Err(error) = self.bring_up_to_date(at, tree, caller) {
+        for i in 0..self.sinks.len() {
+            let at = self.sinks[i];
+            if let Err(error) = self.bring_up_to_date(at, cells, caller) {
                 failure.get_or_insert(error);
             }
         }
-        for &at in &self.lowered.sinks {
+        for &at in &self.sinks {
             if self.caches[at].failed.is_some() {
                 continue;
             }
-            for output in &self.lowered.outputs[at] {
+            for output in &self.nodes[at].outputs {
                 let value = self.caches[at]
                     .outputs
                     .iter()
                     .find(|(port, _)| *port == output.port)
                     .map(|(_, value)| value);
                 if let (Some(key), Some(value)) = (&output.publish, value) {
-                    write_back(key, value.clone(), output.optional);
+                    cells.write_back(key, value.clone(), output.optional);
                 }
             }
         }
-        for i in 0..self.lowered.observed.len() {
-            let at = self.lowered.observed[i];
-            if let Err(error) = self.bring_up_to_date(at, tree, caller) {
+        for i in 0..self.observed.len() {
+            let at = self.observed[i];
+            if let Err(error) = self.bring_up_to_date(at, cells, caller) {
                 failure.get_or_insert(error);
             }
         }
@@ -1090,7 +1332,10 @@ impl DetachedProgram {
         (cache.tick == self.tick).then(|| match &cache.failed {
             None => Ok(()),
             Some(why) => Err(BehaviorTreeError::CallError(CallError::Generic {
-                message: format!("detached node {} failed this tick: {why}", self.ids[at]),
+                message: format!(
+                    "detached node {} failed this tick: {why}",
+                    self.nodes[at].id
+                ),
             })),
         })
     }
@@ -1098,7 +1343,7 @@ impl DetachedProgram {
     fn bring_up_to_date(
         &mut self,
         at: usize,
-        tree: &BehaviorTree,
+        cells: &mut Cells,
         caller: &mut dyn CallBridge,
     ) -> Result<(), BehaviorTreeError> {
         if let Some(outcome) = self.this_tick(at) {
@@ -1107,7 +1352,7 @@ impl DetachedProgram {
         let mut stack = std::mem::take(&mut self.stack);
         stack.clear();
         stack.push((at, 0));
-        let outcome = self.bring_up(&mut stack, tree, caller);
+        let outcome = self.bring_up(&mut stack, cells, caller);
         self.stack = stack;
         outcome
     }
@@ -1115,12 +1360,12 @@ impl DetachedProgram {
     fn bring_up(
         &mut self,
         stack: &mut Vec<(usize, usize)>,
-        tree: &BehaviorTree,
+        cells: &mut Cells,
         caller: &mut dyn CallBridge,
     ) -> Result<(), BehaviorTreeError> {
         while let Some((node, next)) = stack.last_mut() {
             let node = *node;
-            let failure = if let Some(read) = self.lowered.reads[node].get(*next).copied() {
+            let failure = if let Some(read) = self.nodes[node].reads.get(*next).copied() {
                 *next += 1;
                 match self.this_tick(read) {
                     None => {
@@ -1131,7 +1376,7 @@ impl DetachedProgram {
                     Some(Err(failure)) => failure,
                 }
             } else {
-                match self.evaluate(node, tree, caller) {
+                match self.evaluate(node, cells, caller) {
                     Ok(()) => {
                         stack.pop();
                         self.caches[node].tick = self.tick;
@@ -1154,119 +1399,116 @@ impl DetachedProgram {
     fn evaluate(
         &mut self,
         at: usize,
-        tree: &BehaviorTree,
+        cells: &mut Cells,
         caller: &mut dyn CallBridge,
     ) -> Result<(), BehaviorTreeError> {
-        let lowered = &self.lowered;
-        let outputs = &lowered.outputs[at];
+        let node = &self.nodes[at];
         // Inlined: computed from the cells in place, when the function
         // answers these values; the cache then holds no arguments, so a
         // later call compares with none.
-        if let Some(inline) = &self.inline[at] {
-            let arguments = &lowered.arguments[at];
-            // Each argument read in place: a tree-local cell borrowed, a
-            // store key's value copied out. An absent value passes `()`, as
-            // to a parameter that is not optional.
-            let mut held: [Option<Held>; INLINED_ARGUMENTS] = Default::default();
-            for (argument, held) in arguments.iter().zip(held.iter_mut()) {
-                let detached::Source::Cell(cell) = &argument.source else {
-                    unreachable!("an inlined node's arguments all read cells")
-                };
-                *held = cell.as_ref().map(Held::of);
-            }
-            let mut lent: [Option<&Value>; INLINED_ARGUMENTS] = [None; INLINED_ARGUMENTS];
-            for (held, lent) in held.iter().zip(lent.iter_mut()).take(arguments.len()) {
-                *lent = Some(held.as_ref().and_then(Held::value).unwrap_or(&Value::Unit));
-            }
-            let answer = inline(&lent[..arguments.len()]);
-            drop(held);
+        if let Some(inline) = &node.inline {
+            let answer = {
+                // Each argument read in place: a tree-local cell's value
+                // borrowed, a store key's copied out. An absent value passes
+                // `()`, as to a parameter that is not optional.
+                let mut owned: [Option<Value>; INLINED_ARGUMENTS] = Default::default();
+                for (argument, owned) in node.arguments.iter().zip(owned.iter_mut()) {
+                    if let DetachedSource::Cell(Some(CellRef::Stored(slot))) = &argument.source {
+                        *owned = slot.get();
+                    }
+                }
+                let mut lent: [Option<&Value>; INLINED_ARGUMENTS] = [None; INLINED_ARGUMENTS];
+                for ((argument, owned), lent) in
+                    node.arguments.iter().zip(owned.iter()).zip(lent.iter_mut())
+                {
+                    let value = match &argument.source {
+                        DetachedSource::Cell(Some(CellRef::Local(at))) => {
+                            cells.locals[*at as usize].as_ref()
+                        }
+                        _ => owned.as_ref(),
+                    };
+                    *lent = Some(value.unwrap_or(&Value::Unit));
+                }
+                inline(&lent[..node.arguments.len()])
+            };
             if let Some(ret) = answer {
-                let output = &outputs[0];
+                let output = &node.outputs[0];
                 let cache = &mut self.caches[at];
                 cache.arguments = None;
-                if self.sinks[at] {
+                if node.sink {
                     cache.outputs.clear();
                     cache.outputs.push((_RET_PARAM_ID, ret.clone()));
                 }
-                write_back(&output.cell, ret, output.optional);
+                cells.write_back(&output.cell, ret, output.optional);
                 return Ok(());
             }
         }
-        for output in outputs {
+        for output in &node.outputs {
             if let (true, Some(key)) = (output.port != _RET_PARAM_ID, &output.publish) {
-                output.cell.set_opt(key.get());
+                let value = cells.get(key);
+                cells.set_opt(&output.cell, value);
             }
         }
         let mut known_changed = false;
-        if lowered.cells_only[at] {
+        if node.cells_only {
             let unchanged = match &self.caches[at].arguments {
                 Some(cached) => {
-                    let unchanged = cached.len() == lowered.arguments[at].len()
-                        && lowered.arguments[at]
-                            .iter()
-                            .zip(cached)
-                            .all(|(argument, cached)| {
-                                let detached::Source::Cell(cell) = &argument.source else {
-                                    return false;
-                                };
-                                detached::holds_argument(cell.as_ref(), cached, argument.optional)
-                            });
+                    let unchanged = cached.len() == node.arguments.len()
+                        && node.arguments.iter().zip(cached).all(|(argument, cached)| {
+                            let DetachedSource::Cell(cell) = &argument.source else {
+                                return false;
+                            };
+                            cells.holds_argument(cell.as_ref(), cached, argument.optional)
+                        });
                     known_changed = !unchanged;
                     unchanged
                 }
                 None => false,
             };
             if unchanged {
-                if lowered.rewrites[at] {
-                    self.rewrite(at);
+                if node.rewrites {
+                    self.rewrite(at, cells);
                 }
                 return Ok(());
             }
         }
-        let mut values = Vec::with_capacity(lowered.arguments[at].len());
-        {
-            let variables = tree.variables.borrow();
-            let scope = self.scope(tree, &variables);
-            for argument in &lowered.arguments[at] {
-                let value = match &argument.source {
-                    detached::Source::Computed(expression) => {
-                        let np = NodeParameterId {
-                            node: self.ids[at],
-                            parameter: argument.parameter,
-                        };
-                        Some(compute_expression(scope, expression, caller, &np)?)
-                            .filter(|value| *value != Value::Unit)
-                    }
-                    detached::Source::Cell(cell) => cell.as_ref().and_then(VariableCell::get),
-                };
-                values.push(argument_value(value, argument.optional));
-            }
+        let mut values = Vec::with_capacity(node.arguments.len());
+        for argument in &node.arguments {
+            let value = match &argument.source {
+                DetachedSource::Computed(expression) => {
+                    Some(expression.value(cells)?).filter(|value| *value != Value::Unit)
+                }
+                DetachedSource::Cell(cell) => cell.as_ref().and_then(|cell| cells.get(cell)),
+            };
+            values.push(argument_value(value, argument.optional));
         }
         let changed = known_changed || self.caches[at].arguments.as_ref() != Some(&values);
         if !changed {
-            if lowered.rewrites[at] {
-                self.rewrite(at);
+            if node.rewrites {
+                self.rewrite(at, cells);
             }
             return Ok(());
         }
-        let module_id = lowered.modules[at].ok_or(BehaviorTreeError::CallError(
-            CallError::FunctionNotFound {
-                id: self.functions[at],
-            },
-        ))?;
-        let args: Vec<(Uuid, &Value)> = lowered.arguments[at]
+        let module_id =
+            node.module
+                .ok_or(BehaviorTreeError::CallError(CallError::FunctionNotFound {
+                    id: node.function,
+                }))?;
+        let args: Vec<(Uuid, &Value)> = node
+            .arguments
             .iter()
             .zip(&values)
             .map(|(argument, value)| (argument.parameter, value))
             .collect();
         let result = caller
-            .arora_call_borrowed(Some(module_id), self.functions[at], &args)
+            .arora_call_borrowed(Some(module_id), node.function, &args)
             .map_err(BehaviorTreeError::CallError)?;
         let mut results: Vec<(Uuid, Value)> =
-            Vec::with_capacity(outputs.len().max(1 + result.mutated.len()));
-        if outputs.len() > 1 {
-            for (argument, value) in lowered.arguments[at].iter().zip(&values) {
-                if outputs
+            Vec::with_capacity(node.outputs.len().max(1 + result.mutated.len()));
+        if node.outputs.len() > 1 {
+            for (argument, value) in node.arguments.iter().zip(&values) {
+                if node
+                    .outputs
                     .iter()
                     .any(|output| output.port == argument.parameter)
                 {
@@ -1281,9 +1523,9 @@ impl DetachedProgram {
                 None => results.push((mutated.id, *mutated.value)),
             }
         }
-        for output in outputs {
+        for output in &node.outputs {
             if let Some((_, value)) = results.iter().find(|(port, _)| *port == output.port) {
-                write_back(&output.cell, value.clone(), output.optional);
+                cells.write_back(&output.cell, value.clone(), output.optional);
             }
         }
         let cache = &mut self.caches[at];
@@ -1292,41 +1534,15 @@ impl DetachedProgram {
         Ok(())
     }
 
-    fn rewrite(&self, at: usize) {
-        for output in &self.lowered.outputs[at] {
+    fn rewrite(&self, at: usize, cells: &mut Cells) {
+        for output in &self.nodes[at].outputs {
             if let Some((_, value)) = self.caches[at]
                 .outputs
                 .iter()
                 .find(|(port, _)| *port == output.port)
             {
-                write_back(&output.cell, value.clone(), output.optional);
+                cells.write_back(&output.cell, value.clone(), output.optional);
             }
-        }
-    }
-}
-
-/// The most arguments an inlined node passes.
-const INLINED_ARGUMENTS: usize = 9;
-
-/// A cell's value held for reading: a tree-local cell's borrowed, a store
-/// key's copied out.
-enum Held<'a> {
-    Borrowed(std::cell::Ref<'a, Option<Value>>),
-    Owned(Option<Value>),
-}
-
-impl<'a> Held<'a> {
-    fn of(cell: &'a VariableCell) -> Self {
-        match cell {
-            VariableCell::Local(cell) => Held::Borrowed(cell.borrow()),
-            VariableCell::Stored(slot) => Held::Owned(slot.get()),
-        }
-    }
-
-    fn value(&self) -> Option<&Value> {
-        match self {
-            Held::Borrowed(value) => value.as_ref(),
-            Held::Owned(value) => value.as_ref(),
         }
     }
 }

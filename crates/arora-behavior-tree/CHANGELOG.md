@@ -35,7 +35,8 @@ activation afresh, as BehaviorTree.CPP halts it.
   `false` on the next (`ACTIVATED_PARAM_NAME`).
 - `compiled`: a behavior tree compiled to a flat program. `CompiledTree`
   holds the attached nodes in an array, each with its arguments, children
-  and reads resolved once, and its activity in flags; its detached nodes are
+  and reads resolved once, its activity in flags and its tree-local cells
+  side by side in one array; its detached nodes are
   evaluated as the interpreter evaluates them. A tick of it does what a tick
   of the interpreter does, to the same store writes in the same order, with
   less work. `CompiledInterpreter` runs one as a device's behavior: it loads
