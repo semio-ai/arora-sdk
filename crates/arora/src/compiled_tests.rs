@@ -264,6 +264,19 @@ fn same_on_both(text: &str, seed: u64, steps: usize) {
                 }
             }
         }
+        match rng.next() % 3 {
+            0 => {
+                inputs
+                    .set
+                    .insert(Key::from("in/name"), Some(Value::String("hi".into())));
+            }
+            1 => {
+                inputs
+                    .set
+                    .insert(Key::from("in/name"), Some(Value::String("ho".into())));
+            }
+            _ => {}
+        }
         match rng.next() % 5 {
             0 => {
                 inputs.unset.insert(Key::from("in/v"));
@@ -355,6 +368,10 @@ const MIXED: &str = r#"parallel
     sequence
       boom(x: {in/c})
       is_true(value: lessthan(lhs: @h._ret, rhs: 0.3f64))
+  sequence
+    set_string(variable: {.said}, value: {in/name})
+    equal(a: {.said}, b: "hi")
+    set_string(variable: {out/heard}, value: {.said})
   sequence
     unpack(values: {in/v}, out_0: {.v0}, out_2: {out/v2})
     is_true(value: greaterthan(lhs: {.v0}, rhs: 0.5f32))
