@@ -6,7 +6,7 @@ All notable changes to `arora`. The format follows
 
 ## [19.0.0-beta.1] - Unreleased
 
-Opens the 19.0.0 beta line on `a19/profiles`. Profiles, which replace
+Opens the 19.0.0 beta line on `arora/19.0.0-beta.1`. Profiles, which replace
 animatables, ship in this beta. Until they land, it is 18.0.0 under a new
 number.
 
