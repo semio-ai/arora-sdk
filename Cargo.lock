@@ -721,6 +721,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arora-robot-suite"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arora-kinematics-module",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "arora-simple-data-store"
 version = "3.2.0"
 dependencies = [

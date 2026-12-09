@@ -54,6 +54,7 @@ ignored.
 | The live DDS tests: `arora-hal-ros2`'s in `src/ros2_hal.rs` and `src/configs/nao.rs`, `arora-bridge-ros2`'s `tests/tests.rs`, `tests/device.rs` and `tests/refusal_log.rs` | Ignored on macOS, where DDS discovery over multicast is unreliable on loopback. They run on Linux, CI included. | `--ignored`, on a machine with an active multicast-capable interface |
 | `crates/arora-bridge-ros2/tests/zenoh_native.rs` | Needs Docker and an image with ROS 2 Jazzy and `rmw_zenoh`; the file's documentation shows one. | `ROS2_ZENOH_IMAGE=<image> cargo test -p arora-bridge-ros2 --no-default-features --features zenoh --test zenoh_native -- --ignored` |
 | `modules/polly/tests/polly_tests.rs` | Calls AWS Polly. | `cargo test -p polly -- --ignored`, with AWS credentials |
+| `crates/arora-robot-suite/tests/suite.rs`'s `fixtures_repository` | Needs a checkout of the private fixtures repository; that repository's CI runs it, since arora-sdk's logs are public. | `ARORA_ROBOT_FIXTURES=<checkout> cargo test -p arora-robot-suite --test suite -- --ignored` |
 | `arora`'s `module_reload_tests::measure` (macOS) | A measurement of reload cost, not a check. | `cargo test -p arora --lib module_reload_tests::measure -- --ignored --nocapture --test-threads=1` |
 
 ## The integration tests
