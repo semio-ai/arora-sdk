@@ -1,12 +1,14 @@
 [package]
 name = "arora-simple-data-store"
-version = "3.2.0"
+version = "3.2.1"
 edition = "2021"
 description = "A simple hashmap-backed implementation of the arora-types DataStore."
 license = "Apache-2.0"
 
 [dependencies]
 arora-types = { path = "../arora-types", version = "3.4" }
+# The cells' map, hashed by foldhash.
+hashbrown = "0.17"
 
 [[bench]]
 name = "namespaced_fanout"

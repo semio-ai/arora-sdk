@@ -4,6 +4,14 @@ All notable changes to `arora-simple-data-store`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.1] - Unreleased
+
+### Changed
+
+- The cells are found by `hashbrown`'s foldhash rather than std's SipHash:
+  a write looks each key up, and on a 32-bit Atom SipHash was a fifth of a
+  robot's step. Nothing public changes.
+
 ## [3.2.0] - 2026-10-06
 
 ### Added
