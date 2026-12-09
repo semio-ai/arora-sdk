@@ -2,6 +2,7 @@ mod activity;
 pub mod behavior;
 #[cfg(test)]
 mod call_expression_tests;
+pub mod compiled;
 pub mod core_nodes;
 pub mod detached;
 #[cfg(test)]

@@ -92,6 +92,12 @@ A behavior in Arora's [text language](../arora-behavior-tree/docs/text.md)
 loads the same way, with `load_text` (or `with_text` on the builder); a text
 with an error is refused, each error at its `line:column`.
 
+A device with a hard step budget can run its behavior compiled:
+`with_behavior_interpreter(Box::new(arora::compiled_interpreter()))`. It
+ticks the tree as the default interpreter does, to the same store writes in
+the same order, with less work per tick; it hosts no task run and takes no
+edit.
+
 Or hand the device your HAL and let it pace itself. `AroraBuilder::run` picks
 the operator front end, serves the open local bridge when no bridge was given,
 and steps at `Arora::DEFAULT_STEP_PERIOD` (10 ms):

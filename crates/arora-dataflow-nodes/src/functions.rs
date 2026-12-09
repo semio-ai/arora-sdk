@@ -1671,6 +1671,18 @@ impl Site {
     }
 }
 
+/// A tree's calls of `function` with arguments for `parameters`, in that
+/// order, resolved once: [`ScalarPlan::eval`] answers such a call's values
+/// as the call does, to the bit, or says it does not. `None` when no such
+/// call is answered in place (a node kind other than the scalar ones the
+/// fast path serves, or a parameter that is no input port). What a compiled
+/// tree computes in place of calling.
+pub fn scalar_plan(function: Uuid, parameters: &[Uuid]) -> Option<ScalarPlan> {
+    fast::ScalarPlan::new(kind_of(function)?, parameters, roles())
+}
+
+pub use fast::ScalarPlan;
+
 /// The scalar nodes of a behaviour tree's expressions (nao-rl perf 2026-12-09: a tree's expression is a call per
 /// node, and the call site's layouts cost ten times its arithmetic). Each answer is the general evaluation's for the
 /// same arguments, to the bit: the same `f32` operations in the same order, on the same conversions
@@ -1773,6 +1785,89 @@ mod fast {
                 | Kind::If
                 | Kind::VectorIndex
         )
+    }
+
+    /// A call of a scalar node with given parameters, resolved once: what
+    /// [`scalar`] finds of each argument (its port) before reading the
+    /// values. [`ScalarPlan::eval`] answers as [`scalar`] does on the same
+    /// arguments.
+    #[derive(Clone, Debug)]
+    pub struct ScalarPlan {
+        kind: Kind,
+        /// By argument: its port.
+        ports: Vec<Port>,
+        /// The operands' argument positions, in operand order (as `scalar`
+        /// sorts them).
+        order: Vec<usize>,
+    }
+
+    impl ScalarPlan {
+        /// The plan of a call of a node of `kind` with arguments for
+        /// `parameters`, in the order they will come; `None` when `scalar`
+        /// would refuse them whatever their values.
+        pub(super) fn new(
+            kind: &Kind,
+            parameters: &[Uuid],
+            roles: &hashbrown::HashMap<Uuid, Role>,
+        ) -> Option<ScalarPlan> {
+            if !is_scalar(kind) {
+                return None;
+            }
+            let table = ports();
+            let mut ports = Vec::with_capacity(parameters.len());
+            let mut operands: Vec<(usize, usize)> = Vec::new();
+            for (k, id) in parameters.iter().enumerate() {
+                let port = match roles.get(id)? {
+                    Role::Input(at) => table[*at],
+                    _ => return None,
+                };
+                match port {
+                    Port::Operand(i) => operands.push((i, k)),
+                    Port::Other => return None,
+                    _ => {}
+                }
+                ports.push(port);
+            }
+            if operands.len() > 8 {
+                return None;
+            }
+            // Stable, as `scalar`'s sort of the same pairs.
+            operands.sort_by_key(|(i, _)| *i);
+            Some(ScalarPlan {
+                kind: kind.clone(),
+                ports,
+                order: operands.into_iter().map(|(_, k)| k).collect(),
+            })
+        }
+
+        /// The answer to `values`, by argument in the plan's order (`None`:
+        /// absent), or `None` when the call must answer them, exactly as
+        /// `scalar` answers the same arguments.
+        pub fn eval(&self, values: &[Option<&Value>]) -> Option<Value> {
+            if values.len() != self.ports.len() {
+                return None;
+            }
+            let mut named: [Option<&Value>; 9] = [None; 9];
+            for (port, value) in self.ports.iter().zip(values) {
+                let value = present_ref((*value)?)?;
+                if !matches!(port, Port::Operand(_)) {
+                    named[slot(*port)] = Some(value);
+                }
+            }
+            let mut operands: [(usize, Option<&Value>); 8] = [(0, None); 8];
+            for (n, k) in self.order.iter().enumerate() {
+                let Port::Operand(i) = self.ports[*k] else {
+                    return None;
+                };
+                operands[n] = (i, Some(present_ref(values[*k]?)?));
+            }
+            compute(
+                &self.kind,
+                &operands[..self.order.len()],
+                &named,
+                values.len(),
+            )
+        }
     }
 
     /// The answer of a scalar node of `kind` to `args`, or `None` for the general path.
@@ -2186,6 +2281,7 @@ mod tests {
         let mut nodes = DataflowNodes::new();
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut differences = Vec::new();
+        let mut planned = 0;
         for (kind, ports) in &kinds {
             let function = function_id(kind);
             for case in 0..2000 {
@@ -2207,16 +2303,39 @@ mod tests {
                 if a != b {
                     differences.push(format!("{kind:?} {args:?}\n  fast {a}\n  general {b}"));
                 }
+                // The plan, resolved once as a compiled tree holds it, where
+                // it answers.
+                let parameters: Vec<Uuid> = args.iter().map(|(id, _)| *id).collect();
+                if let Some(plan) = scalar_plan(function, &parameters) {
+                    let lent: Vec<Option<&Value>> = args.iter().map(|(_, v)| Some(v)).collect();
+                    if let Some(ret) = plan.eval(&lent) {
+                        planned += 1;
+                        let c = text(&Ok(CallResult {
+                            ret,
+                            mutated: Vec::new(),
+                        }));
+                        if c != b {
+                            differences
+                                .push(format!("{kind:?} {args:?}\n  plan {c}\n  general {b}"));
+                        }
+                    }
+                }
                 if case % 500 == 499 {
                     nodes.retain_sites(|_| false);
                 }
             }
         }
+        assert!(planned > 10_000, "the plans answered {planned} calls");
         assert!(
             differences.is_empty(),
             "{} differences, the first: {}",
             differences.len(),
-            differences.iter().take(5).cloned().collect::<Vec<_>>().join("\n")
+            differences
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
         );
     }
 

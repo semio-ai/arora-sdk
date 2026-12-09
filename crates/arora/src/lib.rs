@@ -69,6 +69,19 @@ pub use arora_behavior::{FunctionIndex, ModuleFunction};
 /// empty, ready [`BehaviorTreeInterpreter`] — and load a behavior into it before
 /// injecting it with [`AroraBuilder::with_behavior_interpreter`].
 pub use arora_behavior_tree::behavior::BehaviorTreeInterpreter;
+/// Re-exported so embedders can run a behavior compiled
+/// ([`compiled_interpreter`]) rather than interpreted.
+pub use arora_behavior_tree::compiled::CompiledInterpreter;
+
+/// A behavior interpreter that compiles the behavior it loads and runs it
+/// compiled: the same ticks, writes and errors as the default
+/// [`BehaviorTreeInterpreter`], less work per tick. It computes the scalar
+/// dataflow nodes in place rather than calling them. It hosts no task run
+/// and takes no edit. Inject it with
+/// [`with_behavior_interpreter`](AroraBuilder::with_behavior_interpreter).
+pub fn compiled_interpreter() -> CompiledInterpreter {
+    CompiledInterpreter::new().with_inlining(dataflow::inlining())
+}
 
 use crate::runtime::EndpointInbound;
 use anyhow::Result;
@@ -3013,6 +3026,9 @@ mod host_module_tests {
 
 #[cfg(all(test, feature = "native"))]
 mod stepping_tests;
+
+#[cfg(test)]
+mod compiled_tests;
 
 /// The dataflow nodes, host modules of every device.
 #[cfg(test)]

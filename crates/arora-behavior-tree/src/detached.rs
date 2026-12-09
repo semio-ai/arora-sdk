@@ -116,14 +116,14 @@ pub struct DetachedPlan {
 /// A tree's detached nodes, ready to evaluate once lowered.
 pub(crate) struct Detached {
     /// The detached nodes, in the order the tree lists them.
-    nodes: Vec<Rc<Node>>,
+    pub(crate) nodes: Vec<Rc<Node>>,
     /// Each node's position in `nodes`, by id.
     ids: crate::id_hash::IdMap<Uuid, usize>,
     /// The store keys the ports of detached nodes publish to, by port; the
     /// port itself is the tree-local cell the node's argument has.
     bindings: crate::id_hash::IdMap<NodeParameterId, VariableCell>,
     /// What lowering found: who reads whom, and what each node writes.
-    lowered: RefCell<Lowered>,
+    pub(crate) lowered: RefCell<Lowered>,
     caches: RefCell<Vec<Cache>>,
     /// The current tick: a node whose cache is of this tick is up to date.
     tick: Cell<u64>,
@@ -140,49 +140,49 @@ pub(crate) struct Detached {
 }
 
 #[derive(Default)]
-struct Lowered {
+pub(crate) struct Lowered {
     /// The functions the detached nodes call, and those their nested calls
     /// state.
-    signatures: FunctionIndex,
+    pub(crate) signatures: FunctionIndex,
     /// By node: the detached nodes it reads, by position.
-    reads: Vec<Vec<usize>>,
+    pub(crate) reads: Vec<Vec<usize>>,
     /// By node: its arguments in signature order, `_ret` aside, each with
     /// where its value comes from, resolved once.
-    arguments: Vec<Vec<Argument>>,
+    pub(crate) arguments: Vec<Vec<Argument>>,
     /// By node: the module its function belongs to, when the function index
     /// has the function.
-    modules: Vec<Option<Uuid>>,
+    pub(crate) modules: Vec<Option<Uuid>>,
     /// By node: whether something besides its own call writes its output
     /// cells (a nested call of its arguments, or the store a mutable port is
     /// seeded from), so an evaluation that does not call writes its cached
     /// outputs back.
-    rewrites: Vec<bool>,
+    pub(crate) rewrites: Vec<bool>,
     /// By node: its outputs, each a port, the tree-local cell it writes, and
     /// the store key it publishes to after the tree ticks.
-    outputs: Vec<Vec<Output>>,
+    pub(crate) outputs: Vec<Vec<Output>>,
     /// By node: whether every argument reads a cell, so the arguments of its
     /// last call compare with them in place.
-    cells_only: Vec<bool>,
+    pub(crate) cells_only: Vec<bool>,
     /// The sinks, by position, in the order the tree lists them.
-    sinks: Vec<usize>,
+    pub(crate) sinks: Vec<usize>,
     /// The observed nodes that are no sinks, by position, in evaluation
     /// order.
-    observed: Vec<usize>,
+    pub(crate) observed: Vec<usize>,
     /// By attached node: the detached nodes it reads, by position.
-    pulls: HashMap<Uuid, Rc<[usize]>>,
-    plan: DetachedPlan,
+    pub(crate) pulls: HashMap<Uuid, Rc<[usize]>>,
+    pub(crate) plan: DetachedPlan,
 }
 
 /// An argument of a detached node, resolved when the tree is lowered.
-struct Argument {
-    parameter: Uuid,
+pub(crate) struct Argument {
+    pub(crate) parameter: Uuid,
     /// Whether the parameter is optional: an absent value passes `None`.
-    optional: bool,
-    source: Source,
+    pub(crate) optional: bool,
+    pub(crate) source: Source,
 }
 
 /// Where an argument's value comes from at each tick.
-enum Source {
+pub(crate) enum Source {
     /// The cell it reads: a literal's own, a variable's, another node's port,
     /// or the store key bound to it.
     Cell(Option<VariableCell>),
@@ -838,6 +838,12 @@ impl Detached {
         Ok(())
     }
 
+    /// The detached nodes the attached node `node` reads, by position, if
+    /// it reads any.
+    pub(crate) fn pulls_of(&self, node: Uuid) -> Option<Rc<[usize]>> {
+        self.lowered.borrow().pulls.get(&node).cloned()
+    }
+
     /// Start a tick: every detached node is out of date until it is read.
     pub(crate) fn begin_tick(&self) {
         self.tick.set(self.tick.get() + 1);
@@ -1150,16 +1156,16 @@ impl Detached {
 /// An output port of a detached node: the tree-local cell it writes, the
 /// store key it publishes to after the tree ticks, and whether it writes an
 /// optional back.
-struct Output {
-    port: Uuid,
-    cell: VariableCell,
-    publish: Option<VariableCell>,
-    optional: bool,
+pub(crate) struct Output {
+    pub(crate) port: Uuid,
+    pub(crate) cell: VariableCell,
+    pub(crate) publish: Option<VariableCell>,
+    pub(crate) optional: bool,
 }
 
 /// Whether `cell` holds what an argument of the last call passed,
 /// `cached`, as [`argument_value`] makes it.
-fn holds_argument(cell: Option<&VariableCell>, cached: &Value, optional: bool) -> bool {
+pub(crate) fn holds_argument(cell: Option<&VariableCell>, cached: &Value, optional: bool) -> bool {
     let matches = |value: Option<&Value>| match value {
         Some(value @ Value::Option(_)) => cached == value,
         Some(value) if optional => {
