@@ -5,5 +5,9 @@
 
 #[test]
 fn declaration_errors() {
-    trybuild::TestCases::new().compile_fail("tests/compile-fail/*.rs");
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/compile-fail/*.rs");
+    // These errors quote the operating system, and expect Unix's wording.
+    #[cfg(unix)]
+    cases.compile_fail("tests/compile-fail/unix/*.rs");
 }
