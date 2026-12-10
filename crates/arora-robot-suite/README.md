@@ -31,11 +31,13 @@ robots/
     robot.json
     model.min.glb
     cases.json
+    bundle/          when the robot's family has a device bundle
 ```
 
 A robot's folder name is its id; hidden entries of `robots/`, such as a
-`.gitkeep`, are skipped. Every JSON file states the format it is written in,
-`"format": 1`, and the harness refuses any other.
+`.gitkeep`, are skipped. `pending.json`, `robot.json` and `cases.json` state
+the format they are written in, `"format": 1`, and the harness refuses any
+other.
 
 ### `robot.json`
 
@@ -46,6 +48,7 @@ A robot's folder name is its id; hidden entries of `robots/`, such as a
 | `source` | Where the fixture was taken from: `asset`, `release` (absent for a file no release holds), `contentHash`, `synced` (`YYYY-MM-DD`). Absent for a fixture written by hand |
 | `layers` | What the robot has besides its inputs and HAL inputs: `rig`, `post-hal`, `physics` |
 | `tolerances` | By value kind, the largest difference at which a number still matches its record: `closed-form` (default 1e-9) and `solve` (default 1e-6), in the values' own units |
+| `bundle` | The family's device bundle, its guests pinned (see [`bundle/`](#bundle)). Absent for a robot whose model is all it has |
 
 ### `model.min.glb`
 
@@ -54,6 +57,34 @@ limits and physical attributes stay. It is a binary glTF holding its JSON
 chunk alone, and no buffer points to data; buffer declarations may stay. The
 harness refuses anything else, so no third-party geometry enters a fixtures
 repository.
+
+### `bundle/`
+
+The device bundle of the robot's family: the guest modules its devices run,
+with their records, the rig file, the behaviors and the data files they read
+(calibration, envelopes, bindings), all named in the bundle's `bundle.json`;
+and `emulation.json`, which says what an emulated device of the family
+senses. `robot.json` pins each guest to the artifact its source published:
+
+```json
+"bundle": {
+  "guests": [
+    {
+      "path": "arm_controller.wasm",
+      "source": "semio-ai/arm-controller@0f3c9a1e",
+      "version": "1.2.0",
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    }
+  ]
+}
+```
+
+A guest's `path` is under `bundle/`, its `source` is
+`<owner>/<repository>@<commit>`, and `sha256` is its artifact's, in lowercase
+hex. The harness refuses a folder holding `bundle/` without a `bundle` in
+`robot.json`, or the reverse, and a guest whose artifact differs from its pin:
+a robot's cases always run the code that recorded them. Arora has no loader
+for device bundles, so the harness reads nothing else in `bundle/`.
 
 ### `cases.json`
 
