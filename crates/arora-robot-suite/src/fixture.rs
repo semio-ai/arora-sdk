@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value as Json;
+use sha2::{Digest, Sha256};
 
 /// The version of the fixture format this harness reads. Every file of a
 /// fixtures root states the version it is written in as `format`.
@@ -54,6 +55,35 @@ pub struct Robot {
     /// left out takes [`Tolerances::default`]'s.
     #[serde(default)]
     pub tolerances: Tolerances,
+    /// The device bundle its family runs, held in the fixture's `bundle/`
+    /// folder; `None` for a robot whose model is all it has.
+    #[serde(default)]
+    pub bundle: Option<Bundle>,
+}
+
+/// A family's device bundle: the guest modules its devices run, with their
+/// rig, behaviors and data files. The fixture keeps the bundle's files in its
+/// `bundle/` folder, and `robot.json` pins each guest to the artifact its
+/// source published, so a record always names the code that produced it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Bundle {
+    /// Each guest module the bundle runs; at least one.
+    pub guests: Vec<Guest>,
+}
+
+/// A guest module of a bundle, pinned.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Guest {
+    /// The guest's artifact, as a `/`-separated path under `bundle/`.
+    pub path: String,
+    /// What built it: `<owner>/<repository>@<commit>`.
+    pub source: String,
+    /// The version its source published it as.
+    pub version: String,
+    /// The artifact's SHA-256, in lowercase hex.
+    pub sha256: String,
 }
 
 /// The file a fixture was taken from.
@@ -217,6 +247,7 @@ impl Fixture {
         let path = dir.join("model.min.glb");
         let glb = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         let model = model_json(&glb).context("model.min.glb")?;
+        check_bundle(&dir.join("bundle"), robot.bundle.as_ref())?;
         let file: CasesFile = read_json(&dir.join("cases.json"))?;
         check_format("cases.json", file.format)?;
         check_cases(&file.cases).context("cases.json")?;
@@ -301,6 +332,49 @@ pub(crate) fn model_json(glb: &[u8]) -> Result<Json> {
     Ok(json)
 }
 
+/// Checks that the `bundle/` folder `folder` is there exactly when
+/// `robot.json` names a bundle, and that each guest it pins is there with
+/// the pinned SHA-256: a guest that differs from its pin fails the load, so a
+/// fixture never runs code other than what recorded its cases.
+fn check_bundle(folder: &Path, bundle: Option<&Bundle>) -> Result<()> {
+    let Some(bundle) = bundle else {
+        ensure!(
+            !folder.exists(),
+            "the folder holds bundle/, and robot.json names no bundle"
+        );
+        return Ok(());
+    };
+    ensure!(
+        folder.is_dir(),
+        "robot.json names a bundle, and the folder holds no bundle/"
+    );
+    ensure!(
+        !bundle.guests.is_empty(),
+        "robot.json's bundle pins no guest"
+    );
+    for guest in &bundle.guests {
+        let path = Path::new(&guest.path);
+        ensure!(
+            !guest.path.is_empty() && path.components().all(|c| matches!(c, Component::Normal(_))),
+            "guest `{}`: a path under bundle/ has no `.`, `..` or root",
+            guest.path
+        );
+        let bytes = fs::read(folder.join(path))
+            .with_context(|| format!("guest `{}`: reading bundle/{}", guest.path, guest.path))?;
+        let sha256: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        ensure!(
+            sha256 == guest.sha256,
+            "guest `{}`: its SHA-256 is {sha256}, and robot.json pins {}",
+            guest.path,
+            guest.sha256
+        );
+    }
+    Ok(())
+}
+
 fn check_cases(cases: &[Case]) -> Result<()> {
     let mut names = BTreeSet::new();
     for case in cases {
@@ -378,6 +452,52 @@ pub(crate) mod tests {
         let pointing = json!({"buffers": [{"byteLength": 64, "uri": "data.bin"}]});
         let error = model_json(&glb(&pointing)).unwrap_err().to_string();
         assert!(error.contains("buffer 0 points to data"), "{error}");
+    }
+
+    #[test]
+    fn a_bundle_holds_its_guests_as_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("bundle");
+        assert!(check_bundle(&folder, None).is_ok());
+
+        let bundle = |path: &str, sha256: &str| -> Bundle {
+            serde_json::from_value(json!({"guests": [{
+                "path": path, "source": "semio-ai/arm@0123abc", "version": "1.0.0", "sha256": sha256
+            }]}))
+            .unwrap()
+        };
+        // A SHA-256 that no file here has.
+        let pin = "b8a4f20d2d4ee6c2cdc4d1b0cf8c6e3b6b0c8a4ee0d3c22ab36a25f1a3b8dc9a";
+        let error = check_bundle(&folder, Some(&bundle("arm.wasm", pin))).unwrap_err();
+        assert!(error.to_string().contains("holds no bundle/"), "{error}");
+
+        fs::create_dir_all(folder.join("guest-1")).unwrap();
+        fs::write(folder.join("guest-1/arm.wasm"), "guest").unwrap();
+        let error = check_bundle(&folder, None).unwrap_err();
+        assert!(error.to_string().contains("names no bundle"), "{error}");
+
+        let sha256: String = Sha256::digest(b"guest")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(check_bundle(&folder, Some(&bundle("guest-1/arm.wasm", &sha256))).is_ok());
+
+        let error = check_bundle(&folder, Some(&bundle("guest-1/arm.wasm", pin))).unwrap_err();
+        assert!(error.to_string().contains("robot.json pins"), "{error}");
+
+        let error = check_bundle(
+            &folder,
+            Some(&bundle("../bundle/guest-1/arm.wasm", &sha256)),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no `.`, `..` or root"),
+            "{error}"
+        );
+
+        let none: Bundle = serde_json::from_value(json!({"guests": []})).unwrap();
+        let error = check_bundle(&folder, Some(&none)).unwrap_err();
+        assert!(error.to_string().contains("pins no guest"), "{error}");
     }
 
     #[test]
