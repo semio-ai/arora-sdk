@@ -16,6 +16,6 @@ mod pending;
 
 pub use arora::Arora;
 pub use fixture::{
-    Case, Fixture, Layer, Level, Outputs, Robot, Source, Tolerances, ValueKind, FORMAT,
+    Case, Fixture, Layer, Level, Outputs, Robot, Source, Step, Tolerances, ValueKind, FORMAT,
 };
 pub use harness::{run, Implementation, Report};

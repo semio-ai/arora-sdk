@@ -18,11 +18,13 @@ const SHOWN: usize = 5;
 /// What runs a robot's cases: Arora, or another implementation checked
 /// against the same records.
 pub trait Implementation {
-    /// The outputs `case` gives on `fixture`'s robot, by output key, or why
-    /// the case cannot be run.
+    /// What `case` gives on `fixture`'s robot, step by step: for each of its
+    /// steps, in order, the outputs after the step's last tick, by output
+    /// key; or why the case cannot be run.
     ///
-    /// Only the outputs the case records are compared; others are ignored.
-    fn run(&self, fixture: &Fixture, case: &Case) -> Result<BTreeMap<String, Json>>;
+    /// Only the outputs a step records are compared; others are ignored, and
+    /// a step that records none may give none.
+    fn run(&self, fixture: &Fixture, case: &Case) -> Result<Vec<BTreeMap<String, Json>>>;
 }
 
 /// What a run found.
@@ -110,11 +112,25 @@ fn judge(
                 named[i] = true;
             }
             let failure = match implementation.run(&fixture, case) {
-                Ok(outputs) => describe(mismatches(
-                    &case.outputs,
-                    &outputs,
-                    &fixture.robot.tolerances,
+                Ok(given) if given.len() != case.steps.len() => Some(format!(
+                    "it gave {} steps, and the case has {}",
+                    given.len(),
+                    case.steps.len()
                 )),
+                Ok(given) => describe(
+                    case.steps
+                        .iter()
+                        .zip(&given)
+                        .flat_map(|(step, outputs)| {
+                            let found =
+                                mismatches(&step.outputs, outputs, &fixture.robot.tolerances);
+                            let at = step.name.as_ref().map(|name| format!("at `{name}`, "));
+                            found
+                                .into_iter()
+                                .map(move |line| format!("{}{line}", at.as_deref().unwrap_or("")))
+                        })
+                        .collect(),
+                ),
                 Err(error) => Some(format!("{error:#}")),
             };
             match (failure, entry) {
@@ -157,13 +173,18 @@ mod tests {
     use anyhow::{anyhow, bail};
     use serde_json::json;
 
-    /// Gives `q = 1` for every case named `one`, and refuses the others.
+    /// Gives `q = 1` for every case named `one`; `q = 0`, then `q = 1`, for
+    /// a case named `ramp`; one step too few for a case named `short`; and
+    /// refuses the others.
     struct Fake;
 
     impl Implementation for Fake {
-        fn run(&self, _: &Fixture, case: &Case) -> Result<BTreeMap<String, Json>> {
+        fn run(&self, _: &Fixture, case: &Case) -> Result<Vec<BTreeMap<String, Json>>> {
+            let q = |q: f64| BTreeMap::from([("q".to_string(), json!(q))]);
             match case.name.as_str() {
-                "one" => Ok(BTreeMap::from([("q".to_string(), json!(1.0))])),
+                "one" => Ok(vec![q(1.0)]),
+                "ramp" => Ok(vec![BTreeMap::new(), q(0.0), q(1.0)]),
+                "short" => Ok(vec![q(0.0)]),
                 name => bail!("no case `{name}`"),
             }
         }
@@ -248,6 +269,34 @@ mod tests {
                 "broken: robot.json is missing",
                 "`pending.json` lists `gone`, which names no case",
                 "`pending.json` lists `arm/limits`, which names no case",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_case_of_steps_names_the_step_that_mismatches() {
+        let ramp = |name: &str, last: f64| -> Case {
+            serde_json::from_value(json!({
+                "level": "rig", "name": name, "period": 0.01, "steps": [
+                    {"inputs": {"x": 1}},
+                    {"ticks": 3, "name": "rising", "outputs": {"solve": {"q": 0.0}}},
+                    {"name": "top", "outputs": {"solve": {"q": last}}}
+                ]
+            }))
+            .unwrap()
+        };
+        let mut arm = fixture("arm", &[]);
+        arm.cases = vec![ramp("ramp", 1.0)];
+        let report = judge(vec![("arm".into(), Ok(arm.clone()))], &[], &Fake);
+        assert_eq!(report.passed, ["arm/rig/ramp"]);
+
+        arm.cases = vec![ramp("ramp", 2.0), ramp("short", 1.0)];
+        let report = judge(vec![("arm".into(), Ok(arm))], &[], &Fake);
+        assert_eq!(
+            report.problems,
+            [
+                "arm/rig/ramp fails: at `top`, `q`: recorded 2, got 1",
+                "arm/rig/short fails: it gave 1 steps, and the case has 3",
             ]
         );
     }
