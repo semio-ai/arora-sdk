@@ -35,6 +35,7 @@
 //! | 64 | `ok` | `id`, the return value, [the mutated parameters](#fields) |
 //! | 65 | `err` | `id`, the reason (`string`) |
 //! | 66 | `changed` | [a change](#a-change) |
+//! | 67 | `dropped` | the time (`u64`, nanoseconds since the Unix epoch, the device's wall clock), the key paths (`string[]`), their counts (`u64[]`) |
 //!
 //! The answers are those of [`arora_bridge::BridgeOp`]: `get` returns an array
 //! of optional values in request order, `update` unit or the keys it refused,
@@ -64,6 +65,24 @@
 //! A client that closes its writing half (as the relay does when its input
 //! ends) is still written the answers it waits for; the device then closes
 //! the connection.
+//!
+//! ### Delivery classes
+//!
+//! A key's publisher states how it may be delivered to a client that falls
+//! behind, in its meta ([`Delivery`](arora_types::data::Delivery), on the key
+//! or a prefix), and each connection applies it:
+//!
+//! - `reliable`, the default: queued, under the cap above;
+//! - `latest`: [pushed newest only](#newest-only), as a client may ask;
+//! - `droppable { max_queued }`: at most that many of its values wait for
+//!   the connection; beyond it, the oldest waiting is dropped.
+//!
+//! A connection that dropped values sends `dropped` before its next
+//! `changed`: by key, the values dropped since it opened, and when. A
+//! [`UnixClient`] keeps the latest report
+//! ([`dropped`](UnixClient::dropped)), for a recording to log its gaps. A
+//! subscription sends no current value, whatever the class: a client that
+//! reconnects reads the keys it needs with `get`.
 //!
 //! ### Newest only
 //!

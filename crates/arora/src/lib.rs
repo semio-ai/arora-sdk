@@ -222,6 +222,11 @@ pub struct Arora {
     // What a failed step drained from `store_changes` and did not send: the
     // next step sends it, as though it had never been drained.
     pub(crate) unsent: StateChange,
+    // The values of droppable keys that a later reading of the same step
+    // replaced, oldest first, not yet sent to the bridges: the next fan-out
+    // sends them ahead of its change, so a burst reaches each bridge's queue
+    // and its drop count (`runtime::take_superseded`).
+    pub(crate) superseded: Vec<StateChange>,
     // The built-in clock: monotonic nanoseconds since start, advanced by each
     // step's `dt`. Published into the store's built-in keys each step, before any
     // behavior ticks; those writes travel outbound like any other change, so a
@@ -1423,7 +1428,22 @@ impl AroraBuilder {
         // endpoint silently.
         let mut bridges = self.bridges;
         let mut inbound = SelectAll::new();
+        // How each key is delivered to a remote that falls behind, as its
+        // meta states it, the store resolving the key's own and its
+        // prefixes': a bridge asks once per key.
+        let deliveries = {
+            let store = store.clone_box();
+            arora_bridge::Deliveries::new(move |key| {
+                store
+                    .meta(std::slice::from_ref(key))
+                    .pop()
+                    .flatten()
+                    .and_then(|meta| meta.delivery)
+                    .unwrap_or_default()
+            })
+        };
         for (endpoint, bridge) in bridges.iter_mut().enumerate() {
+            bridge.deliveries(deliveries.clone());
             let disconnected = stream::once(async {
                 Inbound::DeviceInfo(Err(BridgeError::Disconnected(
                     "the endpoint's inbound stream ended".into(),
@@ -1669,6 +1689,7 @@ impl AroraBuilder {
             caller_tx,
             store_changes,
             unsent: StateChange::new(),
+            superseded: Vec::new(),
             clock: Clock::starting_at(self.start_time),
             behavior_error: watch::Sender::new(None),
             task_runs,

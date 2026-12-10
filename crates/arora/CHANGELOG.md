@@ -4,6 +4,21 @@ All notable changes to `arora`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [18.1.0] - Unreleased
+
+### Added
+
+- A device hands each bridge how its keys are delivered to a client that
+  falls behind (`Bridge::deliveries`, `arora-bridge` 6.5): the `Delivery`
+  each key's meta states, its own or its deepest prefix's, as the store
+  resolves it, asked once per key.
+- The HAL's readings of a `Droppable` key that a later reading of the same
+  step replaces are no longer merged away: the bridges are sent them, oldest
+  first, ahead of the step's change, so a burst reaches each bridge's queue,
+  where what a slow client cannot keep is dropped and counted. The store
+  still holds the newest; keys of the other classes are coalesced per step
+  as before.
+
 ## [18.0.1] - 2026-11-18
 
 ### Changed

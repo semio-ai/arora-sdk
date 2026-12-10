@@ -53,7 +53,7 @@ use futures_channel::oneshot;
 use futures_core::Stream;
 
 use arora_types::call::{Call, CallError, CallResult};
-use arora_types::data::{Key, StateChange};
+use arora_types::data::{Delivery, Key, StateChange};
 use arora_types::record::module::frozen::Function;
 use arora_types::Uuid;
 use serde::{Deserialize, Serialize};
@@ -333,6 +333,14 @@ pub trait Bridge: Send + Sync {
         self.try_send(change);
     }
 
+    /// How the device's keys are to be delivered to a client that falls
+    /// behind ([`Delivery`](arora_types::data::Delivery)), as their meta
+    /// states it: the runtime hands it once, before the first change. The
+    /// default ignores it, delivering every change reliably.
+    fn deliveries(&mut self, deliveries: Deliveries) {
+        let _ = deliveries;
+    }
+
     /// The device's current info, if registered.
     async fn get_device_info(&self) -> BridgeResult<Option<DeviceInfo>>;
 
@@ -446,5 +454,41 @@ mod tests {
         // stream would look like "access control is over" to a select loop).
         let mut requests = bridge.access_requests().await;
         assert!(futures::poll!(requests.next()).is_pending());
+    }
+}
+
+/// How each of the device's keys is delivered to a client that falls behind:
+/// the [`Delivery`] its meta states, the key's own or its deepest prefix's,
+/// as the device's store resolves it. Cheap to clone; a bridge asks it once
+/// per key and keeps the answer.
+#[derive(Clone)]
+pub struct Deliveries(Arc<dyn Fn(&Key) -> Delivery + Send + Sync>);
+
+impl Deliveries {
+    /// Deliveries `resolve` answers.
+    pub fn new(resolve: impl Fn(&Key) -> Delivery + Send + Sync + 'static) -> Self {
+        Self(Arc::new(resolve))
+    }
+
+    /// Every key delivered reliably.
+    pub fn reliable() -> Self {
+        Self::new(|_| Delivery::Reliable)
+    }
+
+    /// How `key` is delivered.
+    pub fn of(&self, key: &Key) -> Delivery {
+        (self.0)(key)
+    }
+}
+
+impl Default for Deliveries {
+    fn default() -> Self {
+        Self::reliable()
+    }
+}
+
+impl std::fmt::Debug for Deliveries {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Deliveries")
     }
 }
