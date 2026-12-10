@@ -1025,10 +1025,11 @@ mod tests {
     /// messages from a separate node, and verifies the HAL reports them.
     #[tokio::test]
     #[cfg_attr(
-        target_os = "macos",
-        ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-                  has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-                  ensure an active multicast-capable interface and use `--ignored`."
+        not(target_os = "linux"),
+        ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: \
+                  macOS loopback loses its multicast SPDP discovery, and on Windows a participant \
+                  fails to open on an adapter with no usable address (os error 10049). Linux CI \
+                  runs it; elsewhere, ensure a multicast-capable interface and use `--ignored`."
     )]
     // Builds a second DDS node with the DDS-only surface (spinner, `QosPolicies`);
     // the Zenoh backend's live path is exercised elsewhere.
@@ -1171,10 +1172,11 @@ mod tests {
     /// converted ROS2 message.
     #[tokio::test]
     #[cfg_attr(
-        target_os = "macos",
-        ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-                  has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-                  ensure an active multicast-capable interface and use `--ignored`."
+        not(target_os = "linux"),
+        ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: \
+                  macOS loopback loses its multicast SPDP discovery, and on Windows a participant \
+                  fails to open on an adapter with no usable address (os error 10049). Linux CI \
+                  runs it; elsewhere, ensure a multicast-capable interface and use `--ignored`."
     )]
     #[cfg(feature = "dds")]
     async fn test_hal_publish_via_write() {
@@ -1314,10 +1316,11 @@ mod tests {
     /// to a StateChange visible through `updates()`.
     #[tokio::test]
     #[cfg_attr(
-        target_os = "macos",
-        ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-                  has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-                  ensure an active multicast-capable interface and use `--ignored`."
+        not(target_os = "linux"),
+        ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: \
+                  macOS loopback loses its multicast SPDP discovery, and on Windows a participant \
+                  fails to open on an adapter with no usable address (os error 10049). Linux CI \
+                  runs it; elsewhere, ensure a multicast-capable interface and use `--ignored`."
     )]
     #[cfg(feature = "dds")]
     async fn test_hal_subscribe_string_topic() {
@@ -1431,10 +1434,11 @@ mod tests {
     /// correctly converted ROS2 message.
     #[tokio::test]
     #[cfg_attr(
-        target_os = "macos",
-        ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-                  has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-                  ensure an active multicast-capable interface and use `--ignored`."
+        not(target_os = "linux"),
+        ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: \
+                  macOS loopback loses its multicast SPDP discovery, and on Windows a participant \
+                  fails to open on an adapter with no usable address (os error 10049). Linux CI \
+                  runs it; elsewhere, ensure a multicast-capable interface and use `--ignored`."
     )]
     #[cfg(feature = "dds")]
     async fn test_hal_publish_string_via_write() {
@@ -1541,10 +1545,11 @@ mod tests {
     /// queued-write task, not the caller.
     #[tokio::test]
     #[cfg_attr(
-        target_os = "macos",
-        ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-                  has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-                  ensure an active multicast-capable interface and use `--ignored`."
+        not(target_os = "linux"),
+        ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: \
+                  macOS loopback loses its multicast SPDP discovery, and on Windows a participant \
+                  fails to open on an adapter with no usable address (os error 10049). Linux CI \
+                  runs it; elsewhere, ensure a multicast-capable interface and use `--ignored`."
     )]
     #[cfg(feature = "dds")]
     async fn test_hal_publish_string_via_try_send() {
@@ -1825,6 +1830,12 @@ mod keys_tests {
     /// the HAL does not describe. The HAL's node needs no peer for that; its
     /// topics are its own, so no other test's subscriber hears its command.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "on Windows, a rustdds 0.11 participant fails to open on an adapter with no \
+                  usable address (os error 10049). Linux CI runs it; to try it here, use \
+                  `--ignored`."
+    )]
     async fn a_device_opens_the_described_inputs() {
         let config = ROS2RobotConfig {
             domain_id: Some(rand::random_range(1..=200)),

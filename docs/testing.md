@@ -51,7 +51,7 @@ ignored.
 
 | Tests | Why | To run them |
 | --- | --- | --- |
-| The live DDS tests: `arora-hal-ros2`'s in `src/ros2_hal.rs` and `src/configs/nao.rs`, `arora-bridge-ros2`'s `tests/tests.rs`, `tests/device.rs` and `tests/refusal_log.rs` | Ignored on macOS, where DDS discovery over multicast is unreliable on loopback. They run on Linux, CI included. | `--ignored`, on a machine with an active multicast-capable interface |
+| The live DDS tests: `arora-hal-ros2`'s in `src/ros2_hal.rs` and `src/configs/nao.rs`, `arora-bridge-ros2`'s `tests/tests.rs`, `tests/device.rs` and `tests/refusal_log.rs` | Ignored outside Linux: on macOS, DDS discovery over multicast is unreliable on loopback; on Windows, a participant fails to open on an adapter with no usable address. `arora-hal-ros2`'s `keys_tests::a_device_opens_the_described_inputs` needs no peer, and is ignored on Windows only. They run on Linux, CI included. | `--ignored`, on a machine with an active multicast-capable interface |
 | `crates/arora-bridge-ros2/tests/zenoh_native.rs` | Needs Docker and an image with ROS 2 Jazzy and `rmw_zenoh`; the file's documentation shows one. | `ROS2_ZENOH_IMAGE=<image> cargo test -p arora-bridge-ros2 --no-default-features --features zenoh --test zenoh_native -- --ignored` |
 | `modules/polly/tests/polly_tests.rs` | Calls AWS Polly. | `cargo test -p polly -- --ignored`, with AWS credentials |
 | `arora`'s `module_reload_tests::measure` (macOS) | A measurement of reload cost, not a check. | `cargo test -p arora --lib module_reload_tests::measure -- --ignored --nocapture --test-threads=1` |
@@ -237,7 +237,7 @@ tests:
 - **Derived code**: what `serde`, `thiserror` and similar derives expand to
   carries no source line, so a test of a wire format shows as covering nothing.
 - **Code behind a feature or a platform**: the Zenoh backend (its own job), the
-  `#[ignore]`d live tests, and the DDS tests, which are ignored on macOS.
+  `#[ignore]`d live tests, and the DDS tests, which are ignored outside Linux.
 
 ## Adding a test
 

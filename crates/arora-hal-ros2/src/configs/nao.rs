@@ -88,10 +88,11 @@ mod tests {
     /// - No duplicate entries
     #[tokio::test]
     #[cfg_attr(
-        target_os = "macos",
-        ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-                  has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-                  ensure an active multicast-capable interface and use `--ignored`."
+        not(target_os = "linux"),
+        ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: \
+                  macOS loopback loses its multicast SPDP discovery, and on Windows a participant \
+                  fails to open on an adapter with no usable address (os error 10049). Linux CI \
+                  runs it; elsewhere, ensure a multicast-capable interface and use `--ignored`."
     )]
     async fn test_nao_publish_joint_angles_no_duplicates() {
         let domain_id: u16 = rand::rng().random_range(1..=200);

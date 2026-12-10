@@ -71,10 +71,11 @@ fn read(arora: &Arora, key: &str) -> Option<Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 #[cfg_attr(
-    all(feature = "dds", target_os = "macos"),
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-              has no unicast-peer/interface config); runs on Linux CI. To run locally, \
-              ensure an active multicast-capable interface and use `--ignored`."
+    all(feature = "dds", not(target_os = "linux")),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn a_device_s_described_inputs_are_ros_topics_that_move_it() {
     let _ = env_logger::try_init();
@@ -189,10 +190,11 @@ async fn a_device_s_described_inputs_are_ros_topics_that_move_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 #[cfg_attr(
-    all(feature = "dds", target_os = "macos"),
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-              has no unicast-peer/interface config); runs on Linux CI. To run locally, \
-              ensure an active multicast-capable interface and use `--ignored`."
+    all(feature = "dds", not(target_os = "linux")),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn a_joint_the_hal_describes_after_the_bridge_started_is_a_ros_topic_that_moves_it() {
     let _ = env_logger::try_init();
