@@ -226,16 +226,32 @@ and no joint.
 | `joints/<joint>/limits` | closed-form | `min`, `max`, `velocity`, `acceleration`, `jerk`; `null` where the model states none |
 | `joints/<joint>/physics` | closed-form | `armature`, `friction`, `damping`, `maxForce`, `stiffness`, `driveDamping`; `null` where the model states none; and `accelerationDrive` |
 
+`static/keys` is the device keys of the robot's joints: for each animatable
+a joint's value is, once, the key a device bound to the robot gets for it,
+and the key meta its input and feedback carry. The key is the animatable's
+published output when no other animatable of the robot publishes the same
+one, and its id otherwise. A file with no joints records no key.
+
+| Output | Kind | Value |
+|---|---|---|
+| `refused` | exact | whether the joints' animatables are refused, as two resolving to one key are; with `true`, no other output |
+| `keys` | exact | the animatables' ids, in the joints' order |
+| `keys/<animatable>/key` | exact | its key |
+| `keys/<animatable>/input`, `feedback` | exact | its input key (`<key>.target_position`, or `target_value` for a string or a boolean) and its feedback key (`<key>.position` or `value`) |
+| `keys/<animatable>/type`, `unit`, `description`, `editable` | exact | its meta's type (`f64`, `str`, `bool`), unit, description and whether a remote writer may set its input; `null` where none |
+| `keys/<animatable>/range` | closed-form | `[min, max]`; `null` for an open end |
+| `keys/<animatable>/default` | closed-form | its input's default |
+
 `post-hal/minimum`, `post-hal/middle` and `post-hal/maximum` are a robot's
 joints that follow others (mimic joints), for a robot that has some. Each
-HAL input a mimic joint follows is set to its minimum, the middle of its
-range or its maximum. Every joint on that input then takes the input's value
-if it leads, and `multiplier × value + offset` if it follows. An input with
-no HAL key or an open range is left out.
+input a mimic joint follows is set to its minimum, the middle of its range
+or its maximum. Every joint on that input then takes the input's value if it
+leads, and `multiplier × value + offset` if it follows. An input with an
+open range is left out.
 
 | Input | Value |
 |---|---|
-| `<HAL input>` | the input's value |
+| `<key>` | the input's value, under its key as `static/keys` records it |
 
 | Output | Kind | Value |
 |---|---|---|
