@@ -198,3 +198,18 @@ and no joint.
 | `joints/<joint>/axis` | closed-form | the axis it moves along or about |
 | `joints/<joint>/limits` | closed-form | `min`, `max`, `velocity`, `acceleration`, `jerk`; `null` where the model states none |
 | `joints/<joint>/physics` | closed-form | `armature`, `friction`, `damping`, `maxForce`, `stiffness`, `driveDamping`; `null` where the model states none; and `accelerationDrive` |
+
+`post-hal/minimum`, `post-hal/middle` and `post-hal/maximum` are a robot's
+joints that follow others (mimic joints), for a robot that has some. Each
+HAL input a mimic joint follows is set to its minimum, the middle of its
+range or its maximum. Every joint on that input then takes the input's value
+if it leads, and `multiplier × value + offset` if it follows. An input with
+no HAL key or an open range is left out.
+
+| Input | Value |
+|---|---|
+| `<HAL input>` | the input's value |
+
+| Output | Kind | Value |
+|---|---|---|
+| `joints/<joint>` | closed-form | the joint's value, by joint id |
