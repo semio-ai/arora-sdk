@@ -23,6 +23,7 @@ cd "$(git rev-parse --show-toplevel)"
 IGNORE=(
   '*.md' LICENSE NOTICE 'docs/*' 'examples/policy-modules/*' '.vscode/*' .gitignore
   .github/workflows/release.yml .github/workflows/markdown-link-check-config.json
+  .github/workflows/windows.yml .github/scripts/windows_subsuite.sh   # no Linux job runs them
 )
 # Files outside a member that it reads: "<glob> <package>".
 INPUTS=(
