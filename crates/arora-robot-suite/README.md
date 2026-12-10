@@ -178,7 +178,8 @@ Studio records cases that Arora does not run yet; a fixtures root lists them
 in `pending.json` until Arora does.
 
 `static/model` is the robot as a simulation reads it, links and joints in the
-links' tree order. A file with no joints, such as a face's, records none.
+links' tree order. A file with no joints, such as a face's, records no link
+and no joint.
 
 | Output | Kind | Value |
 |---|---|---|
