@@ -49,7 +49,11 @@ fn compare(at: &str, record: &Json, value: &Json, tolerance: f64, found: &mut Ve
             }
         }
         (Json::Array(r), Json::Array(v)) => {
-            found.push(format!("{at}: recorded {} items, got {}", r.len(), v.len()));
+            found.push(format!(
+                "{at}: recorded a length of {}, got {}",
+                r.len(),
+                v.len()
+            ));
         }
         (Json::Object(r), Json::Object(v)) => {
             for (field, r) in r {
@@ -128,7 +132,7 @@ mod tests {
                 &tolerances
             ),
             [
-                "`chain`.ids: recorded 2 items, got 1",
+                "`chain`.ids: recorded a length of 2, got 1",
                 "`chain`.kind is missing",
                 "`chain`.kinds is not in the record",
             ]
