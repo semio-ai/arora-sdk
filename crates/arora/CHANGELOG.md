@@ -4,6 +4,15 @@ All notable changes to `arora`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [18.1.0] - Unreleased
+
+### Added
+
+- A device hands each bridge how its keys are delivered to a client that
+  falls behind (`Bridge::deliveries`, `arora-bridge` 6.5): the `Delivery`
+  each key's meta states, its own or its deepest prefix's, as the store
+  resolves it, asked once per key.
+
 ## [18.0.1] - 2026-11-18
 
 ### Changed

@@ -1219,6 +1219,72 @@ mod tests {
     use async_trait::async_trait;
     use futures::channel::{mpsc, oneshot};
     use futures::stream;
+
+    /// A bridge keeping the deliveries the device hands it.
+    struct Delivering(Arc<std::sync::Mutex<Option<arora_bridge::Deliveries>>>);
+
+    #[async_trait]
+    impl Bridge for Delivering {
+        fn take_inbound(&mut self) -> InboundStream {
+            Box::pin(stream::pending())
+        }
+
+        fn try_send(&mut self, _change: &StateChange) {}
+
+        fn deliveries(&mut self, deliveries: arora_bridge::Deliveries) {
+            *self.0.lock().unwrap() = Some(deliveries);
+        }
+
+        async fn get_device_info(&self) -> BridgeResult<Option<DeviceInfo>> {
+            Ok(None)
+        }
+
+        async fn update_device_info(
+            &self,
+            info: Option<DeviceInfo>,
+        ) -> BridgeResult<Option<DeviceInfo>> {
+            Ok(info)
+        }
+    }
+
+    /// A device hands its bridges how each key is delivered, as the key's
+    /// meta states it: its own, else its deepest prefix's, else reliably;
+    /// meta stated after the build counts too.
+    #[test]
+    fn bridges_are_handed_the_keys_deliveries() {
+        use arora_types::data::{Delivery, KeyMeta};
+        let store = SimpleDataStore::new();
+        store
+            .set_prefix_meta(HashMap::from([(
+                "camera".to_string(),
+                KeyMeta::new().delivered(Delivery::Droppable { max_queued: 2 }),
+            )]))
+            .unwrap();
+        let held = Arc::new(std::sync::Mutex::new(None));
+        let _arora = Arora::builder()
+            .with_data_store(Box::new(store.clone()))
+            .with_bridge(Box::new(Delivering(held.clone())))
+            .build()
+            .expect("arora builds");
+        let deliveries = held.lock().unwrap().clone().expect("handed at build");
+        assert_eq!(
+            deliveries.of(&Key::from("camera/frame")),
+            Delivery::Droppable { max_queued: 2 }
+        );
+        assert_eq!(deliveries.of(&Key::from("dcm/stamp")), Delivery::Reliable);
+        // A key's own meta wins over its prefix's, whatever it says.
+        store
+            .set_meta(HashMap::from([(Key::from("camera/info"), KeyMeta::new())]))
+            .unwrap();
+        assert_eq!(deliveries.of(&Key::from("camera/info")), Delivery::Reliable);
+        store
+            .set_meta(HashMap::from([(
+                Key::from("pose"),
+                KeyMeta::new().delivered(Delivery::Latest),
+            )]))
+            .unwrap();
+        assert_eq!(deliveries.of(&Key::from("pose")), Delivery::Latest);
+    }
     use std::rc::Rc;
     use std::sync::Arc;
 

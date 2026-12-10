@@ -23,6 +23,11 @@ forward of the file.
   has not written, up to 64 MiB of values, and is closed beyond. Keys a
   client subscribes to newest only (`subscribe_latest`: camera frames) are
   never queued: it is sent their newest value, and every step's other keys.
+- **The publisher says what may be lost.** A key's meta states its delivery
+  (`Delivery`): `latest` keys are pushed newest only, and at most
+  `max_queued` values of a `droppable` key wait for a connection, the oldest
+  dropped beyond it. The client is told what was dropped, by key
+  (`UnixClient::dropped`).
 - **Nothing on the step's thread but a copy.** The step hands each change to
   the connections' tasks, which encode and write it.
 

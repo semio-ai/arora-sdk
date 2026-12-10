@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "arora"
-version = "18.0.1"
+version = "18.1.0"
 dependencies = [
  "anyhow",
  "arora-behavior",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "arora-bridge"
-version = "6.4.0"
+version = "6.5.0"
 dependencies = [
  "arora-behavior",
  "arora-types",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "arora-bridge-unix"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arora",
  "arora-bridge",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "arora-types"
-version = "3.10.0"
+version = "3.12.0"
 dependencies = [
  "arora-types-derive",
  "async-trait",

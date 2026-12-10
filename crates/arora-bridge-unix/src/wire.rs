@@ -52,6 +52,8 @@ const OK: u8 = 64;
 const ERR: u8 = 65;
 /// `changed`: keys the device changed, among the subscribed prefixes.
 const CHANGED: u8 = 66;
+/// `dropped`: the values the connection dropped, by key, since it opened.
+const DROPPED: u8 = 67;
 
 /// What a client sends: a request, answered by one [`Message::Answer`] under
 /// the same id.
@@ -97,6 +99,16 @@ pub enum Message {
     },
     /// Keys the device changed, among those the connection subscribed to.
     Changed(StateChange),
+    /// The values of keys their publisher states droppable that the
+    /// connection dropped since it opened, by key path, counted; sent before
+    /// the changes that lack them.
+    Dropped {
+        /// When the device sent it: nanoseconds since the Unix epoch, by the
+        /// device's wall clock.
+        unix_ns: u64,
+        /// By key path, the values dropped since the connection opened.
+        counts: Vec<(String, u64)>,
+    },
 }
 
 /// Encode a request. Fails on [`BridgeOp::ListMethods`], which
@@ -178,7 +190,29 @@ pub fn encode_message(message: &Message) -> Box<[u8]> {
             let unset: Vec<_> = change.unset.iter().map(|k| k.path.as_str()).collect();
             encode_changed(&set, &unset)
         }
+        Message::Dropped { unix_ns, counts } => encode_dropped(
+            *unix_ns,
+            &counts
+                .iter()
+                .map(|(key, count)| (key.clone(), *count))
+                .collect(),
+        ),
     }
+}
+
+/// Encode a `dropped` message: its time, then the keys' paths and their
+/// counts in the same order.
+pub(crate) fn encode_dropped(
+    unix_ns: u64,
+    counts: &std::collections::BTreeMap<String, u64>,
+) -> Box<[u8]> {
+    let mut w = BufferWriter::new();
+    w.add_array_primitive(TYPE_VALUE, 4);
+    w.add_u8(DROPPED);
+    w.add_u64(unix_ns);
+    strings(&mut w, counts.keys().map(String::as_str), counts.len());
+    serialize_to_writer(&Value::ArrayU64(counts.values().copied().collect()), &mut w);
+    w.finalize()
 }
 
 /// Encode the answer to request `id`.
@@ -370,6 +404,31 @@ pub fn decode_message(bytes: &[u8]) -> Result<Message, String> {
             }
         }
         CHANGED => Message::Changed(take_state_change(&mut items)?),
+        DROPPED => {
+            let unix_ns = match items.next() {
+                Some(Value::U64(unix_ns)) => unix_ns,
+                other => {
+                    return Err(format!(
+                        "a drop report carries a u64 time, not {}",
+                        shape(other.as_ref())
+                    ))
+                }
+            };
+            let keys = take_strings(&mut items)?;
+            let counts = match items.next() {
+                Some(Value::ArrayU64(counts)) if counts.len() == keys.len() => counts,
+                other => {
+                    return Err(format!(
+                        "a drop report carries a count per key, not {}",
+                        shape(other.as_ref())
+                    ))
+                }
+            };
+            Message::Dropped {
+                unix_ns,
+                counts: keys.into_iter().zip(counts).collect(),
+            }
+        }
         other => return Err(format!("no message is of kind {other}")),
     };
     done(items)?;
@@ -722,6 +781,14 @@ mod tests {
             },
             Message::Changed(change()),
             Message::Changed(StateChange::new()),
+            Message::Dropped {
+                unix_ns: 1_765_000_000_000_000_000,
+                counts: vec![("camera/frame".into(), 8), ("viz/overlay".into(), 1)],
+            },
+            Message::Dropped {
+                unix_ns: 0,
+                counts: vec![],
+            },
         ] {
             assert_eq!(decode_message(&encode_message(&message)).unwrap(), message);
         }

@@ -221,6 +221,31 @@ pub struct KeyMeta {
   /// a key the device never offered.
   #[serde(default)]
   pub editable: bool,
+  /// How a bridge delivers the key's changes to a client that cannot keep
+  /// up. `None` is [`Delivery::Reliable`]. Stated on a prefix, it holds for
+  /// every key under it that has no meta of its own.
+  #[serde(skip_serializing_if = "Option::is_none", default)]
+  pub delivery: Option<Delivery>,
+}
+
+/// How a bridge delivers a key's changes to a client that falls behind: the
+/// publisher's statement of what may be lost of it. A client may ask for
+/// less (newest only), never for more.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+  /// Every change, in order: queued however long the client takes, up to
+  /// the bridge's own bound on what a connection may hold.
+  #[default]
+  Reliable,
+  /// Only the newest value: a change not sent yet is replaced by the next.
+  Latest,
+  /// Queued, at most `max_queued` changes of the key per client: beyond it,
+  /// the oldest not sent yet is dropped, and counted.
+  Droppable {
+    /// The changes of the key a client may wait on.
+    max_queued: u32,
+  },
 }
 
 impl KeyMeta {
@@ -252,6 +277,12 @@ impl KeyMeta {
   /// Where it rests.
   pub fn resting_at(mut self, value: Value) -> Self {
     self.default = Some(value);
+    self
+  }
+
+  /// How a bridge delivers it to a client that falls behind.
+  pub fn delivered(mut self, delivery: Delivery) -> Self {
+    self.delivery = Some(delivery);
     self
   }
 
