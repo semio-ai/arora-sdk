@@ -1637,8 +1637,19 @@ pub mod rt {
         }
     }
 
-    /// A child's error as its parent hands it on.
-    #[inline]
+    /// A status as a tick records it, the error parked elsewhere.
+    #[inline(always)]
+    pub fn code_of(status: Result<Status, ()>) -> u8 {
+        match status {
+            Ok(Status::Success) => 1,
+            Ok(Status::Running) => 3,
+            Ok(Status::Failure) | Err(()) => 2,
+        }
+    }
+
+    /// A child's error as its parent hands it on. Handing it on again
+    /// changes nothing: a call error stays as it is.
+    #[cold]
     pub fn wrap(error: Error) -> Error {
         Error::CallError(error.into())
     }
@@ -1778,6 +1789,425 @@ pub mod rt {
     /// Values the generator wrote down as YAML.
     pub fn values(yaml: &str) -> Vec<Option<Value>> {
         yaml_serde::from_str(yaml).expect("the generated values read back")
+    }
+
+    /// A cell of a generated tree: a tree-local cell by its place, or a store
+    /// key by its place among the keys the tree resolves.
+    #[derive(Clone, Copy, Debug)]
+    pub enum C {
+        L(u32),
+        S(u32),
+    }
+
+    /// A generated tree's cells.
+    pub struct Cells {
+        pub l: Vec<Option<Value>>,
+        pub s: Vec<Rc<dyn Slot>>,
+        /// The constants the tree reads.
+        pub k: Vec<Option<Value>>,
+    }
+
+    impl Cells {
+        #[inline]
+        pub fn get(&self, cell: C) -> Option<Value> {
+            match cell {
+                C::L(at) => self.l[at as usize].clone(),
+                C::S(at) => self.s[at as usize].get(),
+            }
+        }
+
+        #[inline]
+        pub fn set_opt(&mut self, cell: C, value: Option<Value>) {
+            match cell {
+                C::L(at) => self.l[at as usize] = value,
+                C::S(at) => {
+                    let _ = self.s[at as usize].set(value);
+                }
+            }
+        }
+
+        #[inline]
+        pub fn write_back(&mut self, cell: C, value: Value, optional: bool) {
+            match cell {
+                C::L(at) => write_back_local(&mut self.l[at as usize], value, optional),
+                C::S(at) => write_back_slot(&*self.s[at as usize], value, optional),
+            }
+        }
+
+        fn holds(&self, cell: Option<C>, cached: &Value, optional: bool) -> bool {
+            match cell {
+                Some(C::L(at)) => holds(self.l[at as usize].as_ref(), cached, optional),
+                Some(C::S(at)) => holds(self.s[at as usize].get().as_ref(), cached, optional),
+                None => holds(None, cached, optional),
+            }
+        }
+    }
+
+    /// An expression computed at each read, as the interpreter computes it.
+    pub enum E {
+        /// A constant, by its place.
+        K(u32),
+        C(C),
+        Select(&'static E, &'static str),
+    }
+
+    impl E {
+        pub fn value(&self, cells: &Cells) -> Result<Value, Error> {
+            match self {
+                E::K(at) => Ok(cells.k[*at as usize].clone().unwrap_or(Value::Unit)),
+                E::C(cell) => Ok(cells.get(*cell).unwrap_or(Value::Unit)),
+                E::Select(source, path) => select(path, &source.value(cells)?),
+            }
+        }
+    }
+
+    /// Where an argument's value comes from.
+    pub enum Src {
+        /// No cell: absent.
+        None,
+        C(C),
+        /// A selection, computed: an absent value if `()`.
+        E(E),
+    }
+
+    pub struct Arg {
+        pub parameter: Uuid,
+        pub optional: bool,
+        pub source: Src,
+    }
+
+    impl Arg {
+        fn value(&self, cells: &Cells) -> Result<Value, Error> {
+            let value = match &self.source {
+                Src::None => None,
+                Src::C(cell) => cells.get(*cell),
+                Src::E(expression) => {
+                    Some(expression.value(cells)?).filter(|value| *value != Value::Unit)
+                }
+            };
+            Ok(argument_value(value, self.optional))
+        }
+    }
+
+    /// An output port of a detached node.
+    pub struct Out {
+        pub port: Uuid,
+        pub cell: C,
+        pub publish: Option<C>,
+        pub optional: bool,
+    }
+
+    /// A function a generated tree computes in place: the answer to a
+    /// node's argument values, or `None` when its call must answer them.
+    pub type InlineFn = fn(&[Option<&Value>]) -> Option<Value>;
+
+    /// A detached node, as its generated tree describes it.
+    pub struct Detached {
+        pub id: Uuid,
+        pub function: Uuid,
+        pub module: Option<Uuid>,
+        pub arguments: &'static [Arg],
+        pub outputs: &'static [Out],
+        pub reads: &'static [u32],
+        pub cells_only: bool,
+        pub rewrites: bool,
+        /// Whether it is a sink, whose cache keeps what it publishes.
+        pub sink: bool,
+        /// Its function computed in place, for a node whose arguments all
+        /// read cells, none optional, and that outputs its return alone.
+        pub inline: Option<InlineFn>,
+    }
+
+    /// A module leaf, as its generated tree describes it.
+    pub struct Leaf {
+        /// The node, by its place in the tree.
+        pub node: u32,
+        /// The detached nodes it brings up to date before it ticks.
+        pub pulls: &'static [u32],
+        pub module: Uuid,
+        pub function: Uuid,
+        pub arguments: &'static [Arg],
+        pub written: &'static [(Uuid, C, bool)],
+        pub ret: Option<(C, bool)>,
+        pub activated: Option<Uuid>,
+        /// Its function computed in place, for a leaf whose return is
+        /// bound, whose arguments all read cells, none optional, and that
+        /// is not told its activation.
+        pub inline: Option<InlineFn>,
+    }
+
+    /// `inline` of the values of `arguments`, all of them cells: a
+    /// tree-local cell's lent, a store key's copied out, an absent one `()`.
+    #[inline]
+    fn compute(cells: &Cells, arguments: &[Arg], inline: InlineFn) -> Option<Value> {
+        const NONE: Option<Value> = None;
+        let mut owned = [NONE; 9];
+        for (argument, owned) in arguments.iter().zip(owned.iter_mut()) {
+            if let Src::C(C::S(at)) = argument.source {
+                *owned = cells.s[at as usize].get();
+            }
+        }
+        let mut lent: [Option<&Value>; 9] = [None; 9];
+        for ((argument, owned), lent) in arguments.iter().zip(&owned).zip(lent.iter_mut()) {
+            let value = match argument.source {
+                Src::C(C::L(at)) => cells.l[at as usize].as_ref(),
+                _ => owned.as_ref(),
+            };
+            *lent = Some(value.unwrap_or(&UNIT));
+        }
+        inline(&lent[..arguments.len()])
+    }
+
+    /// The node halting resets, its state cell, and the constant it resets
+    /// to.
+    pub struct Reset {
+        pub node: u32,
+        pub cell: C,
+        pub seed: u32,
+    }
+
+    /// Evaluate the detached node `node` as the interpreter does: computed
+    /// in place when its function answers its values, called when its
+    /// arguments changed otherwise.
+    pub fn evaluate(
+        cells: &mut Cells,
+        cache: &mut Cache,
+        node: &Detached,
+        caller: &mut dyn CallBridge,
+    ) -> Result<(), Error> {
+        if let Some(inline) = node.inline {
+            if let Some(answer) = compute(cells, node.arguments, inline) {
+                // The cache keeps no arguments: a later call compares with
+                // none.
+                cache.arguments = None;
+                if node.sink {
+                    cache.outputs.clear();
+                    cache
+                        .outputs
+                        .push((crate::schema::_RET_PARAM_ID, answer.clone()));
+                }
+                let output = &node.outputs[0];
+                cells.write_back(output.cell, answer, output.optional);
+                return Ok(());
+            }
+        }
+        call_detached(cells, cache, node, caller)
+    }
+
+    /// The general evaluation: the node's function called when its
+    /// arguments changed.
+    #[inline(never)]
+    fn call_detached(
+        cells: &mut Cells,
+        cache: &mut Cache,
+        node: &Detached,
+        caller: &mut dyn CallBridge,
+    ) -> Result<(), Error> {
+        for output in node.outputs {
+            if let (true, Some(key)) = (output.port != crate::schema::_RET_PARAM_ID, output.publish)
+            {
+                let value = cells.get(key);
+                cells.set_opt(output.cell, value);
+            }
+        }
+        let mut known_changed = false;
+        if node.cells_only {
+            let unchanged = match &cache.arguments {
+                Some(cached) => {
+                    let unchanged = cached.len() == node.arguments.len()
+                        && node.arguments.iter().zip(cached).all(|(argument, cached)| {
+                            let cell = match argument.source {
+                                Src::C(cell) => Some(cell),
+                                _ => None,
+                            };
+                            cells.holds(cell, cached, argument.optional)
+                        });
+                    known_changed = !unchanged;
+                    unchanged
+                }
+                None => false,
+            };
+            if unchanged {
+                if node.rewrites {
+                    rewrite(cells, cache, node);
+                }
+                return Ok(());
+            }
+        }
+        let mut values = Vec::with_capacity(node.arguments.len());
+        for argument in node.arguments {
+            values.push(argument.value(cells)?);
+        }
+        let changed = known_changed || cache.arguments.as_ref() != Some(&values);
+        if !changed {
+            if node.rewrites {
+                rewrite(cells, cache, node);
+            }
+            return Ok(());
+        }
+        let module = node
+            .module
+            .ok_or_else(|| function_not_found(node.function))?;
+        let args: Vec<(Uuid, &Value)> = node
+            .arguments
+            .iter()
+            .zip(&values)
+            .map(|(argument, value)| (argument.parameter, value))
+            .collect();
+        let result = caller
+            .arora_call_borrowed(Some(module), node.function, &args)
+            .map_err(call_error)?;
+        drop(args);
+        let mut results: Vec<(Uuid, Value)> =
+            Vec::with_capacity(node.outputs.len().max(1 + result.mutated.len()));
+        if node.outputs.len() > 1 {
+            for (argument, value) in node.arguments.iter().zip(&values) {
+                if node
+                    .outputs
+                    .iter()
+                    .any(|output| output.port == argument.parameter)
+                {
+                    results.push((argument.parameter, value.clone()));
+                }
+            }
+        }
+        results.push((crate::schema::_RET_PARAM_ID, result.ret));
+        for mutated in result.mutated {
+            match results.iter_mut().find(|(port, _)| *port == mutated.id) {
+                Some((_, value)) => *value = *mutated.value,
+                None => results.push((mutated.id, *mutated.value)),
+            }
+        }
+        for output in node.outputs {
+            if let Some((_, value)) = results.iter().find(|(port, _)| *port == output.port) {
+                cells.write_back(output.cell, value.clone(), output.optional);
+            }
+        }
+        cache.arguments = Some(values);
+        cache.outputs = results;
+        Ok(())
+    }
+
+    fn rewrite(cells: &mut Cells, cache: &Cache, node: &Detached) {
+        for output in node.outputs {
+            if let Some((_, value)) = cache.outputs.iter().find(|(port, _)| *port == output.port) {
+                cells.write_back(output.cell, value.clone(), output.optional);
+            }
+        }
+    }
+
+    /// Publish a sink's cached outputs to their store keys.
+    pub fn publish(cells: &mut Cells, cache: &Cache, node: &Detached) {
+        if cache.failed.is_some() {
+            return;
+        }
+        for output in node.outputs {
+            let Some(key) = output.publish else {
+                continue;
+            };
+            if let Some((_, value)) = cache.outputs.iter().find(|(port, _)| *port == output.port) {
+                cells.write_back(key, value.clone(), output.optional);
+            }
+        }
+    }
+
+    /// Tick a module leaf as the interpreter does: computed in place when
+    /// its function answers its values, called otherwise, its arguments in
+    /// order, then what it mutated and its return written back.
+    #[inline(never)]
+    pub fn call_leaf(
+        cells: &mut Cells,
+        leaf: &Leaf,
+        first: bool,
+        caller: &mut dyn CallBridge,
+    ) -> Result<Status, Error> {
+        if let (Some(inline), Some((ret, optional))) = (leaf.inline, leaf.ret) {
+            if let Some(answer) = compute(cells, leaf.arguments, inline) {
+                cells.write_back(ret, answer, optional);
+                return Ok(Status::Success);
+            }
+        }
+        call_module(cells, leaf, first, caller)
+    }
+
+    #[inline(never)]
+    fn call_module(
+        cells: &mut Cells,
+        leaf: &Leaf,
+        first: bool,
+        caller: &mut dyn CallBridge,
+    ) -> Result<Status, Error> {
+        let mut args: Vec<(Uuid, Value)> = Vec::with_capacity(leaf.arguments.len() + 1);
+        for argument in leaf.arguments {
+            args.push((argument.parameter, argument.value(cells)?));
+        }
+        if let Some(parameter) = leaf.activated {
+            args.push((parameter, Value::Boolean(first)));
+        }
+        let result = caller
+            .arora_call_values(Some(leaf.module), leaf.function, args)
+            .map_err(call_error)?;
+        for mutated in result.mutated {
+            if leaf.arguments.iter().any(|argument| {
+                argument.parameter == mutated.id && matches!(argument.source, Src::E(_))
+            }) {
+                continue;
+            }
+            let (cell, optional) = leaf
+                .written
+                .iter()
+                .find(|(id, _, _)| *id == mutated.id)
+                .map(|(_, cell, optional)| (*cell, *optional))
+                .ok_or_else(|| unknown_mutation(mutated.id))?;
+            cells.write_back(cell, *mutated.value, optional);
+        }
+        Ok(match leaf.ret {
+            Some((cell, optional)) => {
+                cells.write_back(cell, result.ret, optional);
+                Status::Success
+            }
+            None => Status::try_from(result.ret).unwrap_or(Status::Success),
+        })
+    }
+
+    /// The nodes active after a tick, and the reset of the halted ones, in
+    /// id order: what ends a generated tree's tick.
+    pub fn end_tick(
+        cells: &mut Cells,
+        active: &mut [bool],
+        ticked: &mut [u8],
+        parents: &[u32],
+        resets: &[Reset],
+    ) {
+        let mut now = vec![false; active.len()];
+        for at in 0..active.len() {
+            now[at] = ticked[at] == 3 && (at == 0 || now[parents[at] as usize]);
+        }
+        for reset in resets {
+            let at = reset.node as usize;
+            if (active[at] || ticked[at] == 3) && !now[at] {
+                let seed = cells.k[reset.seed as usize].clone();
+                cells.set_opt(reset.cell, seed);
+            }
+        }
+        active.copy_from_slice(&now);
+        ticked.iter_mut().for_each(|status| *status = 0);
+    }
+
+    pub fn needs_one_child(what: &str, node: Uuid) -> Error {
+        inconsistent(format!("{what} {node} needs exactly one child"))
+    }
+
+    pub fn timeout_seconds(node: Uuid, limit: &Value) -> Error {
+        inconsistent(format!("timeout {node}: seconds {limit:?}"))
+    }
+
+    pub fn timeout_clock(node: Uuid, now: &Value) -> Error {
+        inconsistent(format!("timeout {node}: the clock t reads {now:?}"))
+    }
+
+    pub fn no_outputs(node: Uuid) -> Error {
+        inconsistent(format!("Unpack node {node} has no bound outputs"))
     }
 
     /// A detached node's cache, as the interpreter keeps it.

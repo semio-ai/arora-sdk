@@ -26,8 +26,9 @@ format continues there, in `vizij-graph-core` 4.
   tree's calls of a scalar node with those parameters, resolved once;
   `ScalarPlan::eval` answers their values as the call does, to the bit, or
   says it does not: what a compiled tree computes in place. A plan is
-  `Copy`, and `ScalarPlan::rust` writes it as a constant expression for
-  code generated ahead of time.
+  `Copy`, and `ScalarPlan::rust` writes the path of `eval_const`
+  specialized to it, for code generated ahead of time: one function per
+  plan shape, its plan a constant.
 
 ### Changed
 
