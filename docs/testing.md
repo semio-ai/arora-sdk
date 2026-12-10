@@ -47,6 +47,30 @@ guests' own unit tests, which the default run does not reach (the integration
 tests build those guests only as artifacts), and `polly`'s, which stay
 ignored.
 
+### On Windows
+
+Production runs on Unix and CI on Linux, so a bare `cargo test` is not
+expected to build on Windows. Development there runs the Windows subsuite:
+the tests, Clippy and the formatting check of the default members that build
+on Windows.
+
+```bash
+.github/scripts/windows_subsuite.sh                 # every step, as `cargo test` builds
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+  .github/scripts/windows_subsuite.sh --release     # as CI builds
+.github/scripts/windows_subsuite.sh --list          # its packages
+```
+
+It leaves out the members that need Unix, listed in the script with their
+reasons: `arora-registry-remote`, `arora-module-cli` and `arora-cli` link
+`semio-client`, whose login prompt hides input with `termios`, and the
+integration tests' build runs `arora-cli`. Within the subsuite, a test that
+needs Unix is ignored on Windows by a gate naming why: the live DDS tests
+(below), and `arora-module`'s compile-fail cases under
+`tests/compile-fail/unix/`, whose expected errors quote the operating
+system. Any other failure in the subsuite is a defect, not a platform
+difference.
+
 ### Tests that do not run by default
 
 | Tests | Why | To run them |
