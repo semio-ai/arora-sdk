@@ -1683,6 +1683,23 @@ pub fn scalar_plan(function: Uuid, parameters: &[Uuid]) -> Option<ScalarPlan> {
 
 pub use fast::ScalarPlan;
 
+/// A [`ScalarPlan`] of the shape the parameters pack, answering `values`:
+/// what code generated ahead of time calls for a plan
+/// ([`ScalarPlan::rust`]). One function per shape, its plan a constant.
+#[doc(hidden)]
+#[inline(never)]
+pub fn eval_const<
+    const KIND: u8,
+    const PORTS: u128,
+    const ORDER: u64,
+    const ARGUMENTS: u8,
+    const OPERANDS: u8,
+>(
+    values: &[Option<&Value>],
+) -> Option<Value> {
+    const { ScalarPlan::from_packed(KIND, PORTS, ORDER, ARGUMENTS, OPERANDS) }.eval(values)
+}
+
 /// The scalar nodes of a behaviour tree's expressions (nao-rl perf 2026-12-09: a tree's expression is a call per
 /// node, and the call site's layouts cost ten times its arithmetic). Each answer is the general evaluation's for the
 /// same arguments, to the bit: the same `f32` operations in the same order, on the same conversions
@@ -1826,41 +1843,6 @@ mod fast {
         })
     }
 
-    /// A port as a plan's code holds it: an operand's index above
-    /// [`OPERAND`], a named port its slot.
-    const OPERAND: u16 = 0x100;
-    const OTHER: u16 = 0xff;
-
-    const fn port_code(port: Port) -> u16 {
-        match port {
-            Port::Operand(i) => OPERAND + i as u16,
-            Port::Lhs => 0,
-            Port::Rhs => 1,
-            Port::In => 2,
-            Port::Cond => 3,
-            Port::Then => 4,
-            Port::Else => 5,
-            Port::V => 6,
-            Port::Index => 7,
-            Port::Other => OTHER,
-        }
-    }
-
-    const fn port_of(code: u16) -> Port {
-        match code {
-            0 => Port::Lhs,
-            1 => Port::Rhs,
-            2 => Port::In,
-            3 => Port::Cond,
-            4 => Port::Then,
-            5 => Port::Else,
-            6 => Port::V,
-            7 => Port::Index,
-            code if code >= OPERAND => Port::Operand((code - OPERAND) as usize),
-            _ => Port::Other,
-        }
-    }
-
     /// A call of a scalar node with given parameters, resolved once: what
     /// [`scalar`] finds of each argument (its port) before reading the
     /// values. [`ScalarPlan::eval`] answers as [`scalar`] does on the same
@@ -1924,48 +1906,75 @@ mod fast {
             Some(plan)
         }
 
-        /// The plan as a constant expression, for code generated ahead of
-        /// time: [`from_raw`](Self::from_raw) of its parts.
-        pub fn rust(&self) -> String {
-            let ports: Vec<String> = self
-                .ports
-                .iter()
-                .map(|port| port_code(*port).to_string())
-                .collect();
-            let order: Vec<String> = self.order.iter().map(|k| k.to_string()).collect();
-            format!(
-                "::arora_dataflow_nodes::functions::ScalarPlan::from_raw({}, [{}], {}, [{}], {})",
-                self.kind as u8,
-                ports.join(", "),
-                self.arguments,
-                order.join(", "),
-                self.operands
-            )
+        /// The plan's parts packed in integers: its kind, its ports (a
+        /// byte each: a named port's slot, an operand's index above 0x80),
+        /// its operands' order (a byte each), its numbers of arguments and of
+        /// operands.
+        pub(super) fn packed(&self) -> (u8, u128, u64, u8, u8) {
+            let mut ports = 0u128;
+            for (k, port) in self.ports.iter().enumerate() {
+                let code: u8 = match *port {
+                    Port::Operand(i) => 0x80 + i as u8,
+                    Port::Other => 0xff,
+                    named => slot(named) as u8,
+                };
+                ports |= u128::from(code) << (8 * k);
+            }
+            let mut order = 0u64;
+            for (k, at) in self.order.iter().enumerate() {
+                order |= u64::from(*at) << (8 * k);
+            }
+            (self.kind as u8, ports, order, self.arguments, self.operands)
         }
 
-        /// The plan [`rust`](Self::rust) wrote. Not for hand-written code:
-        /// its parts are this version's encoding.
-        #[doc(hidden)]
-        pub const fn from_raw(
+        /// The plan [`packed`](Self::packed) gave.
+        pub(super) const fn from_packed(
             kind: u8,
-            ports: [u16; 9],
+            ports: u128,
+            order: u64,
             arguments: u8,
-            order: [u8; 8],
             operands: u8,
         ) -> ScalarPlan {
             let mut decoded = [Port::Other; 9];
-            let mut i = 0;
-            while i < 9 {
-                decoded[i] = port_of(ports[i]);
-                i += 1;
+            let mut unpacked = [0u8; 8];
+            let mut k = 0;
+            while k < 9 {
+                let code = (ports >> (8 * k)) as u8;
+                decoded[k] = match code {
+                    0 => Port::Lhs,
+                    1 => Port::Rhs,
+                    2 => Port::In,
+                    3 => Port::Cond,
+                    4 => Port::Then,
+                    5 => Port::Else,
+                    6 => Port::V,
+                    7 => Port::Index,
+                    0x80..=0xfe => Port::Operand((code - 0x80) as usize),
+                    _ => Port::Other,
+                };
+                if k < 8 {
+                    unpacked[k] = (order >> (8 * k)) as u8;
+                }
+                k += 1;
             }
             ScalarPlan {
                 kind: SCALAR_KINDS[kind as usize],
                 ports: decoded,
                 arguments,
-                order,
+                order: unpacked,
                 operands,
             }
+        }
+
+        /// The plan as code generated ahead of time calls it: a path to
+        /// [`eval_const`](super::eval_const) specialized to this plan, which
+        /// takes the values and answers as [`eval`](Self::eval). Every call
+        /// of one shape shares one specialized function.
+        pub fn rust(&self) -> String {
+            let (kind, ports, order, arguments, operands) = self.packed();
+            format!(
+                "::arora_dataflow_nodes::functions::eval_const::<{kind}, 0x{ports:x}, 0x{order:x}, {arguments}, {operands}>"
+            )
         }
 
         /// The answer to `values`, by argument in the plan's order (`None`:
@@ -2408,28 +2417,13 @@ mod tests {
             (Kind::If, &["cond", "then", "else"]),
             (Kind::VectorIndex, &["v", "index"]),
         ];
-        // `ScalarPlan::from_raw(k, [p; 9], n, [o; 8], m)`, read back.
-        fn rebuild(rust: &str) -> ScalarPlan {
-            let numbers: Vec<u16> = rust
-                ["::arora_dataflow_nodes::functions::ScalarPlan::from_raw(".len()..]
-                .split(|c: char| !c.is_ascii_digit())
-                .filter(|part| !part.is_empty())
-                .map(|part| part.parse().expect("a number"))
-                .collect();
-            assert_eq!(numbers.len(), 1 + 9 + 1 + 8 + 1, "{rust}");
-            let mut ports = [0u16; 9];
-            ports.copy_from_slice(&numbers[1..10]);
-            let mut order = [0u8; 8];
-            for (o, n) in order.iter_mut().zip(&numbers[11..19]) {
-                *o = *n as u8;
-            }
-            ScalarPlan::from_raw(
-                numbers[0] as u8,
-                ports,
-                numbers[10] as u8,
-                order,
-                numbers[19] as u8,
-            )
+        // A plan as generated code holds it: its packed parts, read back.
+        fn rebuild(plan: &ScalarPlan) -> ScalarPlan {
+            let (kind, ports, order, arguments, operands) = plan.packed();
+            assert!(plan.rust().contains(&format!(
+                "<{kind}, 0x{ports:x}, 0x{order:x}, {arguments}, {operands}>"
+            )));
+            ScalarPlan::from_packed(kind, ports, order, arguments, operands)
         }
         let mut nodes = DataflowNodes::new();
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -2463,7 +2457,7 @@ mod tests {
                     let lent: Vec<Option<&Value>> = args.iter().map(|(_, v)| Some(v)).collect();
                     // The plan as generated code holds it, rebuilt from
                     // the constant expression it writes, answers alike.
-                    let rebuilt = rebuild(&plan.rust());
+                    let rebuilt = rebuild(&plan);
                     assert_eq!(
                         text(&Ok(CallResult {
                             ret: rebuilt.eval(&lent).unwrap_or(Value::Unit),

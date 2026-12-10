@@ -1,10 +1,13 @@
-//! A behavior tree generated as Rust, ahead of time, from its text: what a
-//! [`CompiledTree`](super::CompiledTree) holds as data, written as code. Each
-//! node is a function of its own, its children, arguments, detached reads and
-//! write-backs spelled out in it; the tree's tree-local cells are side by side
-//! in one array and its store keys resolved once, by name, when it starts. A
-//! tick of the generated tree does what a tick of the interpreter does, to the
-//! same store writes in the same order.
+//! A behavior tree generated as Rust, ahead of time, from its text: its hot
+//! path as code, the rest as tables. Each attached node is a function of its
+//! own, its control flow, its children and the scalar computations it reads
+//! spelled out in it; what is bulky and seldom taken (a module leaf's call, a
+//! detached node's general evaluation, a sink's publication, the halt resets)
+//! is one shared function of [`rt`](super::rt) reading the node's entry in a
+//! `static` table. The tree's tree-local cells are side by side in one array
+//! and its store keys resolved once, by name, when it starts. A tick of the
+//! generated tree does what a tick of the interpreter does, to the same store
+//! writes in the same order.
 //!
 //! A device crate generates its behavior from its `build.rs`, against the
 //! function index of the modules it is built with, and includes the code with
@@ -40,9 +43,9 @@ use crate::schema::_RET_PARAM_ID;
 use crate::variable::VariableCell;
 
 /// What a generated tree computes in place rather than calls: for a function
-/// and the parameters a node passes, in order, a constant expression of a
-/// value with a method `eval(&self, &[Option<&Value>]) -> Option<Value>`
-/// answering as the call does, to the bit, or saying it does not.
+/// and the parameters a node passes, in order, the path of a function
+/// `fn(&[Option<&Value>]) -> Option<Value>` answering as the call does, to
+/// the bit, or saying it does not.
 pub type CodeInlining = Rc<dyn Fn(Uuid, &[Uuid]) -> Option<String>>;
 
 /// How a tree is generated.
@@ -88,6 +91,17 @@ pub fn generate(
         slots: Vec::new(),
         slot_of: HashMap::new(),
         constants: Vec::new(),
+        leaves: Vec::new(),
+        leaf_of: compiled
+            .ops
+            .iter()
+            .scan(0, |next, op| {
+                Some(matches!(op, Op::Leaf(_)).then(|| {
+                    *next += 1;
+                    *next - 1
+                }))
+            })
+            .collect(),
         code: String::new(),
     };
     writer.write(&graph_yaml)?;
@@ -117,6 +131,10 @@ struct Writer<'a> {
     slot_of: HashMap<String, usize>,
     /// The constants the code reads, by place.
     constants: Vec<Option<Value>>,
+    /// The module leaves' table entries.
+    leaves: Vec<String>,
+    /// Each attached node's place among the leaves, if it is one.
+    leaf_of: Vec<Option<usize>>,
     code: String,
 }
 
@@ -147,6 +165,12 @@ fn raw(text: &str) -> String {
     format!("r{hashes}\"{text}\"{hashes}")
 }
 
+fn yaml<T: serde::Serialize>(what: &str, value: &T) -> Result<String, BehaviorTreeError> {
+    yaml_serde::to_string(value).map_err(|e| BehaviorTreeError::InternalError {
+        message: format!("the {what} do not write as YAML: {e}"),
+    })
+}
+
 impl Writer<'_> {
     fn slot(&mut self, cell: &Rc<dyn Slot>) -> Result<usize, BehaviorTreeError> {
         let name = self
@@ -165,11 +189,30 @@ impl Writer<'_> {
         self.constants.len() - 1
     }
 
+    /// The cell as a table holds it, `rt::C`.
+    fn c(&mut self, cell: &CellRef) -> Result<String, BehaviorTreeError> {
+        Ok(match cell {
+            CellRef::Local(at) => format!("rt::C::L({at})"),
+            CellRef::Stored(slot) => format!("rt::C::S({})", self.slot(slot)?),
+        })
+    }
+
+    /// An expression as a table holds it, `rt::E`.
+    fn e(&mut self, expr: &Expr) -> Result<String, BehaviorTreeError> {
+        Ok(match expr {
+            Expr::Const(value) => format!("rt::E::K({})", self.constant(value)),
+            Expr::Cell(cell) => format!("rt::E::C({})", self.c(cell)?),
+            Expr::Select(source, path) => {
+                format!("rt::E::Select(&{}, {})", self.e(source)?, raw(&path.path))
+            }
+        })
+    }
+
     /// The cell's value, `Option<Value>`, cloned.
     fn get(&mut self, cell: &CellRef) -> Result<String, BehaviorTreeError> {
         Ok(match cell {
-            CellRef::Local(at) => format!("self.l[{at}].clone()"),
-            CellRef::Stored(slot) => format!("self.s[{}].get()", self.slot(slot)?),
+            CellRef::Local(at) => format!("self.c.l[{at}].clone()"),
+            CellRef::Stored(slot) => format!("self.c.s[{}].get()", self.slot(slot)?),
         })
     }
 
@@ -179,51 +222,23 @@ impl Writer<'_> {
 
     /// Set the cell to `Some(value)`.
     fn set(&mut self, cell: &CellRef, value: &str) -> Result<String, BehaviorTreeError> {
-        self.set_opt(cell, &format!("Some({value})"))
-    }
-
-    fn set_opt(&mut self, cell: &CellRef, value: &str) -> Result<String, BehaviorTreeError> {
         Ok(match cell {
-            CellRef::Local(at) => format!("self.l[{at}] = {value};"),
-            CellRef::Stored(slot) => format!("let _ = self.s[{}].set({value});", self.slot(slot)?),
-        })
-    }
-
-    fn write_back(
-        &mut self,
-        cell: &CellRef,
-        value: &str,
-        optional: bool,
-    ) -> Result<String, BehaviorTreeError> {
-        Ok(match cell {
-            CellRef::Local(at) => {
-                format!("rt::write_back_local(&mut self.l[{at}], {value}, {optional});")
-            }
-            CellRef::Stored(slot) => format!(
-                "rt::write_back_slot(&*self.s[{}], {value}, {optional});",
-                self.slot(slot)?
-            ),
-        })
-    }
-
-    /// An expression's value, `Value`, in a function returning a result.
-    fn expr(&mut self, expr: &Expr) -> Result<String, BehaviorTreeError> {
-        Ok(match expr {
-            Expr::Const(value) => {
-                let at = self.constant(value);
-                format!("self.k[{at}].clone().unwrap_or(rt::Value::Unit)")
-            }
-            Expr::Cell(cell) => self.get_or_unit(cell)?,
-            Expr::Select(source, path) => {
-                format!("rt::select({}, &{})?", raw(&path.path), self.expr(source)?)
+            CellRef::Local(at) => format!("self.c.l[{at}] = Some({value});"),
+            CellRef::Stored(slot) => {
+                format!("let _ = self.c.s[{}].set(Some({value}));", self.slot(slot)?)
             }
         })
     }
 
+    /// A native's argument's value, `Value`, in a function returning a
+    /// result.
     fn arg(&mut self, arg: &Arg) -> Result<String, BehaviorTreeError> {
         match arg {
             Arg::Cell(cell) => self.get_or_unit(cell),
-            Arg::Computed(expr) => self.expr(expr),
+            Arg::Computed(expr) => Ok(format!(
+                "{}.value(&self.c).map_err(|e| self.park(e))?",
+                self.e(expr)?
+            )),
         }
     }
 
@@ -238,39 +253,68 @@ impl Writer<'_> {
         let count = compiled.ops.len();
         let detached = compiled.detached.nodes.len();
 
-        // The nodes.
+        // The attached nodes' code.
         for at in 0..count {
             self.node(at)?;
         }
-        // The end of a tick: the nodes active from now on, and the reset of
-        // the ones halted, in id order.
-        self.line("    fn end_tick(&mut self) {");
-        self.line(&format!("        let mut active = [false; {count}];"));
-        self.line(&format!("        for at in 0..{count} {{"));
-        self.line("            active[at] = self.t[at] == 3 && (at == 0 || active[PARENTS[at] as usize]);");
-        self.line("        }");
+        let nodes = std::mem::take(&mut self.code);
+
+        // The tables.
+        let mut tables = String::new();
+        let mut entries = Vec::with_capacity(detached);
+        for at in 0..detached {
+            entries.push(self.detached_entry(at)?);
+        }
+        let _ = writeln!(tables, "static DETACHED: [rt::Detached; {detached}] = [");
+        for entry in entries {
+            let _ = writeln!(tables, "    {entry},");
+        }
+        let _ = writeln!(tables, "];");
+        let leaves = std::mem::take(&mut self.leaves);
+        let _ = writeln!(tables, "static LEAVES: [rt::Leaf; {}] = [", leaves.len());
+        for entry in &leaves {
+            let _ = writeln!(tables, "    {entry},");
+        }
+        let _ = writeln!(tables, "];");
+        let mut resets = Vec::new();
         for reset in &compiled.resets {
-            let at = reset.node;
             let seed = self.constant(&reset.seed);
-            let set = self.set(
-                &reset.cell,
-                &format!("self.k[{seed}].clone().unwrap_or(rt::Value::Unit)"),
-            )?;
-            self.line(&format!(
-                "        if (self.a[{at}] || self.t[{at}] == 3) && !active[{at}] {{ {set} }}"
+            let cell = self.c(&reset.cell)?;
+            resets.push(format!(
+                "rt::Reset {{ node: {}, cell: {cell}, seed: {seed} }}",
+                reset.node
             ));
         }
-        self.line("        self.a = active;");
-        self.line(&format!("        self.t = [0; {count}];"));
-        self.line("    }");
-        // The detached nodes.
-        for at in 0..detached {
-            self.up(at)?;
-            self.evaluate(at)?;
-        }
-        self.sinks()?;
-
-        let nodes = std::mem::take(&mut self.code);
+        let _ = writeln!(
+            tables,
+            "static RESETS: [rt::Reset; {}] = [{}];",
+            resets.len(),
+            resets.join(", ")
+        );
+        let sinks: Vec<String> = compiled
+            .detached
+            .sinks
+            .iter()
+            .map(|at| at.to_string())
+            .collect();
+        let observed: Vec<String> = compiled
+            .detached
+            .observed
+            .iter()
+            .map(|at| at.to_string())
+            .collect();
+        let _ = writeln!(
+            tables,
+            "static SINKS: [u32; {}] = [{}];",
+            sinks.len(),
+            sinks.join(", ")
+        );
+        let _ = writeln!(
+            tables,
+            "static OBSERVED: [u32; {}] = [{}];",
+            observed.len(),
+            observed.join(", ")
+        );
         let parents: Vec<String> = compiled
             .parents
             .iter()
@@ -282,57 +326,55 @@ impl Writer<'_> {
                 }
             })
             .collect();
-        let locals = yaml_serde::to_string(&compiled.cells.locals).map_err(|e| {
-            BehaviorTreeError::InternalError {
-                message: format!("the cells do not write as YAML: {e}"),
-            }
-        })?;
-        let constants = yaml_serde::to_string(&self.constants).map_err(|e| {
-            BehaviorTreeError::InternalError {
-                message: format!("the constants do not write as YAML: {e}"),
-            }
-        })?;
+        let _ = writeln!(
+            tables,
+            "static PARENTS: [u32; {count}] = [{}];",
+            parents.join(", ")
+        );
         let keys: Vec<String> = self.slots.iter().map(|key| raw(key)).collect();
+        let _ = writeln!(
+            tables,
+            "static KEYS: [&str; {}] = [{}];",
+            keys.len(),
+            keys.join(", ")
+        );
+        let locals = yaml("cells", &compiled.cells.locals)?;
+        let constants = yaml("constants", &self.constants)?;
+        let _ = writeln!(tables, "const LOCALS: &str = {};", raw(&locals));
+        let _ = writeln!(tables, "const CONSTANTS: &str = {};", raw(&constants));
+        let _ = writeln!(tables, "const GRAPH: &str = {};", raw(graph_yaml));
 
+        let root = match self.leaf_of[0] {
+            Some(leaf) => format!("self.leaf({leaf}, c)"),
+            None => "self.t0(c)".to_string(),
+        };
         let mut code = String::new();
         let _ = writeln!(
             code,
             "// Generated by arora-behavior-tree's codegen: do not edit."
         );
-        let _ = writeln!(code, "#[allow(clippy::all, dead_code, unused_mut, unused_variables, unused_parens, non_snake_case, unreachable_code)]");
+        let _ = writeln!(code, "#[allow(clippy::all, dead_code, unused_mut, unused_variables, unused_parens, non_snake_case, non_upper_case_globals, unreachable_code)]");
         let _ = writeln!(code, "mod __{} {{", name.to_lowercase());
         let _ = writeln!(code, "use ::arora_behavior_tree::compiled::rt;");
         let _ = writeln!(code, "use ::std::rc::Rc;");
-        let _ = writeln!(
-            code,
-            "const PARENTS: [u32; {count}] = [{}];",
-            parents.join(", ")
-        );
-        let _ = writeln!(
-            code,
-            "const KEYS: [&str; {}] = [{}];",
-            keys.len(),
-            keys.join(", ")
-        );
-        let _ = writeln!(code, "const LOCALS: &str = {};", raw(&locals));
-        let _ = writeln!(code, "const CONSTANTS: &str = {};", raw(&constants));
-        let _ = writeln!(code, "const GRAPH: &str = {};", raw(graph_yaml));
+        code.push_str(&tables);
         let _ = writeln!(code, "/// The behavior, generated.");
         let _ = writeln!(code, "pub struct {name} {{");
-        let _ = writeln!(code, "    l: Vec<Option<rt::Value>>,");
-        let _ = writeln!(code, "    s: Vec<Rc<dyn rt::Slot>>,");
-        let _ = writeln!(code, "    k: Vec<Option<rt::Value>>,");
+        let _ = writeln!(code, "    c: rt::Cells,");
         let _ = writeln!(code, "    a: [bool; {count}],");
         let _ = writeln!(code, "    t: [u8; {count}],");
         let _ = writeln!(code, "    dt: u64,");
         let _ = writeln!(code, "    dc: Vec<rt::Cache>,");
+        let _ = writeln!(code, "    err: Option<rt::Error>,");
         let _ = writeln!(code, "}}");
         let _ = writeln!(code, "impl rt::Program for {name} {{");
         let _ = writeln!(code, "    fn new(store: &dyn rt::DataStore) -> Self {{");
         let _ = writeln!(code, "        {name} {{");
-        let _ = writeln!(code, "            l: rt::values(LOCALS),");
-        let _ = writeln!(code, "            s: KEYS.iter().map(|key| Rc::from(store.slot(&rt::Key::from(*key)))).collect(),");
-        let _ = writeln!(code, "            k: rt::values(CONSTANTS),");
+        let _ = writeln!(code, "            c: rt::Cells {{");
+        let _ = writeln!(code, "                l: rt::values(LOCALS),");
+        let _ = writeln!(code, "                s: KEYS.iter().map(|key| Rc::from(store.slot(&rt::Key::from(*key)))).collect(),");
+        let _ = writeln!(code, "                k: rt::values(CONSTANTS),");
+        let _ = writeln!(code, "            }},");
         let _ = writeln!(code, "            a: [false; {count}],");
         let _ = writeln!(code, "            t: [0; {count}],");
         let _ = writeln!(code, "            dt: 0,");
@@ -340,12 +382,16 @@ impl Writer<'_> {
             code,
             "            dc: (0..{detached}).map(|_| rt::Cache::default()).collect(),"
         );
+        let _ = writeln!(code, "            err: None,");
         let _ = writeln!(code, "        }}");
         let _ = writeln!(code, "    }}");
         let _ = writeln!(code, "    fn tick(&mut self, c: &mut dyn rt::CallBridge) -> Result<rt::Status, rt::Error> {{");
         let _ = writeln!(code, "        self.dt += 1;");
-        let _ = writeln!(code, "        let status = self.t0(c);");
-        let _ = writeln!(code, "        self.end_tick();");
+        let _ = writeln!(code, "        let status = {root}.map_err(|()| rt::wrap(self.err.take().expect(\"a failed tick parks its error\")));");
+        let _ = writeln!(
+            code,
+            "        rt::end_tick(&mut self.c, &mut self.a, &mut self.t, &PARENTS, &RESETS);"
+        );
         let _ = writeln!(code, "        let sinks = self.sinks(c);");
         let _ = writeln!(code, "        let status = status.map_err(rt::wrap)?;");
         let _ = writeln!(code, "        sinks?;");
@@ -355,6 +401,48 @@ impl Writer<'_> {
         let _ = writeln!(code, "}}");
         let _ = writeln!(code, "impl {name} {{");
         code.push_str(&nodes);
+        // Bring a detached node up to date, at most once a tick: the nodes it
+        // reads first, from its table entry.
+        let _ = writeln!(
+            code,
+            "    fn up(&mut self, d: usize, c: &mut dyn rt::CallBridge) -> Result<(), ()> {{"
+        );
+        let _ = writeln!(code, "        if self.dc[d].tick == self.dt {{");
+        let _ = writeln!(code, "            return match &self.dc[d].failed {{ None => Ok(()), Some(why) => {{ self.err = Some(rt::failed_this_tick(DETACHED[d].id, why)); Err(()) }} }};");
+        let _ = writeln!(code, "        }}");
+        let _ = writeln!(code, "        for &read in DETACHED[d].reads {{");
+        let _ = writeln!(code, "            if self.up(read as usize, c).is_err() {{ self.dc[d].tick = self.dt; self.dc[d].failed = self.err.as_ref().map(|e| e.to_string()); return Err(()); }}");
+        let _ = writeln!(code, "        }}");
+        let _ = writeln!(
+            code,
+            "        let outcome = rt::evaluate(&mut self.c, &mut self.dc[d], &DETACHED[d], c);"
+        );
+        let _ = writeln!(code, "        self.dc[d].tick = self.dt;");
+        let _ = writeln!(code, "        match outcome {{ Ok(()) => {{ self.dc[d].failed = None; Ok(()) }} Err(e) => {{ self.dc[d].failed = Some(e.to_string()); self.err = Some(e); Err(()) }} }}");
+        let _ = writeln!(code, "    }}");
+        let _ = writeln!(code, "    #[cold] #[inline(never)] fn park(&mut self, e: rt::Error) {{ self.err = Some(e); }}");
+        // A module leaf's tick, from its table entry.
+        let _ = writeln!(code, "    fn leaf(&mut self, j: usize, c: &mut dyn rt::CallBridge) -> Result<rt::Status, ()> {{");
+        let _ = writeln!(code, "        let leaf = &LEAVES[j];");
+        let _ = writeln!(code, "        let at = leaf.node as usize;");
+        let _ = writeln!(code, "        let first = !self.a[at];");
+        let _ = writeln!(code, "        for &pull in leaf.pulls {{ if self.up(pull as usize, c).is_err() {{ self.t[at] = 2; return Err(()); }} }}");
+        let _ = writeln!(code, "        let r = match rt::call_leaf(&mut self.c, leaf, first, c) {{ Ok(status) => Ok(status), Err(e) => {{ self.err = Some(e); Err(()) }} }};");
+        let _ = writeln!(code, "        self.t[at] = rt::code_of(r);");
+        let _ = writeln!(code, "        r");
+        let _ = writeln!(code, "    }}");
+        // The sinks brought up to date and published, then the observed
+        // nodes.
+        let _ = writeln!(
+            code,
+            "    fn sinks(&mut self, c: &mut dyn rt::CallBridge) -> Result<(), rt::Error> {{"
+        );
+        let _ = writeln!(code, "        let mut failure: Option<rt::Error> = None;");
+        let _ = writeln!(code, "        for &d in SINKS.iter() {{ if self.up(d as usize, c).is_err() {{ let e = self.err.take(); if failure.is_none() {{ failure = e; }} }} }}");
+        let _ = writeln!(code, "        for &d in SINKS.iter() {{ rt::publish(&mut self.c, &self.dc[d as usize], &DETACHED[d as usize]); }}");
+        let _ = writeln!(code, "        for &d in OBSERVED.iter() {{ if self.up(d as usize, c).is_err() {{ let e = self.err.take(); if failure.is_none() {{ failure = e; }} }} }}");
+        let _ = writeln!(code, "        failure.map_or(Ok(()), Err)");
+        let _ = writeln!(code, "    }}");
         let _ = writeln!(code, "}}");
         let _ = writeln!(code, "}}");
         let _ = writeln!(code, "pub use __{}::{name};", name.to_lowercase());
@@ -362,31 +450,111 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// The detached node's table entry.
+    fn detached_entry(&mut self, at: usize) -> Result<String, BehaviorTreeError> {
+        let node = &self.compiled.detached.nodes[at];
+        let mut arguments = Vec::new();
+        for argument in &node.arguments {
+            let source = match &argument.source {
+                DetachedSource::Cell(None) => "rt::Src::None".to_string(),
+                DetachedSource::Cell(Some(cell)) => format!("rt::Src::C({})", self.c(cell)?),
+                DetachedSource::Computed(expr) => format!("rt::Src::E({})", self.e(expr)?),
+            };
+            arguments.push(format!(
+                "rt::Arg {{ parameter: {}, optional: {}, source: {source} }}",
+                uuid(argument.parameter),
+                argument.optional
+            ));
+        }
+        let mut outputs = Vec::new();
+        for output in &node.outputs {
+            let publish = match &output.publish {
+                Some(key) => format!("Some({})", self.c(key)?),
+                None => "None".to_string(),
+            };
+            outputs.push(format!(
+                "rt::Out {{ port: {}, cell: {}, publish: {publish}, optional: {} }}",
+                uuid(output.port),
+                self.c(&output.cell)?,
+                output.optional
+            ));
+        }
+        let reads: Vec<String> = node.reads.iter().map(|at| at.to_string()).collect();
+        let module = match node.module {
+            Some(module) => format!("Some({})", uuid(module)),
+            None => "None".to_string(),
+        };
+        let inline = match self.inline_of(at) {
+            Some(path) => format!("Some({path} as rt::InlineFn)"),
+            None => "None".to_string(),
+        };
+        Ok(format!(
+            "rt::Detached {{ id: {}, function: {}, module: {module}, arguments: &[{}], outputs: &[{}], reads: &[{}], cells_only: {}, rewrites: {}, sink: {}, inline: {inline} }}",
+            uuid(node.id),
+            uuid(node.function),
+            arguments.join(", "),
+            outputs.join(", "),
+            reads.join(", "),
+            node.cells_only,
+            node.rewrites,
+            node.sink
+        ))
+    }
+
+    /// The function the detached node `at` computes in place, if its
+    /// arguments all read cells, none optional, and it outputs its return
+    /// alone.
+    fn inline_of(&self, at: usize) -> Option<String> {
+        let node = &self.compiled.detached.nodes[at];
+        let inlining = self.options.inlining.as_ref()?;
+        let eligible = node.cells_only
+            && node.outputs.len() == 1
+            && node.outputs[0].port == _RET_PARAM_ID
+            && node.arguments.len() <= INLINED_ARGUMENTS
+            && node.arguments.iter().all(|argument| {
+                !argument.optional && matches!(argument.source, DetachedSource::Cell(Some(_)))
+            });
+        if !eligible {
+            return None;
+        }
+        let parameters: Vec<Uuid> = node.arguments.iter().map(|a| a.parameter).collect();
+        inlining(node.function, &parameters)
+    }
+
     /// `t{at}`, the node's tick recorded, and `n{at}`, its tick.
     fn node(&mut self, at: usize) -> Result<(), BehaviorTreeError> {
         let compiled = self.compiled;
         let id = compiled.ids[at];
         let op = &compiled.ops[at];
+        if let Op::Leaf(leaf) = op {
+            // A table entry, ticked by `leaf`.
+            return self.leaf(at, leaf);
+        }
         let children: Vec<usize> = compiled.children[at].to_vec();
         self.line(&format!(
-            "    #[inline] fn t{at}(&mut self, c: &mut dyn rt::CallBridge) -> Result<rt::Status, rt::Error> {{ let r = self.n{at}(c); self.t[{at}] = rt::code(&r); r }}"
+            "    #[inline] fn t{at}(&mut self, c: &mut dyn rt::CallBridge) -> Result<rt::Status, ()> {{ let r = self.n{at}(c); self.t[{at}] = rt::code_of(r); r }}"
         ));
         self.line(&format!(
-            "    fn n{at}(&mut self, c: &mut dyn rt::CallBridge) -> Result<rt::Status, rt::Error> {{"
+            "    fn n{at}(&mut self, c: &mut dyn rt::CallBridge) -> Result<rt::Status, ()> {{"
         ));
         self.line(&format!("        let first = !self.a[{at}];"));
         if let Some(pulls) = &compiled.pulls[at] {
             for pull in pulls.iter() {
-                self.line(&format!("        self.u{pull}(c)?;"));
+                self.line(&format!("        self.up({pull}, c)?;"));
             }
         }
-        let tick = |child: usize| format!("self.t{child}(c).map_err(rt::wrap)?");
+        let leaf_of = self.leaf_of.clone();
+        let tick = |child: usize| match leaf_of[child] {
+            Some(leaf) => format!("self.leaf({leaf}, c)?"),
+            None => format!("self.t{child}(c)?"),
+        };
         let one_child = |what: &str| -> Result<usize, String> {
             match children[..] {
                 [child] => Ok(child),
                 _ => Err(format!(
-                    "        return Err(rt::inconsistent({}.to_string()));",
-                    raw(&format!("{what} {id} needs exactly one child"))
+                    "        return Err(self.park(rt::needs_one_child({}, {})));",
+                    raw(what),
+                    uuid(id)
                 )),
             }
         };
@@ -489,21 +657,24 @@ impl Writer<'_> {
                     self.line("        })");
                 }
             },
-            Op::Timeout { seconds, t, started } => match one_child("timeout") {
+            Op::Timeout {
+                seconds,
+                t,
+                started,
+            } => match one_child("timeout") {
                 Err(refusal) => self.line(&refusal),
                 Ok(child) => {
                     let limit = self.arg(seconds)?;
                     let now = self.arg(t)?;
                     let since = self.get_or_unit(started)?;
+                    let node = uuid(id);
                     self.line(&format!("        let limit = {limit};"));
                     self.line(&format!(
-                        "        let limit = rt::seconds(&limit).ok_or_else(|| rt::inconsistent(format!({}, limit)))?;",
-                        raw(&format!("timeout {id}: seconds {{:?}}"))
+                        "        let limit = match rt::seconds(&limit) {{ Some(limit) => limit, None => return Err(self.park(rt::timeout_seconds({node}, &limit))) }};"
                     ));
                     self.line(&format!("        let now = {now};"));
                     self.line(&format!(
-                        "        let now_seconds = rt::clock_seconds(&now).ok_or_else(|| rt::inconsistent(format!({}, now)))?;",
-                        raw(&format!("timeout {id}: the clock t reads {{:?}}"))
+                        "        let now_seconds = match rt::clock_seconds(&now) {{ Some(now) => now, None => return Err(self.park(rt::timeout_clock({node}, &now))) }};"
                     ));
                     self.line(&format!("        let mut since = {since};"));
                     self.line("        if first || rt::clock_seconds(&since).is_none() { since = now.clone(); }");
@@ -524,14 +695,14 @@ impl Writer<'_> {
                 }
             },
             Op::IsTrue(value) => {
-                let refusal = raw(&format!("is_true {id}: {{:?}} is not a bool"));
+                let node = uuid(id);
                 match value {
                     Arg::Cell(CellRef::Local(cell)) => {
-                        self.line(&format!("        match &self.l[{cell}] {{"));
+                        self.line(&format!("        match &self.c.l[{cell}] {{"));
                         self.line("            Some(rt::Value::Boolean(true)) => Ok(rt::Status::Success),");
                         self.line("            Some(rt::Value::Boolean(false)) => Ok(rt::Status::Failure),");
                         self.line(&format!(
-                            "            other => Err(rt::inconsistent(format!({refusal}, other.clone().unwrap_or(rt::Value::Unit)))),"
+                            "            other => {{ let e = rt::not_a_bool({node}, other.clone().unwrap_or(rt::Value::Unit)); Err(self.park(e)) }}"
                         ));
                         self.line("        }");
                     }
@@ -540,9 +711,7 @@ impl Writer<'_> {
                         self.line(&format!("        match {value} {{"));
                         self.line("            rt::Value::Boolean(true) => Ok(rt::Status::Success),");
                         self.line("            rt::Value::Boolean(false) => Ok(rt::Status::Failure),");
-                        self.line(&format!(
-                            "            other => Err(rt::inconsistent(format!({refusal}, other))),"
-                        ));
+                        self.line(&format!("            other => Err(self.park(rt::not_a_bool({node}, other))),"));
                         self.line("        }");
                     }
                 }
@@ -555,10 +724,7 @@ impl Writer<'_> {
                 self.line("        Ok(if a == b { rt::Status::Success } else { rt::Status::Failure })");
             }
             Op::Unpack { values, outputs } => match outputs {
-                None => self.line(&format!(
-                    "        Err(rt::inconsistent({}.to_string()))",
-                    raw(&format!("Unpack node {id} has no bound outputs"))
-                )),
+                None => self.line(&format!("        Err(self.park(rt::no_outputs({})))", uuid(id))),
                 Some(outputs) => {
                     let values = self.arg(values)?;
                     self.line(&format!("        match {values}.into_elements() {{"));
@@ -593,12 +759,17 @@ impl Writer<'_> {
                     let cell = match source {
                         Arg::Cell(CellRef::Local(at)) => {
                             lent.push((k, *at));
-                            format!("rt::lend(&self.l[{at}])")
+                            format!("rt::lend(&self.c.l[{at}])")
                         }
                         Arg::Cell(CellRef::Stored(slot)) => {
-                            format!("rt::stored(&self.s[{}])", self.slot(slot)?)
+                            format!("rt::stored(&self.c.s[{}])", self.slot(slot)?)
                         }
-                        Arg::Computed(expr) => format!("rt::local_with({})", self.expr(expr)?),
+                        Arg::Computed(expr) => {
+                            format!(
+                                "rt::local_with({}.value(&self.c).map_err(|e| self.park(e))?)",
+                                self.e(expr)?
+                            )
+                        }
                     };
                     self.line(&format!("            ({}, {cell}),", uuid(*parameter)));
                 }
@@ -609,13 +780,15 @@ impl Writer<'_> {
                     uuid(id)
                 ));
                 for (k, at) in lent {
-                    self.line(&format!("        self.l[{at}] = rt::cell_value(&cells[{k}].1);"));
+                    self.line(&format!(
+                        "        self.c.l[{at}] = rt::cell_value(&cells[{k}].1);"
+                    ));
                 }
-                self.line("        status");
+                self.line("        status.map_err(|e| self.park(e))");
             }
-            Op::Leaf(leaf) => self.leaf(leaf)?,
+            Op::Leaf(_) => unreachable!("a leaf is ticked from its table entry"),
             Op::Missing(function) => self.line(&format!(
-                "        Err(rt::function_not_found({}))",
+                "        Err(self.park(rt::function_not_found({})))",
                 uuid(*function)
             )),
         }
@@ -623,374 +796,69 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// The values an inlined call is lent, `[Option<&Value>; n]`, the store
-    /// keys' read into `o{k}` first.
-    fn lend(&mut self, cells: &[&CellRef]) -> Result<(String, String), BehaviorTreeError> {
-        let mut reads = String::new();
-        let mut lent = Vec::new();
-        for (k, cell) in cells.iter().enumerate() {
-            match cell {
-                CellRef::Local(at) => {
-                    lent.push(format!("Some(self.l[{at}].as_ref().unwrap_or(&rt::UNIT))"))
-                }
-                CellRef::Stored(slot) => {
-                    let _ = write!(reads, "let o{k} = self.s[{}].get(); ", self.slot(slot)?);
-                    lent.push(format!("Some(o{k}.as_ref().unwrap_or(&rt::UNIT))"));
-                }
+    fn leaf(&mut self, node: usize, leaf: &Leaf) -> Result<(), BehaviorTreeError> {
+        // Computed in place, when the function answers these values.
+        let eligible = leaf.ret.is_some()
+            && leaf.activated.is_none()
+            && leaf.arguments.len() <= INLINED_ARGUMENTS
+            && leaf
+                .arguments
+                .iter()
+                .all(|argument| !argument.optional && matches!(argument.source, Arg::Cell(_)));
+        let inline = match (&self.options.inlining, eligible) {
+            (Some(inlining), true) => {
+                let parameters: Vec<Uuid> = leaf.arguments.iter().map(|a| a.parameter).collect();
+                inlining(leaf.function, &parameters)
             }
-        }
-        Ok((reads, format!("[{}]", lent.join(", "))))
-    }
-
-    fn leaf(&mut self, leaf: &Leaf) -> Result<(), BehaviorTreeError> {
-        // Inlined, when the function answers these values.
-        let cells: Option<Vec<&CellRef>> = leaf
-            .arguments
-            .iter()
-            .map(|argument| match &argument.source {
-                Arg::Cell(cell) if !argument.optional => Some(cell),
-                _ => None,
-            })
-            .collect();
-        if let (Some(cells), Some((ret, optional)), None, Some(inlining)) =
-            (cells, &leaf.ret, leaf.activated, &self.options.inlining)
-        {
-            let parameters: Vec<Uuid> = leaf.arguments.iter().map(|a| a.parameter).collect();
-            if cells.len() <= INLINED_ARGUMENTS {
-                if let Some(plan) = inlining(leaf.function, &parameters) {
-                    let (reads, lent) = self.lend(&cells)?;
-                    let write = self.write_back(ret, "answer", *optional)?;
-                    self.line(&format!(
-                        "        let answer = {{ {reads}const {{ {plan} }}.eval(&{lent}) }};"
-                    ));
-                    self.line(&format!(
-                        "        if let Some(answer) = answer {{ {write} return Ok(rt::Status::Success); }}"
-                    ));
-                }
-            }
-        }
-        self.line(&format!(
-            "        let mut args: Vec<(rt::Uuid, rt::Value)> = Vec::with_capacity({});",
-            leaf.arguments.len() + 1
-        ));
-        let mut selected = Vec::new();
+            _ => None,
+        };
+        let inline = match inline {
+            Some(path) => format!("Some({path} as rt::InlineFn)"),
+            None => "None".to_string(),
+        };
+        // Called, from its table entry.
+        let mut arguments = Vec::new();
         for argument in &leaf.arguments {
-            let value = match &argument.source {
-                Arg::Cell(cell) => self.get(cell)?,
-                Arg::Computed(expr) => {
-                    selected.push(argument.parameter);
-                    format!(
-                        "Some({}).filter(|value| *value != rt::Value::Unit)",
-                        self.expr(expr)?
-                    )
-                }
+            let source = match &argument.source {
+                Arg::Cell(cell) => format!("rt::Src::C({})", self.c(cell)?),
+                Arg::Computed(expr) => format!("rt::Src::E({})", self.e(expr)?),
             };
-            self.line(&format!(
-                "        args.push(({}, rt::argument_value({value}, {})));",
+            arguments.push(format!(
+                "rt::Arg {{ parameter: {}, optional: {}, source: {source} }}",
                 uuid(argument.parameter),
                 argument.optional
             ));
         }
-        if let Some(parameter) = leaf.activated {
-            self.line(&format!(
-                "        args.push(({}, rt::Value::Boolean(first)));",
-                uuid(parameter)
-            ));
-        }
-        self.line(&format!(
-            "        let result = c.arora_call_values(Some({}), {}, args).map_err(rt::call_error)?;",
-            uuid(leaf.module),
-            uuid(leaf.function)
-        ));
-        self.line("        for mutated in result.mutated {");
-        for parameter in &selected {
-            self.line(&format!(
-                "            if mutated.id == {} {{ continue; }}",
-                uuid(*parameter)
-            ));
-        }
-        let mut arms = Vec::new();
+        let mut written = Vec::new();
         for (parameter, cell, optional) in &leaf.written {
-            let write = self.write_back(cell, "*mutated.value", *optional)?;
-            arms.push(format!(
-                "            if mutated.id == {} {{ {write} continue; }}",
-                uuid(*parameter)
+            written.push(format!(
+                "({}, {}, {optional})",
+                uuid(*parameter),
+                self.c(cell)?
             ));
         }
-        for arm in arms {
-            self.line(&arm);
-        }
-        self.line("            return Err(rt::unknown_mutation(mutated.id));");
-        self.line("        }");
-        match &leaf.ret {
-            Some((cell, optional)) => {
-                let write = self.write_back(cell, "result.ret", *optional)?;
-                self.line(&format!("        {write}"));
-                self.line("        Ok(rt::Status::Success)");
-            }
-            None => self.line(
-                "        Ok(rt::Status::try_from(result.ret).unwrap_or(rt::Status::Success))",
-            ),
-        }
-        Ok(())
-    }
-
-    /// `u{at}`: bring the detached node up to date, at most once a tick.
-    fn up(&mut self, at: usize) -> Result<(), BehaviorTreeError> {
-        let node = &self.compiled.detached.nodes[at];
-        let id = node.id;
-        let reads: Vec<usize> = node.reads.to_vec();
-        self.line(&format!(
-            "    fn u{at}(&mut self, c: &mut dyn rt::CallBridge) -> Result<(), rt::Error> {{"
-        ));
-        self.line(&format!("        if self.dc[{at}].tick == self.dt {{"));
-        self.line(&format!(
-            "            return match &self.dc[{at}].failed {{ None => Ok(()), Some(why) => Err(rt::failed_this_tick({}, why)) }};",
-            uuid(id)
-        ));
-        self.line("        }");
-        for read in reads {
-            self.line(&format!(
-                "        if let Err(e) = self.u{read}(c) {{ self.dc[{at}].tick = self.dt; self.dc[{at}].failed = Some(e.to_string()); return Err(e); }}"
-            ));
-        }
-        self.line(&format!("        match self.e{at}(c) {{"));
-        self.line(&format!(
-            "            Ok(()) => {{ self.dc[{at}].tick = self.dt; self.dc[{at}].failed = None; Ok(()) }}"
-        ));
-        self.line(&format!(
-            "            Err(e) => {{ self.dc[{at}].tick = self.dt; self.dc[{at}].failed = Some(e.to_string()); Err(e) }}"
-        ));
-        self.line("        }");
-        self.line("    }");
-        Ok(())
-    }
-
-    /// `e{at}`: evaluate the detached node, its reads up to date.
-    fn evaluate(&mut self, at: usize) -> Result<(), BehaviorTreeError> {
-        let node = &self.compiled.detached.nodes[at];
-        self.line(&format!(
-            "    fn e{at}(&mut self, c: &mut dyn rt::CallBridge) -> Result<(), rt::Error> {{"
-        ));
-        // Inlined, when the function answers these values.
-        if let Some(inlining) = &self.options.inlining {
-            let cells: Option<Vec<&CellRef>> = node
-                .arguments
-                .iter()
-                .map(|argument| match &argument.source {
-                    DetachedSource::Cell(Some(cell)) if !argument.optional => Some(cell),
-                    _ => None,
-                })
-                .collect();
-            if let (Some(cells), true) = (
-                cells,
-                node.cells_only
-                    && node.outputs.len() == 1
-                    && node.outputs[0].port == _RET_PARAM_ID
-                    && node.arguments.len() <= INLINED_ARGUMENTS,
-            ) {
-                let parameters: Vec<Uuid> = node.arguments.iter().map(|a| a.parameter).collect();
-                if let Some(plan) = inlining(node.function, &parameters) {
-                    let (reads, lent) = self.lend(&cells)?;
-                    let output = &node.outputs[0];
-                    let write = self.write_back(&output.cell, "answer", output.optional)?;
-                    self.line(&format!(
-                        "        let answer = {{ {reads}const {{ {plan} }}.eval(&{lent}) }};"
-                    ));
-                    self.line("        if let Some(answer) = answer {");
-                    self.line(&format!("            self.dc[{at}].arguments = None;"));
-                    if node.sink {
-                        self.line(&format!("            self.dc[{at}].outputs.clear();"));
-                        self.line(&format!(
-                            "            self.dc[{at}].outputs.push(({}, answer.clone()));",
-                            uuid(_RET_PARAM_ID)
-                        ));
-                    }
-                    self.line(&format!("            {write}"));
-                    self.line("            return Ok(());");
-                    self.line("        }");
-                }
-            }
-        }
-        for output in &node.outputs {
-            if let (true, Some(key)) = (output.port != _RET_PARAM_ID, &output.publish) {
-                let read = self.get(key)?;
-                let set = self.set_opt(&output.cell, &read)?;
-                self.line(&format!("        {set}"));
-            }
-        }
-        self.line("        let mut known_changed = false;");
-        let count = node.arguments.len();
-        if node.cells_only {
-            let mut checks = vec![format!("cached.len() == {count}")];
-            for (k, argument) in node.arguments.iter().enumerate() {
-                let value = match &argument.source {
-                    DetachedSource::Cell(Some(CellRef::Local(cell))) => {
-                        format!("self.l[{cell}].as_ref()")
-                    }
-                    DetachedSource::Cell(Some(CellRef::Stored(slot))) => {
-                        format!("self.s[{}].get().as_ref()", self.slot(slot)?)
-                    }
-                    DetachedSource::Cell(None) => "None".to_string(),
-                    DetachedSource::Computed(_) => "None".to_string(),
-                };
-                checks.push(format!(
-                    "rt::holds({value}, &cached[{k}], {})",
-                    argument.optional
-                ));
-            }
-            self.line(&format!(
-                "        let unchanged = match &self.dc[{at}].arguments {{ Some(cached) => {{ let unchanged = {}; known_changed = !unchanged; unchanged }} None => false }};",
-                checks.join(" && ")
-            ));
-            self.line("        if unchanged {");
-            if node.rewrites {
-                self.rewrite(at, "            ")?;
-            }
-            self.line("            return Ok(());");
-            self.line("        }");
-        }
-        self.line(&format!(
-            "        let mut values: Vec<rt::Value> = Vec::with_capacity({count});"
-        ));
-        for argument in &node.arguments {
-            let value = match &argument.source {
-                DetachedSource::Computed(expr) => format!(
-                    "Some({}).filter(|value| *value != rt::Value::Unit)",
-                    self.expr(expr)?
-                ),
-                DetachedSource::Cell(Some(cell)) => self.get(cell)?,
-                DetachedSource::Cell(None) => "None".to_string(),
-            };
-            self.line(&format!(
-                "        values.push(rt::argument_value({value}, {}));",
-                argument.optional
-            ));
-        }
-        self.line(&format!(
-            "        let changed = known_changed || self.dc[{at}].arguments.as_ref() != Some(&values);"
-        ));
-        self.line("        if !changed {");
-        if node.rewrites {
-            self.rewrite(at, "            ")?;
-        }
-        self.line("            return Ok(());");
-        self.line("        }");
-        let Some(module) = node.module else {
-            self.line(&format!(
-                "        Err(rt::function_not_found({}))",
-                uuid(node.function)
-            ));
-            self.line("    }");
-            return Ok(());
+        let ret = match &leaf.ret {
+            Some((cell, optional)) => format!("Some(({}, {optional}))", self.c(cell)?),
+            None => "None".to_string(),
         };
-        let args: Vec<String> = node
-            .arguments
+        let activated = match leaf.activated {
+            Some(parameter) => format!("Some({})", uuid(parameter)),
+            None => "None".to_string(),
+        };
+        let pulls: Vec<String> = self.compiled.pulls[node]
             .iter()
-            .enumerate()
-            .map(|(k, argument)| format!("({}, &values[{k}])", uuid(argument.parameter)))
+            .flat_map(|pulls| pulls.iter())
+            .map(|at| at.to_string())
             .collect();
-        self.line(&format!(
-            "        let result = c.arora_call_borrowed(Some({}), {}, &[{}]).map_err(rt::call_error)?;",
-            uuid(module),
-            uuid(node.function),
-            args.join(", ")
+        debug_assert_eq!(self.leaf_of[node], Some(self.leaves.len()));
+        self.leaves.push(format!(
+            "rt::Leaf {{ node: {node}, pulls: &[{}], module: {}, function: {}, arguments: &[{}], written: &[{}], ret: {ret}, activated: {activated}, inline: {inline} }}",
+            pulls.join(", "),
+            uuid(leaf.module),
+            uuid(leaf.function),
+            arguments.join(", "),
+            written.join(", ")
         ));
-        self.line(&format!(
-            "        let mut results: Vec<(rt::Uuid, rt::Value)> = Vec::with_capacity({});",
-            node.outputs.len().max(1)
-        ));
-        if node.outputs.len() > 1 {
-            for (k, argument) in node.arguments.iter().enumerate() {
-                if node
-                    .outputs
-                    .iter()
-                    .any(|output| output.port == argument.parameter)
-                {
-                    self.line(&format!(
-                        "        results.push(({}, values[{k}].clone()));",
-                        uuid(argument.parameter)
-                    ));
-                }
-            }
-        }
-        self.line(&format!(
-            "        results.push(({}, result.ret));",
-            uuid(_RET_PARAM_ID)
-        ));
-        self.line("        for mutated in result.mutated {");
-        self.line("            match results.iter_mut().find(|(port, _)| *port == mutated.id) {");
-        self.line("                Some((_, value)) => *value = *mutated.value,");
-        self.line("                None => results.push((mutated.id, *mutated.value)),");
-        self.line("            }");
-        self.line("        }");
-        for output in &node.outputs {
-            let write = self.write_back(&output.cell, "value", output.optional)?;
-            self.line(&format!(
-                "        if let Some(value) = results.iter().find(|(port, _)| *port == {}).map(|(_, value)| value.clone()) {{ {write} }}",
-                uuid(output.port)
-            ));
-        }
-        self.line(&format!("        self.dc[{at}].arguments = Some(values);"));
-        self.line(&format!("        self.dc[{at}].outputs = results;"));
-        self.line("        Ok(())");
-        self.line("    }");
-        Ok(())
-    }
-
-    /// The cached outputs of the detached node `at` written back.
-    fn rewrite(&mut self, at: usize, indent: &str) -> Result<(), BehaviorTreeError> {
-        let outputs: Vec<(Uuid, CellRef, bool)> = self.compiled.detached.nodes[at]
-            .outputs
-            .iter()
-            .map(|output| (output.port, output.cell.clone(), output.optional))
-            .collect();
-        for (port, cell, optional) in outputs {
-            let write = self.write_back(&cell, "value", optional)?;
-            self.line(&format!(
-                "{indent}if let Some(value) = self.dc[{at}].outputs.iter().find(|(port, _)| *port == {}).map(|(_, value)| value.clone()) {{ {write} }}",
-                uuid(port)
-            ));
-        }
-        Ok(())
-    }
-
-    /// `sinks`: the sinks brought up to date and published, then the
-    /// observed nodes.
-    fn sinks(&mut self) -> Result<(), BehaviorTreeError> {
-        let detached = &self.compiled.detached;
-        self.line("    fn sinks(&mut self, c: &mut dyn rt::CallBridge) -> Result<(), rt::Error> {");
-        self.line("        let mut failure: Option<rt::Error> = None;");
-        for &sink in &detached.sinks {
-            self.line(&format!(
-                "        if let Err(e) = self.u{sink}(c) {{ failure.get_or_insert(e); }}"
-            ));
-        }
-        for &sink in &detached.sinks {
-            let outputs: Vec<(Uuid, Option<CellRef>, bool)> = detached.nodes[sink]
-                .outputs
-                .iter()
-                .map(|output| (output.port, output.publish.clone(), output.optional))
-                .collect();
-            self.line(&format!("        if self.dc[{sink}].failed.is_none() {{"));
-            for (port, publish, optional) in outputs {
-                if let Some(key) = publish {
-                    let write = self.write_back(&key, "value", optional)?;
-                    self.line(&format!(
-                        "            if let Some(value) = self.dc[{sink}].outputs.iter().find(|(port, _)| *port == {}).map(|(_, value)| value.clone()) {{ {write} }}",
-                        uuid(port)
-                    ));
-                }
-            }
-            self.line("        }");
-        }
-        for &observed in &detached.observed {
-            self.line(&format!(
-                "        if let Err(e) = self.u{observed}(c) {{ failure.get_or_insert(e); }}"
-            ));
-        }
-        self.line("        failure.map_or(Ok(()), Err)");
-        self.line("    }");
         Ok(())
     }
 }
