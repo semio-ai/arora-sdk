@@ -112,8 +112,8 @@ for device bundles, so the harness reads nothing else in `bundle/`.
 
   | Level | Checks |
   |---|---|
-  | `static` | What loading the robot gives. A static case has no inputs |
-  | `rig` | The robot's inputs to its HAL inputs |
+  | `static` | What loading the robot gives. A static case has no inputs and one step |
+  | `rig` | The robot's inputs to its HAL inputs, over one tick or several |
   | `limits` | Limit verdicts on short trajectories, and how a refused pose resolves |
   | `post-hal` | The robot's HAL inputs to what the device sends its motors |
 
@@ -129,8 +129,35 @@ for device bundles, so the harness reads nothing else in `bundle/`.
   | `closed-form` | each number is within `tolerances.closed-form`: forward kinematics, mimic joints, limits read from the model |
   | `solve` | each number is within `tolerances.solve`: inverse kinematics, a platform's forward kinematics |
 
-A case passes when every recorded output matches, arrays item by item and
-objects field by field. Outputs the record does not hold are not compared.
+A case is a sequence of steps, and the case above is a sequence of one: it
+writes its `inputs`, runs one tick and records its `outputs`. A case whose
+outputs depend on what came before (a target reached over several ticks, a
+blend between two levels, a trajectory a limit judges) lists `steps` in
+place of `inputs` and `outputs`, and gives the `period` of its ticks:
+
+```json
+{
+  "level": "rig",
+  "name": "reach",
+  "period": 0.016,
+  "steps": [
+    { "inputs": { "arm/target.x": 0.4 } },
+    { "ticks": 30, "name": "settled", "outputs": { "solve": { "joints/arm-shoulder": 0.31 } } }
+  ]
+}
+```
+
+| Field | Holds |
+|---|---|
+| `period` | How long one tick lasts, in seconds. A case of one step may give it too |
+| `steps[].inputs` | What the step writes before its first tick. A key keeps its value until a later step writes it |
+| `steps[].ticks` | How many ticks the step runs; 1 when left out |
+| `steps[].name` | The name the step's outputs are reported under, unique within the case and without `/` or `@`; given exactly when the step records outputs |
+| `steps[].outputs` | What the robot gave after the step's last tick, as a case's `outputs`; at least one step records some |
+
+A case passes when every recorded output of every step matches, arrays item
+by item and objects field by field. Outputs the record does not hold are not
+compared, and a failure names the step it happened at.
 
 ### `pending.json`
 
