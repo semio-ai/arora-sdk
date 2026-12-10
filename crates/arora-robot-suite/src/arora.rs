@@ -17,9 +17,9 @@ use crate::harness::Implementation;
 pub struct Arora;
 
 impl Implementation for Arora {
-    fn run(&self, fixture: &Fixture, case: &Case) -> Result<BTreeMap<String, Json>> {
+    fn run(&self, fixture: &Fixture, case: &Case) -> Result<Vec<BTreeMap<String, Json>>> {
         match (case.level, case.name.as_str()) {
-            (Level::Static, "chains") => chains(&fixture.model),
+            (Level::Static, "chains") => Ok(vec![chains(&fixture.model)?]),
             (level, name) => bail!("Arora runs no {level} case named `{name}` yet"),
         }
     }

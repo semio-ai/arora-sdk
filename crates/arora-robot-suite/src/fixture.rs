@@ -204,19 +204,123 @@ impl Tolerances {
 /// A case's recorded outputs: by value kind, then by output key.
 pub type Outputs = BTreeMap<ValueKind, BTreeMap<String, Json>>;
 
-/// One recorded case: inputs, and what the robot gave for them.
+/// One recorded case: what it feeds the robot, step by step, and what the
+/// robot gave.
+///
+/// A case is a sequence of steps. In `cases.json`, a case of one step
+/// writes its `inputs` and `outputs` beside its name, and a longer one lists
+/// its `steps`; both load as steps.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawCase")]
 pub struct Case {
     pub level: Level,
     /// Unique within its level; it never holds a `/`.
     pub name: String,
-    /// What the case feeds the robot, in the shape its level and name
-    /// define; `null` for a static case.
-    #[serde(default)]
+    /// How long one tick lasts, in seconds; `None` for a case whose outputs
+    /// do not depend on time.
+    pub period: Option<f64>,
+    /// Its steps, in the order they run; at least one.
+    pub steps: Vec<Step>,
+}
+
+/// One step of a case: inputs written, ticks run, and what the robot gave
+/// after them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    /// What the step writes before its first tick, in the shape its case's
+    /// level and name define; `null` for none. A key written keeps its value
+    /// until a later step writes it.
     pub inputs: Json,
-    /// What the robot gave.
+    /// How many ticks the step runs; at least one.
+    pub ticks: u32,
+    /// The name its outputs are reported under; `None` for the step of a
+    /// case of one step, and for a step that records nothing.
+    pub name: Option<String>,
+    /// What the robot gave after the step's last tick; empty for a step
+    /// that records nothing.
     pub outputs: Outputs,
+}
+
+/// A case as `cases.json` writes it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCase {
+    level: Level,
+    name: String,
+    #[serde(default)]
+    period: Option<f64>,
+    #[serde(default)]
+    inputs: Json,
+    #[serde(default)]
+    outputs: Option<Outputs>,
+    #[serde(default)]
+    steps: Option<Vec<RawStep>>,
+}
+
+/// A step as `cases.json` writes it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStep {
+    #[serde(default)]
+    inputs: Json,
+    #[serde(default = "one")]
+    ticks: u32,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    outputs: Outputs,
+}
+
+fn one() -> u32 {
+    1
+}
+
+impl TryFrom<RawCase> for Case {
+    type Error = String;
+
+    fn try_from(raw: RawCase) -> Result<Case, String> {
+        let steps = match (raw.outputs, raw.steps) {
+            (Some(outputs), None) => vec![Step {
+                inputs: raw.inputs,
+                ticks: 1,
+                name: None,
+                outputs,
+            }],
+            (None, Some(steps)) if raw.inputs.is_null() => steps
+                .into_iter()
+                .map(|step| Step {
+                    inputs: step.inputs,
+                    ticks: step.ticks,
+                    name: step.name,
+                    outputs: step.outputs,
+                })
+                .collect(),
+            (None, Some(_)) => {
+                return Err(format!(
+                    "case `{}`: a case with steps writes its inputs in them",
+                    raw.name
+                ))
+            }
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "case `{}`: a case has its outputs or its steps, not both",
+                    raw.name
+                ))
+            }
+            (None, None) => {
+                return Err(format!(
+                    "case `{}`: a case has outputs, or steps that record some",
+                    raw.name
+                ))
+            }
+        };
+        Ok(Case {
+            level: raw.level,
+            name: raw.name,
+            period: raw.period,
+            steps,
+        })
+    }
 }
 
 /// `cases.json`.
@@ -387,17 +491,83 @@ fn check_cases(cases: &[Case]) -> Result<()> {
             names.insert((case.level, case.name.as_str())),
             "two cases are `{id}`"
         );
-        ensure!(
-            case.level != Level::Static || case.inputs.is_null(),
-            "case `{id}`: a static case has no inputs"
-        );
-        let mut keys = BTreeSet::new();
-        for key in case.outputs.values().flat_map(BTreeMap::keys) {
+        if case.level == Level::Static {
+            let [step] = case.steps.as_slice() else {
+                bail!("case `{id}`: a static case has no steps");
+            };
             ensure!(
-                keys.insert(key),
-                "case `{id}`: output `{key}` is recorded under two value kinds"
+                step.name.is_none(),
+                "case `{id}`: a static case has no steps"
+            );
+            ensure!(
+                step.inputs.is_null(),
+                "case `{id}`: a static case has no inputs"
+            );
+            ensure!(
+                case.period.is_none(),
+                "case `{id}`: a static case has no period"
             );
         }
+        if let Some(period) = case.period {
+            ensure!(
+                period.is_finite() && period > 0.0,
+                "case `{id}`: a period is a positive number of seconds"
+            );
+        }
+        if let [step] = case.steps.as_slice() {
+            if step.name.is_none() {
+                ensure!(
+                    !step.outputs.is_empty(),
+                    "case `{id}`: a case records at least one output"
+                );
+                check_outputs(&id, &step.outputs)?;
+                continue;
+            }
+        }
+        ensure!(
+            case.period.is_some(),
+            "case `{id}`: a case with steps gives the period of its ticks"
+        );
+        let mut steps = BTreeSet::new();
+        for step in &case.steps {
+            ensure!(step.ticks > 0, "case `{id}`: a step runs at least one tick");
+            match &step.name {
+                Some(name) => {
+                    let at = format!("{id}@{name}");
+                    ensure!(
+                        !name.is_empty() && !name.contains('/') && !name.contains('@'),
+                        "case `{at}`: a step's name is not empty and holds no `/` or `@`"
+                    );
+                    ensure!(steps.insert(name), "case `{id}`: two steps are `{name}`");
+                    ensure!(
+                        !step.outputs.is_empty(),
+                        "case `{at}`: a named step records outputs"
+                    );
+                    check_outputs(&at, &step.outputs)?;
+                }
+                None => ensure!(
+                    step.outputs.is_empty(),
+                    "case `{id}`: a step that records outputs is named"
+                ),
+            }
+        }
+        ensure!(
+            !steps.is_empty(),
+            "case `{id}`: a case with steps records the outputs of at least one"
+        );
+    }
+    Ok(())
+}
+
+/// Checks that each output of the step `id` is recorded under one value
+/// kind.
+fn check_outputs(id: &str, outputs: &Outputs) -> Result<()> {
+    let mut keys = BTreeSet::new();
+    for key in outputs.values().flat_map(BTreeMap::keys) {
+        ensure!(
+            keys.insert(key),
+            "case `{id}`: output `{key}` is recorded under two value kinds"
+        );
     }
     Ok(())
 }
@@ -526,8 +696,132 @@ pub(crate) mod tests {
         assert!(error.contains("under two value kinds"), "{error}");
 
         let mut fed = case("static", "a", one);
-        fed.inputs = json!({"x": 1});
+        fed.steps[0].inputs = json!({"x": 1});
         let error = check_cases(&[fed]).unwrap_err().to_string();
         assert!(error.contains("no inputs"), "{error}");
+    }
+
+    /// A rig case from `case`'s JSON, its level and name added.
+    fn stepped(case: Json) -> std::result::Result<Case, serde_json::Error> {
+        let mut case = case;
+        case["level"] = json!("rig");
+        case["name"] = json!("reach");
+        serde_json::from_value(case)
+    }
+
+    #[test]
+    fn a_case_of_one_step_loads_as_a_sequence_of_one() {
+        let case = stepped(json!({"inputs": {"x": 1}, "outputs": {"exact": {"a": 1}}})).unwrap();
+        assert_eq!(case.period, None);
+        assert_eq!(
+            case.steps,
+            [Step {
+                inputs: json!({"x": 1}),
+                ticks: 1,
+                name: None,
+                outputs: BTreeMap::from([(
+                    ValueKind::Exact,
+                    BTreeMap::from([("a".to_string(), json!(1))])
+                )]),
+            }]
+        );
+        assert!(check_cases(&[case]).is_ok());
+    }
+
+    #[test]
+    fn a_case_runs_its_steps_and_records_the_named_ones() {
+        let case = stepped(json!({
+            "period": 0.016,
+            "steps": [
+                {"inputs": {"x": 1}},
+                {"ticks": 30, "name": "settled", "outputs": {"solve": {"q": 0.5}}},
+                {"inputs": {"x": 0}, "ticks": 2, "name": "back", "outputs": {"solve": {"q": 0.0}}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(case.period, Some(0.016));
+        let ticks: Vec<_> = case.steps.iter().map(|step| step.ticks).collect();
+        assert_eq!(ticks, [1, 30, 2]);
+        let names: Vec<_> = case.steps.iter().map(|step| step.name.as_deref()).collect();
+        assert_eq!(names, [None, Some("settled"), Some("back")]);
+        assert!(check_cases(&[case]).is_ok());
+    }
+
+    #[test]
+    fn a_case_has_its_outputs_or_its_steps() {
+        let steps = json!([{"name": "end", "outputs": {"exact": {"a": 1}}}]);
+        for (case, says) in [
+            (
+                json!({"outputs": {"exact": {"a": 1}}, "steps": steps}),
+                "not both",
+            ),
+            (json!({"inputs": {"x": 1}, "steps": steps}), "in them"),
+            (json!({"inputs": {"x": 1}}), "outputs, or steps"),
+        ] {
+            let error = stepped(case).unwrap_err().to_string();
+            assert!(error.contains(says), "{error}");
+        }
+    }
+
+    #[test]
+    fn steps_are_timed_named_and_recorded() {
+        let check = |case: Json| check_cases(&[stepped(case).unwrap()]).map_err(|e| e.to_string());
+        let end = json!({"name": "end", "outputs": {"exact": {"a": 1}}});
+        for (case, says) in [
+            (json!({"steps": [end]}), "period of its ticks"),
+            (json!({"period": 0, "steps": [end]}), "positive number"),
+            (
+                json!({"period": 0.01, "steps": [{"ticks": 0}, end]}),
+                "at least one tick",
+            ),
+            (json!({"period": 0.01, "steps": [end, end]}), "two steps"),
+            (
+                json!({"period": 0.01, "steps": [{"outputs": {"exact": {"a": 1}}}, end]}),
+                "is named",
+            ),
+            (
+                json!({"period": 0.01, "steps": [{"name": "end"}]}),
+                "records outputs",
+            ),
+            (
+                json!({"period": 0.01, "steps": [{"name": "a/b", "outputs": {"exact": {"a": 1}}}]}),
+                "no `/` or `@`",
+            ),
+            (
+                json!({"period": 0.01, "steps": [{"inputs": {"x": 1}}]}),
+                "at least one",
+            ),
+            (
+                json!({"period": 0.01, "steps": [
+                    {"name": "end", "outputs": {"exact": {"a": 1}, "solve": {"a": 1.0}}}
+                ]}),
+                "`rig/reach@end`: output `a` is recorded under two value kinds",
+            ),
+        ] {
+            let error = check(case).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_static_case_has_one_step_and_no_period() {
+        let static_case = |case: Json| -> Case {
+            let mut case = case;
+            case["level"] = json!("static");
+            case["name"] = json!("model");
+            serde_json::from_value(case).unwrap()
+        };
+        let error = check_cases(&[static_case(json!({
+            "period": 0.01, "outputs": {"exact": {"a": 1}}
+        }))])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no period"), "{error}");
+        let error = check_cases(&[static_case(json!({
+            "steps": [{"name": "a", "outputs": {"exact": {"a": 1}}}]
+        }))])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no steps"), "{error}");
     }
 }
