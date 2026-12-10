@@ -71,6 +71,10 @@ needs Unix is ignored on Windows by a gate naming why: the live DDS tests
 system. Any other failure in the subsuite is a defect, not a platform
 difference.
 
+The [`windows`](../.github/workflows/windows.yml) workflow runs the subsuite
+on a GitHub Windows runner when started from the Actions tab; no pull request
+runs it.
+
 ### Tests that do not run by default
 
 | Tests | Why | To run them |
