@@ -159,6 +159,12 @@ executable_mime: application/wasm
     )
 }
 
+/// `path` as a TOML string. JSON's string escapes are valid in TOML, so a
+/// Windows path's backslashes arrive escaped.
+fn toml_string(path: &Path) -> String {
+    serde_json::to_string(path).expect("a UTF-8 path")
+}
+
 fn write_fixture_crate(dir: &Path) {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates_dir = manifest_dir.join("../..").canonicalize().unwrap();
@@ -171,13 +177,13 @@ edition = "2021"
 [workspace]
 
 [dependencies]
-arora-buffers = {{ path = "{buffers}" }}
-arora-types = {{ path = "{types}" }}
+arora-buffers = {{ path = {buffers} }}
+arora-types = {{ path = {types} }}
 derive_more = {{ version = "2", features = ["display"] }}
 uuid = {{ version = "1", features = ["v4"] }}
 "#,
-        buffers = crates_dir.join("arora-buffers").display(),
-        types = crates_dir.join("arora-types").display(),
+        buffers = toml_string(&crates_dir.join("arora-buffers")),
+        types = toml_string(&crates_dir.join("arora-types")),
     );
     std::fs::write(dir.join("Cargo.toml"), cargo_toml).unwrap();
 
