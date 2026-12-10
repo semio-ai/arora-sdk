@@ -171,3 +171,29 @@ whose `RobotData` carries one), and each serial chain's joints, as
 | `chains/<chain>/joints/<joint>/default` | closed-form | its default, clamped to its limits |
 
 A rig with a chain of any other kind refuses the case.
+
+## Cases recorded ahead of Arora
+
+Studio records cases that Arora does not run yet; a fixtures root lists them
+in `pending.json` until Arora does.
+
+`static/model` is the robot as a simulation reads it, links and joints in the
+links' tree order. A file with no joints, such as a face's, records none.
+
+| Output | Kind | Value |
+|---|---|---|
+| `base` | exact | `fixed` or `floating` |
+| `simulable` | exact | whether the model can be simulated |
+| `links`, `joints` | exact | their ids, in the links' tree order |
+| `links/<link>/parent` | exact | the parent link's id; `null` for a topmost link |
+| `links/<link>/pose` | closed-form | `position`, and `rotation` as `[w, x, y, z]`, in the parent link's frame with every joint at 0 |
+| `links/<link>/drive` | closed-form | the moving joint that carries the link: its `name`, and its `anchor` and `axis` in the link's frame; `null` for none |
+| `links/<link>/physics` | closed-form | `mass`, `centerOfMass`, `diagonalInertia`, `principalAxes` (`[w, x, y, z]`), `payloadMass`, `payloadCenterOfMass`; `null` where the model states none |
+| `joints/<joint>/type` | exact | `revolute`, `continuous`, `prismatic`, `fixed`, `floating` or `planar` |
+| `joints/<joint>/parent`, `child` | exact | the ids of the bodies it sits in and carries |
+| `joints/<joint>/animatable` | exact | the id of the animatable its value is |
+| `joints/<joint>/mimic` | exact | whether it follows another joint |
+| `joints/<joint>/origin` | closed-form | `translation`, and `rotation` as roll, pitch and yaw, in the parent body's frame |
+| `joints/<joint>/axis` | closed-form | the axis it moves along or about |
+| `joints/<joint>/limits` | closed-form | `min`, `max`, `velocity`, `acceleration`, `jerk`; `null` where the model states none |
+| `joints/<joint>/physics` | closed-form | `armature`, `friction`, `damping`, `maxForce`, `stiffness`, `driveDamping`; `null` where the model states none; and `accelerationDrive` |
