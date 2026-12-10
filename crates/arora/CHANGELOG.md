@@ -43,6 +43,15 @@ All notable changes to `arora`. The format follows
 - The dataflow nodes answer a call with its arguments lent (arora-engine
   7.2's `borrowed_function`), so a tree's call of one copies none of them.
 
+## [18.1.0] - Unreleased
+
+### Added
+
+- A device hands each bridge how its keys are delivered to a client that
+  falls behind (`Bridge::deliveries`, `arora-bridge` 6.5): the `Delivery`
+  each key's meta states, its own or its deepest prefix's, as the store
+  resolves it, asked once per key.
+
 ## [18.0.1] - 2026-11-18
 
 ### Changed

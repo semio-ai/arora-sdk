@@ -1,15 +1,17 @@
 //! [`UnixBridge`]: a socket file as an Arora [`Bridge`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arora_bridge::{Bridge, BridgeCommand, BridgeResult, DeviceInfo, Inbound, InboundStream};
+use arora_bridge::{
+    Bridge, BridgeCommand, BridgeResult, Deliveries, DeviceInfo, Inbound, InboundStream,
+};
 use arora_types::call::CallResult;
-use arora_types::data::{prefix_covers, Key, StateChange};
+use arora_types::data::{prefix_covers, Delivery, Key, StateChange};
 use arora_types::value::Value;
 use async_trait::async_trait;
 use futures::channel::{mpsc, oneshot};
@@ -56,6 +58,8 @@ const IN_FLIGHT: usize = 1024;
 /// to find stale and replace.
 pub struct UnixBridge {
     path: PathBuf,
+    /// What the connections share with it: how keys are delivered.
+    shared: Arc<Shared>,
     /// The file's identity as bound (device and inode), so the bridge removes
     /// only its own file.
     identity: (u64, u64),
@@ -70,6 +74,8 @@ pub struct UnixBridge {
 /// many of them subscribe to anything.
 struct Shared {
     inbound: mpsc::UnboundedSender<Inbound>,
+    /// How each key is delivered to a connection that falls behind.
+    deliveries: std::sync::RwLock<Deliveries>,
     /// The connections subscribed to at least one prefix. Held while sending
     /// the `DataRequested` its change implies, so the device receives those
     /// in the order the count moved.
@@ -156,6 +162,7 @@ impl UnixBridge {
         let (inbound_tx, inbound) = mpsc::unbounded();
         let shared = Arc::new(Shared {
             inbound: inbound_tx,
+            deliveries: std::sync::RwLock::new(Deliveries::default()),
             subscribed: Mutex::new(0),
         });
         let (changes, _) = broadcast::channel(BROADCAST);
@@ -168,6 +175,7 @@ impl UnixBridge {
         ));
         Ok(Self {
             path,
+            shared,
             identity: (metadata.dev(), metadata.ino()),
             inbound: Some(inbound),
             stopped: Some(stopped),
@@ -440,7 +448,8 @@ async fn serve(
             }
             change = next_change(&mut pushes.changes), if reading => match change {
                 Ok(change) => {
-                    if pushes.queue(change) {
+                    let deliveries = shared.deliveries.read().expect("never poisoned").clone();
+                    if pushes.queue(change, &deliveries) {
                         break Some(format!(
                             "the client fell more than {} bytes behind",
                             UnixBridge::BACKLOG_BYTES
@@ -541,6 +550,15 @@ struct Pushes {
     newest: HashMap<Key, (u64, Arc<StateChange>)>,
     /// The number of the next change received.
     received: u64,
+    /// How each key seen is delivered, resolved once.
+    classes: HashMap<Key, Delivery>,
+    /// For each droppable key, the numbers of the queued changes holding a
+    /// value of it, oldest first.
+    waiting: HashMap<Key, VecDeque<u64>>,
+    /// The values dropped, by key, since the connection opened.
+    dropped: BTreeMap<String, u64>,
+    /// Whether a value was dropped since the last report.
+    report: bool,
 }
 
 impl Pushes {
@@ -548,10 +566,21 @@ impl Pushes {
         prefixes.iter().any(|p| prefix_covers(p, &key.path))
     }
 
+    /// Whether `key` is pushed newest only: the client asked it, or its
+    /// publisher states it ([`Delivery::Latest`]).
+    fn newest_only(latest: &[String], classes: &HashMap<Key, Delivery>, key: &Key) -> bool {
+        Self::covered(latest, key) || classes.get(key) == Some(&Delivery::Latest)
+    }
+
     /// Whether `key` is queued under the subscription: covered, and not
     /// newest only.
-    fn queued_under(prefixes: &[String], latest: &[String], key: &Key) -> bool {
-        Self::covered(prefixes, key) && !Self::covered(latest, key)
+    fn queued_under(
+        prefixes: &[String],
+        latest: &[String],
+        classes: &HashMap<Key, Delivery>,
+        key: &Key,
+    ) -> bool {
+        Self::covered(prefixes, key) && !Self::newest_only(latest, classes, key)
     }
 
     /// Replace the subscription. Values already waiting stay, sent under the
@@ -573,8 +602,9 @@ impl Pushes {
         }
         let was_prefixes = std::mem::replace(&mut self.prefixes, prefixes);
         let was_latest = std::mem::replace(&mut self.latest, latest);
-        let was_queued = |key: &Key| Self::queued_under(&was_prefixes, &was_latest, key);
-        let queued = |key: &Key| Self::queued_under(&self.prefixes, &self.latest, key);
+        let classes = &self.classes;
+        let was_queued = |key: &Key| Self::queued_under(&was_prefixes, &was_latest, classes, key);
+        let queued = |key: &Key| Self::queued_under(&self.prefixes, &self.latest, classes, key);
         let mut kept = VecDeque::new();
         self.queued = 0;
         for (number, change, _, _) in std::mem::take(&mut self.queue) {
@@ -582,7 +612,7 @@ impl Pushes {
             for key in change.set.keys().chain(&change.unset) {
                 if was_queued(key)
                     && Self::covered(&self.prefixes, key)
-                    && Self::covered(&self.latest, key)
+                    && Self::newest_only(&self.latest, classes, key)
                     && self.newest.get(key).is_none_or(|(n, _)| *n < number)
                 {
                     self.newest
@@ -599,17 +629,35 @@ impl Pushes {
         self.queue = kept;
         self.newest
             .retain(|key, _| Self::covered(&self.prefixes, key));
+        // The droppable keys' waiting values, as the queue now holds them.
+        self.waiting.clear();
+        for (number, change, _, _) in &self.queue {
+            for key in change.set.keys().chain(&change.unset) {
+                if matches!(self.classes.get(key), Some(Delivery::Droppable { .. })) {
+                    self.waiting
+                        .entry(key.clone())
+                        .or_default()
+                        .push_back(*number);
+                }
+            }
+        }
     }
 
     /// Take in a change of the device, and tell whether the connection fell
     /// more than [`UnixBridge::BACKLOG_BYTES`] behind.
-    fn queue(&mut self, change: Arc<StateChange>) -> bool {
+    fn queue(&mut self, change: Arc<StateChange>, deliveries: &Deliveries) -> bool {
         let number = self.received;
         self.received += 1;
-        let queued = |key: &Key| Self::queued_under(&self.prefixes, &self.latest, key);
+        for key in change.set.keys().chain(&change.unset) {
+            if !self.classes.contains_key(key) && Self::covered(&self.prefixes, key) {
+                self.classes.insert(key.clone(), deliveries.of(key));
+            }
+        }
+        let classes = &self.classes;
+        let queued = |key: &Key| Self::queued_under(&self.prefixes, &self.latest, classes, key);
         let whole = wire::decoded_size(&change, |_| true);
         for key in change.set.keys().chain(&change.unset) {
-            if Self::covered(&self.prefixes, key) && Self::covered(&self.latest, key) {
+            if Self::covered(&self.prefixes, key) && Self::newest_only(&self.latest, classes, key) {
                 self.newest
                     .insert(key.clone(), (number, held_for(&change, key, whole)));
             }
@@ -622,24 +670,79 @@ impl Pushes {
                 change
             };
             let wire = size(&change, queued);
+            // Each droppable key's values beyond its bound: the oldest
+            // waiting is dropped, and counted.
+            let droppable: Vec<(Key, u32)> = change
+                .set
+                .keys()
+                .chain(&change.unset)
+                .filter(|key| queued(key))
+                .filter_map(|key| match self.classes.get(key) {
+                    Some(Delivery::Droppable { max_queued }) => Some((key.clone(), *max_queued)),
+                    _ => None,
+                })
+                .collect();
             self.queue.push_back((number, change, wire, held));
             self.queued += held;
+            for (key, max_queued) in droppable {
+                let waiting = self.waiting.entry(key.clone()).or_default();
+                waiting.push_back(number);
+                let mut over = Vec::new();
+                while waiting.len() > (max_queued as usize).max(1) {
+                    over.extend(waiting.pop_front());
+                }
+                for oldest in over {
+                    self.drop_value(oldest, &key);
+                }
+            }
         }
         // One change larger than the cap alone still goes through.
         self.queue.len() > 1 && self.queued > UnixBridge::BACKLOG_BYTES
+    }
+
+    /// Drop `key`'s value from the queued change numbered `number`, and
+    /// count it.
+    fn drop_value(&mut self, number: u64, key: &Key) {
+        let Some(at) = self.queue.iter().position(|(n, change, _, _)| {
+            *n == number && (change.set.contains_key(key) || change.unset.contains(key))
+        }) else {
+            return;
+        };
+        let (number, change, _, held) = self.queue.remove(at).expect("found");
+        self.queued -= held;
+        let classes = &self.classes;
+        let queued = |k: &Key| Self::queued_under(&self.prefixes, &self.latest, classes, k);
+        if let Some(rest) = only(change, |k| k != key && queued(k)) {
+            let held = wire::decoded_size(&rest, queued);
+            let wire = size(&rest, queued);
+            self.queued += held;
+            self.queue.insert(at, (number, rest, wire, held));
+        }
+        *self.dropped.entry(key.path.clone()).or_default() += 1;
+        self.report = true;
     }
 
     /// The next `changed` to write: the queued keys of the oldest queued
     /// change and the newest values of the keys pushed newest only, as many
     /// as fit in about [`BATCH`] bytes, or none when nothing waits.
     fn next_message(&mut self) -> Option<Box<[u8]>> {
+        // The values dropped, first: what the client is about to be sent
+        // lacks them.
+        if self.report {
+            self.report = false;
+            let unix_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos() as u64);
+            return Some(wire::encode_dropped(unix_ns, &self.dropped));
+        }
         loop {
             // A key a new subscription queues rather than pushes newest only:
             // a queued value of it is newer than the one kept from before,
             // which is dropped.
             let queue = &self.queue;
+            let classes = &self.classes;
             self.newest.retain(|key, _| {
-                !(Self::queued_under(&self.prefixes, &self.latest, key)
+                !(Self::queued_under(&self.prefixes, &self.latest, classes, key)
                     && queue.iter().any(|(_, change, _, _)| {
                         change.set.contains_key(key) || change.unset.contains(key)
                     }))
@@ -648,7 +751,8 @@ impl Pushes {
             if oldest.is_none() && self.newest.is_empty() {
                 return None;
             }
-            let queued = |key: &Key| Self::queued_under(&self.prefixes, &self.latest, key);
+            let classes = &self.classes;
+            let queued = |key: &Key| Self::queued_under(&self.prefixes, &self.latest, classes, key);
             // A step too large for one message goes in several, in order: the
             // keys that fit now, the rest back at the front of the queue.
             let mut part: Option<HashSet<Key>> = None;
@@ -715,7 +819,20 @@ impl Pushes {
                 .collect();
             let mut set = Vec::new();
             let mut unset = Vec::new();
-            if let Some((_, change, _, _)) = &oldest {
+            if let Some((number, change, _, _)) = &oldest {
+                // The droppable keys sent no longer wait.
+                for key in change
+                    .set
+                    .keys()
+                    .chain(&change.unset)
+                    .filter(|key| queued(key) && in_part(key))
+                {
+                    if let Some(waiting) = self.waiting.get_mut(key) {
+                        if waiting.front() == Some(number) {
+                            waiting.pop_front();
+                        }
+                    }
+                }
                 for (key, value) in change
                     .set
                     .iter()
@@ -887,6 +1004,13 @@ impl Bridge for UnixBridge {
         Box::pin(inbound.take_until(stopped))
     }
 
+    /// Each connection drops, beyond their bound, the waiting values of the
+    /// keys their publisher states droppable, and pushes only the newest of
+    /// those it states latest; it tells its client what it dropped.
+    fn deliveries(&mut self, deliveries: Deliveries) {
+        *self.shared.deliveries.write().expect("never poisoned") = deliveries;
+    }
+
     /// Hand the change to the connections, which encode and write what each
     /// subscribed to on their own tasks: the step copies it once and writes
     /// nothing. The runtime sends only while a connection subscribes to
@@ -940,6 +1064,121 @@ mod tests {
             .collect()
     }
 
+    /// Deliveries stating the camera's frames `camera`, every other key
+    /// reliable.
+    fn camera(camera: Delivery) -> Deliveries {
+        Deliveries::new(move |key| {
+            if key.path.starts_with("camera/") {
+                camera
+            } else {
+                Delivery::Reliable
+            }
+        })
+    }
+
+    /// A key its publisher states droppable keeps at most its bound of values
+    /// waiting: a client behind by many steps is sent every step's reliable
+    /// keys, in order, the droppable key's last values, and first a report of
+    /// how many it dropped.
+    #[test]
+    fn droppable_keys_keep_their_bound_and_count_drops() {
+        let (changes, _) = broadcast::channel(BROADCAST);
+        let mut pushes = Pushes::default();
+        pushes.subscribe(vec!["".into()], vec![], &changes);
+        let deliveries = camera(Delivery::Droppable { max_queued: 2 });
+        for i in 0..10 {
+            assert!(!pushes.queue(step(i, 1 << 20), &deliveries));
+        }
+        assert!(
+            pushes.queued < 3 << 20,
+            "two frames wait: {}",
+            pushes.queued
+        );
+        let first = pushes.next_message().expect("a report first");
+        match decode_message(&first).unwrap() {
+            Message::Dropped { unix_ns, counts } => {
+                assert!(unix_ns > 0);
+                assert_eq!(counts, vec![("camera/frame".to_string(), 8)]);
+            }
+            other => panic!("a drop report, not {other:?}"),
+        }
+        let sent = drain(&mut pushes);
+        let stamps: Vec<_> = sent
+            .iter()
+            .filter_map(|c| c.set.get(&Key::from("dcm/stamp")).cloned().flatten())
+            .collect();
+        assert_eq!(
+            stamps,
+            (0..10).map(Value::U32).collect::<Vec<_>>(),
+            "every stamp, in order"
+        );
+        let frames: Vec<_> = sent
+            .iter()
+            .filter_map(|c| c.set.get(&Key::from("camera/frame")).cloned().flatten())
+            .collect();
+        assert_eq!(
+            frames,
+            vec![
+                Value::ArrayU8(vec![8; 1 << 20]),
+                Value::ArrayU8(vec![9; 1 << 20])
+            ],
+            "the last two frames"
+        );
+        assert_eq!(pushes.queued, 0);
+        // Sent, they wait no more: the next frames start a new count of
+        // waiting, the dropped ones add to the report.
+        for i in 10..13 {
+            assert!(!pushes.queue(step(i, 16), &deliveries));
+        }
+        match decode_message(&pushes.next_message().unwrap()).unwrap() {
+            Message::Dropped { counts, .. } => {
+                assert_eq!(counts, vec![("camera/frame".to_string(), 9)]);
+            }
+            other => panic!("a drop report, not {other:?}"),
+        }
+    }
+
+    /// A droppable key a client reads in time loses nothing and is reported
+    /// nothing.
+    #[test]
+    fn a_client_in_time_drops_nothing() {
+        let (changes, _) = broadcast::channel(BROADCAST);
+        let mut pushes = Pushes::default();
+        pushes.subscribe(vec!["".into()], vec![], &changes);
+        let deliveries = camera(Delivery::Droppable { max_queued: 1 });
+        for i in 0..5 {
+            assert!(!pushes.queue(step(i, 64), &deliveries));
+            let sent = drain(&mut pushes);
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].set.contains_key(&Key::from("camera/frame")));
+        }
+        assert!(pushes.dropped.is_empty());
+    }
+
+    /// A key its publisher states latest is pushed newest only, as a client
+    /// asking it would have it.
+    #[test]
+    fn latest_keys_are_pushed_newest_only() {
+        let (changes, _) = broadcast::channel(BROADCAST);
+        let mut pushes = Pushes::default();
+        pushes.subscribe(vec!["".into()], vec![], &changes);
+        let deliveries = camera(Delivery::Latest);
+        for i in 0..50 {
+            assert!(!pushes.queue(step(i, 1 << 20), &deliveries));
+        }
+        let sent = drain(&mut pushes);
+        let frames: Vec<_> = sent
+            .iter()
+            .filter_map(|c| c.set.get(&Key::from("camera/frame")))
+            .collect();
+        assert_eq!(frames, [&Some(Value::ArrayU8(vec![49; 1 << 20]))]);
+        assert_eq!(sent.len(), 50, "every stamp");
+        assert!(
+            pushes.dropped.is_empty(),
+            "latest replaces, it does not report"
+        );
+    }
+
     /// A connection holds a receiver of the device's changes only while it
     /// subscribes to something, so an idle one pins none of them.
     #[test]
@@ -964,7 +1203,10 @@ mod tests {
         let mut pushes = Pushes::default();
         pushes.subscribe(vec!["".into()], vec!["camera".into()], &changes);
         for i in 0..100 {
-            assert!(!pushes.queue(step(i, 1 << 20)), "frames are not counted");
+            assert!(
+                !pushes.queue(step(i, 1 << 20), &Deliveries::default()),
+                "frames are not counted"
+            );
         }
         assert!(
             pushes.queued < 100 * 256,
@@ -993,7 +1235,10 @@ mod tests {
         let (changes, _) = broadcast::channel(BROADCAST);
         let mut pushes = Pushes::default();
         pushes.subscribe(vec!["".into()], vec![], &changes);
-        assert!(!pushes.queue(step(0, UnixBridge::BACKLOG_BYTES + 1)));
+        assert!(!pushes.queue(
+            step(0, UnixBridge::BACKLOG_BYTES + 1),
+            &Deliveries::default()
+        ));
         let sent = drain(&mut pushes);
         assert_eq!(
             sent.iter().map(|c| c.set.len()).sum::<usize>(),
@@ -1004,9 +1249,15 @@ mod tests {
         let frame = 1 << 20;
         let fits = UnixBridge::BACKLOG_BYTES / (frame + 64);
         for i in 0..fits as u32 {
-            assert!(!pushes.queue(step(i, frame)), "{i} frames fit");
+            assert!(
+                !pushes.queue(step(i, frame), &Deliveries::default()),
+                "{i} frames fit"
+            );
         }
-        assert!(pushes.queue(step(0, frame)), "one frame more does not");
+        assert!(
+            pushes.queue(step(0, frame), &Deliveries::default()),
+            "one frame more does not"
+        );
     }
 
     /// A new subscription applies to what waits: a key it no longer covers is
@@ -1017,7 +1268,7 @@ mod tests {
         let mut pushes = Pushes::default();
         pushes.subscribe(vec!["".into()], vec![], &changes);
         for i in 0..3 {
-            pushes.queue(step(i, 4));
+            pushes.queue(step(i, 4), &Deliveries::default());
         }
         pushes.subscribe(vec!["camera".into()], vec!["camera".into()], &changes);
         let sent = drain(&mut pushes);
@@ -1045,7 +1296,7 @@ mod tests {
         let mut pushes = Pushes::default();
         pushes.subscribe(vec!["".into()], vec!["camera".into()], &changes);
         for i in 0..3 {
-            pushes.queue(step(i, 1 << 20));
+            pushes.queue(step(i, 1 << 20), &Deliveries::default());
         }
         for (_, change, _, _) in &pushes.queue {
             assert_eq!(
@@ -1068,20 +1319,20 @@ mod tests {
         let mut pushes = Pushes::default();
         pushes.subscribe(vec!["".into()], vec!["camera".into()], &changes);
         for i in 0..3 {
-            pushes.queue(step(i, 4));
+            pushes.queue(step(i, 4), &Deliveries::default());
         }
         pushes.subscribe(vec!["".into()], vec![], &changes);
         assert_eq!(frames(&drain(&mut pushes)), [2]);
 
         for i in 0..3 {
-            pushes.queue(step(i, 4));
+            pushes.queue(step(i, 4), &Deliveries::default());
         }
         pushes.subscribe(vec!["".into()], vec![], &changes);
-        pushes.queue(step(3, 4));
+        pushes.queue(step(3, 4), &Deliveries::default());
         pushes.subscribe(vec!["".into()], vec!["camera".into()], &changes);
-        pushes.queue(step(4, 4));
+        pushes.queue(step(4, 4), &Deliveries::default());
         pushes.subscribe(vec!["".into()], vec![], &changes);
-        pushes.queue(step(5, 4));
+        pushes.queue(step(5, 4), &Deliveries::default());
         let sent = drain(&mut pushes);
         let mut seen = frames(&sent);
         let sorted = {
@@ -1102,7 +1353,7 @@ mod tests {
         let mut pushes = Pushes::default();
         pushes.subscribe(vec!["".into()], vec![], &changes);
         for i in 0..3 {
-            pushes.queue(step(i, 4));
+            pushes.queue(step(i, 4), &Deliveries::default());
         }
         pushes.subscribe(vec!["".into()], vec!["face".into()], &changes);
         assert_eq!(frames(&drain(&mut pushes)), [0, 1, 2]);
@@ -1149,7 +1400,7 @@ mod tests {
                 Some(Value::ArrayU8(vec![i as u8; 1 << 20])),
             );
             let change = Arc::new(change);
-            pushes.queue(change.clone());
+            pushes.queue(change.clone(), &Deliveries::default());
             let (_, held) = &pushes.newest[&Key::from("camera/frame")];
             assert!(Arc::ptr_eq(held, &change), "the frame is not copied");
         }
@@ -1174,7 +1425,7 @@ mod tests {
                 Some(Value::ArrayU8(vec![1; BATCH / 2 + 1])),
             );
         }
-        pushes.queue(Arc::new(change));
+        pushes.queue(Arc::new(change), &Deliveries::default());
         let sent: Vec<_> = std::iter::from_fn(|| pushes.next_message()).collect();
         assert_eq!(sent.len(), 2, "one frame each");
         assert!(sent.iter().all(|m| m.len() <= wire::MAX_MESSAGE_LEN));
@@ -1194,7 +1445,7 @@ mod tests {
                 Key::from(format!("log/{side}").as_str()),
                 Some(Value::ArrayString(vec![String::new(); strings])),
             );
-            pushes.queue(Arc::new(change));
+            pushes.queue(Arc::new(change), &Deliveries::default());
         }
         let sent: Vec<_> = std::iter::from_fn(|| pushes.next_message()).collect();
         assert_eq!(sent.len(), 2, "one array each");
@@ -1216,7 +1467,7 @@ mod tests {
             Key::from("units"),
             Some(Value::ArrayValue(vec![Value::Unit; 1 << 16])),
         );
-        pushes.queue(Arc::new(change));
+        pushes.queue(Arc::new(change), &Deliveries::default());
         assert!(pushes.queued >= (1 << 16) * std::mem::size_of::<Value>());
     }
 
@@ -1234,8 +1485,8 @@ mod tests {
                 Some(Value::ArrayU8(vec![1; BATCH / 2 + 1])),
             );
         }
-        pushes.queue(Arc::new(change));
-        pushes.queue(step(7, 4));
+        pushes.queue(Arc::new(change), &Deliveries::default());
+        pushes.queue(step(7, 4), &Deliveries::default());
         let sent: Vec<_> = std::iter::from_fn(|| pushes.next_message()).collect();
         assert!(sent.iter().all(|m| m.len() <= wire::MAX_MESSAGE_LEN));
         let decoded: Vec<StateChange> = sent
@@ -1284,9 +1535,9 @@ mod tests {
             );
             Arc::new(change)
         };
-        pushes.queue(frame(1));
+        pushes.queue(frame(1), &Deliveries::default());
         pushes.subscribe(vec!["".into()], vec![], &changes);
-        pushes.queue(frame(2));
+        pushes.queue(frame(2), &Deliveries::default());
         assert_eq!(frames(&drain(&mut pushes)), [2]);
     }
 

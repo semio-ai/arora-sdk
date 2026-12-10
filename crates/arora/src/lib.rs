@@ -1487,7 +1487,22 @@ impl AroraBuilder {
         // endpoint silently.
         let mut bridges = self.bridges;
         let mut inbound = SelectAll::new();
+        // How each key is delivered to a remote that falls behind, as its
+        // meta states it, the store resolving the key's own and its
+        // prefixes': a bridge asks once per key.
+        let deliveries = {
+            let store = store.clone_box();
+            arora_bridge::Deliveries::new(move |key| {
+                store
+                    .meta(std::slice::from_ref(key))
+                    .pop()
+                    .flatten()
+                    .and_then(|meta| meta.delivery)
+                    .unwrap_or_default()
+            })
+        };
         for (endpoint, bridge) in bridges.iter_mut().enumerate() {
+            bridge.deliveries(deliveries.clone());
             let disconnected = stream::once(async {
                 Inbound::DeviceInfo(Err(BridgeError::Disconnected(
                     "the endpoint's inbound stream ended".into(),

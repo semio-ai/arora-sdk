@@ -4,6 +4,16 @@ All notable changes to `arora-types`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [3.12.0] - Unreleased
+
+### Added
+
+- `KeyMeta::delivery` and `Delivery`: how a bridge delivers a key's changes
+  to a client that falls behind, stated by the key's publisher, on the key
+  or a prefix: `Reliable` (every change, the default), `Latest` (only the
+  newest) or `Droppable { max_queued }` (at most that many waiting per
+  client, the oldest dropped beyond). `KeyMeta::delivered` states it.
+
 ## [3.11.0] - Unreleased
 
 ### Added

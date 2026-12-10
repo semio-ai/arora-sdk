@@ -4,6 +4,15 @@ All notable changes to `arora-bridge`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [6.5.0] - Unreleased
+
+### Added
+
+- `Bridge::deliveries` and `Deliveries`: how each key is delivered to a
+  client that falls behind, as its meta's `Delivery` states it; the runtime
+  hands it to every bridge once, and a bridge that keeps clients' queues
+  applies it per client. The default ignores it.
+
 ## [6.4.0] - 2026-11-18
 
 ### Added

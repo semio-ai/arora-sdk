@@ -4,6 +4,19 @@ All notable changes to `arora-bridge-unix`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - Unreleased
+
+### Added
+
+- Delivery classes: each connection applies the `Delivery` its keys' meta
+  states (`arora-types` 3.12), handed by the device (`Bridge::deliveries`,
+  `arora-bridge` 6.5). A `latest` key is pushed newest only; at most
+  `max_queued` values of a `droppable` key wait for a connection, the oldest
+  dropped beyond it.
+- The `dropped` message (kind 67): by key, the values a connection dropped
+  since it opened, and the device's wall-clock time, sent before the next
+  `changed`; `UnixClient::dropped` keeps the latest (`Dropped`).
+
 ## [0.1.0] - 2026-11-17
 
 ### Added
