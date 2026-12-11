@@ -1,0 +1,187 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "arora-robot-suite synthetic fixture"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "palm",
+      "children": [
+        1
+      ],
+      "extensions": {
+        "RobotData": {
+          "id": "palm",
+          "name": "palm",
+          "rig": {
+            "chains": [
+              {
+                "id": "finger",
+                "kind": "serial",
+                "label": "Finger",
+                "root": {
+                  "node": "palm"
+                },
+                "tip": {
+                  "node": "fingertip"
+                },
+                "target": {
+                  "address": "finger/tip/target.position",
+                  "type": "position",
+                  "label": "Finger target",
+                  "frame": "root",
+                  "units": {
+                    "position": "m"
+                  }
+                },
+                "solver": {
+                  "rotationWeight": 0.2,
+                  "positionTolerance": 0.00001,
+                  "rotationTolerance": 0.0001
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "wrist",
+      "extensions": {
+        "RobotData": {
+          "id": "wrist",
+          "name": "wrist",
+          "type": "continuous",
+          "axis": {
+            "x": 1,
+            "y": 0,
+            "z": 0
+          },
+          "features": {
+            "jointValue": {
+              "value": {
+                "id": "wrist",
+                "default": 0.7,
+                "constraints": {
+                  "min": -1,
+                  "max": 1
+                }
+              }
+            }
+          }
+        }
+      },
+      "children": [
+        2
+      ]
+    },
+    {
+      "name": "knuckle-mount",
+      "translation": [
+        0,
+        0,
+        0.05
+      ],
+      "children": [
+        3
+      ]
+    },
+    {
+      "name": "knuckle",
+      "extensions": {
+        "RobotData": {
+          "id": "knuckle",
+          "name": "knuckle",
+          "type": "revolute",
+          "axis": {
+            "x": 0,
+            "y": 1,
+            "z": 0
+          },
+          "features": {
+            "jointValue": {
+              "value": {
+                "id": "grip",
+                "default": 0.5,
+                "constraints": {
+                  "min": 0,
+                  "max": 1.2
+                }
+              }
+            }
+          }
+        }
+      },
+      "children": [
+        4
+      ]
+    },
+    {
+      "name": "phalanx",
+      "translation": [
+        0,
+        0,
+        0.04
+      ],
+      "children": [
+        5
+      ]
+    },
+    {
+      "name": "tip-joint",
+      "extensions": {
+        "RobotData": {
+          "id": "tip-joint",
+          "name": "tip-joint",
+          "type": "revolute",
+          "axis": {
+            "x": 0,
+            "y": 1,
+            "z": 0
+          },
+          "features": {
+            "jointValue": {
+              "value": {
+                "id": "grip",
+                "default": 0,
+                "constraints": {
+                  "min": 0,
+                  "max": 2.5
+                }
+              }
+            }
+          },
+          "mimicTransform": {
+            "multiplier": 2,
+            "offset": 0.1
+          }
+        }
+      },
+      "children": [
+        6
+      ]
+    },
+    {
+      "name": "fingertip",
+      "translation": [
+        0,
+        0,
+        0.03
+      ],
+      "extensions": {
+        "RobotData": {
+          "id": "fingertip",
+          "name": "fingertip"
+        }
+      }
+    }
+  ]
+}

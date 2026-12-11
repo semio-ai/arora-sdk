@@ -1,0 +1,68 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "arora-robot-suite synthetic fixture"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "base",
+      "children": [
+        1
+      ],
+      "extensions": {
+        "RobotData": {
+          "id": "base",
+          "name": "base"
+        }
+      }
+    },
+    {
+      "name": "spin",
+      "extensions": {
+        "RobotData": {
+          "id": "spin",
+          "name": "spin",
+          "type": "continuous",
+          "axis": {
+            "x": 0,
+            "y": 0,
+            "z": 1
+          },
+          "features": {
+            "jointValue": {
+              "value": {
+                "id": "spin",
+                "default": 0
+              }
+            }
+          }
+        }
+      },
+      "children": [
+        2
+      ]
+    },
+    {
+      "name": "plate",
+      "translation": [
+        0,
+        0,
+        0.02
+      ],
+      "extensions": {
+        "RobotData": {
+          "id": "plate",
+          "name": "plate"
+        }
+      }
+    }
+  ]
+}
