@@ -300,6 +300,27 @@ recorded.
 |---|---|---|
 | `<joint>/target` | solve | the HAL input the rig writes for the joint, by its animatable's id |
 
+`rig/bundle-defaults` and `rig/bundle-inputs` are what a family's rig
+behavior writes to the robot's HAL inputs, for a robot whose rig its
+family's device bundle carries ([`bundle/`](#bundle)): the device runs the
+bundle's behavior and guests, as its real device does. Each case runs 60
+ticks of 16 ms, as the rig cases above do, and records after tick 1 and after
+tick 60. A rig behavior writes no target before its inputs are written, so
+its rest is no case.
+
+| Case | Inputs |
+|---|---|
+| `bundle-defaults` | every input of the rig file at its default |
+| `bundle-inputs` | every input of the rig file at its own rising fraction of its range, in the rig file's order |
+
+| Input | Value |
+|---|---|
+| `<input>` | an input of the bundle's rig file, under its key (`reachy/head/root_target/x`) |
+
+| Output | Kind | Value |
+|---|---|---|
+| `<target>` | solve | the joint target the rig behavior writes, under the key the rig file names (`stewart_1/target.position`) |
+
 `rig/face-rest` and `rig/face-inputs` are what a face's graph writes for each
 of the face's animatables, for a face whose file carries Vizij's graphs (its
 `VIZIJ_bundle`): the inputs of the `vizij-face` profile, through the face's
