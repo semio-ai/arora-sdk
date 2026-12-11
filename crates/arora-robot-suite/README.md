@@ -269,8 +269,9 @@ rig writes to its HAL inputs, for a robot whose file carries a rig. Each
 case starts from the robot at rest, writes its inputs before its first tick,
 and runs 60 ticks of 16 ms (`period` 0.016), recording every rig joint's HAL
 input after tick 1 (step `tick-1`) and after tick 60 (`tick-60`): what the
-rig does at once, and where its tracking, the joints' declared speeds and
-its clearance take it.
+rig does at once, and where its tracking and its clearance take it. The
+rig runs under its default playback limits: collision on, speed off
+([`limits/`](#limits-cases) applies the others).
 
 A pose gives each joint its own fraction of its range: joint `i` of the
 robot's `n`, in the chains' order, sits at `0.3 + 0.4 (i + ½) / n` of its
@@ -349,3 +350,62 @@ tick 1 and after tick 60.
 | Output | Kind | Value |
 |---|---|---|
 | `<animatable>` | closed-form | what the graph writes for the animatable, by its RobotData id: a number, or a structured value's components in order (`x`, `y`, `z`, `w`, or `r`, `g`, `b`, `a`) |
+
+### Limits cases
+
+`limits/pass-pose`, `limits/pass-fast` and `limits/pass-beyond` are what
+Studio's animation pass finds on short tracks of every joint animatable, for
+a robot with joints: each track judged against the limits its joint declares
+(`static/model`'s `joints/<joint>/limits`), as Studio judges an animation
+before the robot plays it. A track runs from its joint's default at 0 ms to
+one value, both keypoints with no transition stated, which an animation eases
+cubically. The pass plays the tracks for as long as they run, samples them
+every 10 ms and takes rates over a 20 ms control period (`period` 0.02). It
+checks position, velocity, acceleration and jerk, not torque.
+
+| Case | Each track |
+|---|---|
+| `pass-pose` | to its joint's rising fraction of its range in 1 s, as the rig cases' pose puts it |
+| `pass-fast` | the same, in 50 ms |
+| `pass-beyond` | in 1 s, 0.1 past its joint's maximum bound for an even index, past its minimum for an odd one |
+
+| Input | Value |
+|---|---|
+| `tracks/<animatable>` | the track's keypoints, `[ms, value]` each |
+
+| Output | Kind | Value |
+|---|---|---|
+| `violations` | exact | each interval in which a joint breaks a limit, `{ kind, joint }`, by joint, then kind, then time: `kind` is `upper`, `lower`, `velocity`, `acceleration` or `jerk`, and `joint` the joint's animatable |
+| `peaks` | closed-form | each such interval's `startMs` and `endMs`, its worst value `peak` at `peakMs`, and the `limit`, in the same order |
+| `clearance` | exact | for a rig that declares clearance between links: each run of samples in which a pair of links breaches its clearance, `{ links, overlapping, first, last }`, by its first sample; sample `k` is at `k` × 10 ms, and `overlapping` says whether the links overlap or only come within the pair's gap |
+
+`limits/unlimited`, `limits/collision`, `limits/velocity` and `limits/both`
+are how a robot's rig resolves a pose its playback limits refuse, for a
+robot whose file carries a rig: `rig/maximum`'s inputs written under each
+combination of the two limits. With `collision`, a serial chain moves toward
+its pose only as far as the rig's clearance allows; with `velocity`, each of
+its joints moves within its declared speed and acceleration. A rig with a
+joint that declares no speed records neither case that limits speed. Each
+case runs and records as the rig cases do.
+
+| Input | Value |
+|---|---|
+| `limits/collision`, `limits/velocity` | whether the limit applies; Studio sets them on the robot, not through a key |
+| `joints/<joint>` | as in `rig/maximum` |
+
+| Output | Kind | Value |
+|---|---|---|
+| `<joint>/target` | solve | as in the rig cases |
+| `held` | exact | the chains the limits hold at their last pose, their motion paused, by chain id |
+
+`limits/bundle-unlimited`, `limits/bundle-collision`,
+`limits/bundle-velocity` and `limits/bundle-both` are the same for a robot
+whose rig its family's device bundle carries, where the bundle's emulation
+file declares the device's limit switches (its `steps.limit`):
+`rig/bundle-maximum`'s inputs, with the switches at each combination the
+file accepts. They record as `rig/bundle-maximum` does.
+
+| Input | Value |
+|---|---|
+| `<switch>` | a limit switch, under its key and at the value the emulation file gives for on or off (`reachy/head/keep_within_limits`, `reachy/head/limit_speed`) |
+| `<input>` | as in `rig/bundle-maximum` |

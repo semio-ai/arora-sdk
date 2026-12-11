@@ -173,7 +173,8 @@ pub enum Kind {
     Keys,
     /// A Rig case: the robot's inputs to its HAL inputs.
     Rig,
-    /// A Limits case: limit verdicts on a short trajectory.
+    /// A Limits case: limit verdicts on a short trajectory, or how a pose
+    /// the limits refuse resolves.
     Limits,
     /// A Post-HAL case: the robot's HAL inputs to what the device sends its
     /// motors.
