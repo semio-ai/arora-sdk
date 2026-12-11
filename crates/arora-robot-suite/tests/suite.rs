@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use arora_robot_suite::{run, Arora};
+use arora_robot_suite::{arora, run};
 
 fn check(root: &Path) {
-    let report = run(root, &Arora).unwrap_or_else(|error| panic!("{}: {error:#}", root.display()));
+    let report = run(root, arora).unwrap_or_else(|error| panic!("{}: {error:#}", root.display()));
     assert!(report.ok(), "{}: {report}", root.display());
     println!("{}: {report}", root.display());
 }

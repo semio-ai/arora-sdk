@@ -23,7 +23,7 @@ pub struct Fixture {
     pub id: String,
     /// `robot.json`.
     pub robot: Robot,
-    /// The glTF JSON of `model.min.glb`.
+    /// `model.min.gltf`: the robot's glTF JSON.
     pub model: Json,
     /// What recorded the cases: a tool and the commit it ran, or `hand` for
     /// cases written by hand.
@@ -154,6 +154,61 @@ impl fmt::Display for Level {
     }
 }
 
+/// What a case checks, which an implementation matches on to run it.
+///
+/// A static case's kind is its name, and a static case named otherwise fails
+/// the load: a misspelt name is caught there, never read as a case an
+/// implementation does not run. A case of another level is of its level's
+/// kind, and its name is free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    /// `static/chains`: the chains of the model's rig, and each serial
+    /// chain's joints with their limits and defaults.
+    Chains,
+    /// `static/model`: the robot as a simulation reads it, its links and
+    /// joints with their limits and physics.
+    Model,
+    /// `static/keys`: the device key of each joint's animatable, and the key
+    /// meta its input and feedback carry.
+    Keys,
+    /// A Rig case: the robot's inputs to its HAL inputs.
+    Rig,
+    /// A Limits case: limit verdicts on a short trajectory.
+    Limits,
+    /// A Post-HAL case: the robot's HAL inputs to what the device sends its
+    /// motors.
+    PostHal,
+}
+
+impl Kind {
+    /// The kind of the case of `level` named `name`.
+    fn of(level: Level, name: &str) -> Result<Kind, String> {
+        Ok(match (level, name) {
+            (Level::Static, "chains") => Kind::Chains,
+            (Level::Static, "model") => Kind::Model,
+            (Level::Static, "keys") => Kind::Keys,
+            (Level::Static, _) => {
+                return Err(format!(
+                    "case `static/{name}`: a static case is `chains`, `model` or `keys`"
+                ))
+            }
+            (Level::Rig, _) => Kind::Rig,
+            (Level::Limits, _) => Kind::Limits,
+            (Level::PostHal, _) => Kind::PostHal,
+        })
+    }
+
+    /// The level of a case of this kind.
+    pub fn level(self) -> Level {
+        match self {
+            Kind::Chains | Kind::Model | Kind::Keys => Level::Static,
+            Kind::Rig => Level::Rig,
+            Kind::Limits => Level::Limits,
+            Kind::PostHal => Level::PostHal,
+        }
+    }
+}
+
 /// How an output is compared with its record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -213,14 +268,23 @@ pub type Outputs = BTreeMap<ValueKind, BTreeMap<String, Json>>;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawCase")]
 pub struct Case {
-    pub level: Level,
-    /// Unique within its level; it never holds a `/`.
+    /// What it checks; its level is its kind's.
+    pub kind: Kind,
+    /// Unique within its level; it never holds a `/`. A static case's is its
+    /// kind's name.
     pub name: String,
     /// How long one tick lasts, in seconds; `None` for a case whose outputs
     /// do not depend on time.
     pub period: Option<f64>,
     /// Its steps, in the order they run; at least one.
     pub steps: Vec<Step>,
+}
+
+impl Case {
+    /// The case's level.
+    pub fn level(&self) -> Level {
+        self.kind.level()
+    }
 }
 
 /// One step of a case: inputs written, ticks run, and what the robot gave
@@ -279,6 +343,7 @@ impl TryFrom<RawCase> for Case {
     type Error = String;
 
     fn try_from(raw: RawCase) -> Result<Case, String> {
+        let kind = Kind::of(raw.level, &raw.name)?;
         let steps = match (raw.outputs, raw.steps) {
             (Some(outputs), None) => vec![Step {
                 inputs: raw.inputs,
@@ -315,7 +380,7 @@ impl TryFrom<RawCase> for Case {
             }
         };
         Ok(Case {
-            level: raw.level,
+            kind,
             name: raw.name,
             period: raw.period,
             steps,
@@ -333,7 +398,7 @@ struct CasesFile {
 }
 
 impl Fixture {
-    /// The fixture in `dir`: its `robot.json`, `model.min.glb` and
+    /// The fixture in `dir`: its `robot.json`, `model.min.gltf` and
     /// `cases.json`, each checked.
     pub fn load(dir: &Path) -> Result<Fixture> {
         let id = dir
@@ -348,9 +413,8 @@ impl Fixture {
             tolerances.iter().all(|t| t.is_finite() && *t >= 0.0),
             "robot.json's tolerances must be finite and not negative"
         );
-        let path = dir.join("model.min.glb");
-        let glb = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let model = model_json(&glb).context("model.min.glb")?;
+        let model: Json = read_json(&dir.join("model.min.gltf"))?;
+        check_model(&model).context("model.min.gltf")?;
         check_bundle(&dir.join("bundle"), robot.bundle.as_ref())?;
         let file: CasesFile = read_json(&dir.join("cases.json"))?;
         check_format("cases.json", file.format)?;
@@ -366,7 +430,7 @@ impl Fixture {
 
     /// `case`'s id: `<robot>/<level>/<case>`.
     pub fn case_id(&self, case: &Case) -> String {
-        format!("{}/{}/{}", self.id, case.level, case.name)
+        format!("{}/{}/{}", self.id, case.level(), case.name)
     }
 }
 
@@ -402,38 +466,19 @@ pub(crate) fn check_format(file: &str, format: u32) -> Result<()> {
     Ok(())
 }
 
-/// The glTF JSON of a fixture's model.
-///
-/// The model must be a binary glTF holding its JSON chunk alone, with no
-/// buffer pointing to data: a fixture keeps no mesh or texture data, so no
-/// third-party geometry enters a fixtures repo. Buffer declarations, their
-/// data dropped, may stay.
-pub(crate) fn model_json(glb: &[u8]) -> Result<Json> {
-    ensure!(glb.len() >= 20 && &glb[..4] == b"glTF", "not a binary glTF");
-    let word = |at: usize| u32::from_le_bytes(glb[at..at + 4].try_into().unwrap()) as usize;
-    ensure!(word(4) == 2, "glTF version {}, not 2", word(4));
-    ensure!(
-        word(8) == glb.len(),
-        "its header gives {} bytes, and it has {}",
-        word(8),
-        glb.len()
-    );
-    ensure!(&glb[16..20] == b"JSON", "its first chunk is not JSON");
-    let end = 20 + word(12);
-    ensure!(end <= glb.len(), "its JSON chunk runs past its end");
-    ensure!(
-        end == glb.len(),
-        "it holds binary data after its JSON; a fixture keeps the JSON alone"
-    );
-    let json: Json = serde_json::from_slice(&glb[20..end]).context("its JSON does not parse")?;
-    let buffers = json["buffers"].as_array().into_iter().flatten();
-    if let Some(i) = buffers
-        .into_iter()
-        .position(|buffer| buffer.get("uri").is_some())
-    {
-        bail!("its buffer {i} points to data; a fixture keeps no buffer data");
+/// Checks a fixture's model, a glTF document: a JSON object in which no
+/// buffer and no image points to data, a file or a `data:` URI. A fixture
+/// keeps no mesh or texture data, so no third-party geometry enters a
+/// fixtures repo. Buffer declarations, their data dropped, may stay.
+fn check_model(model: &Json) -> Result<()> {
+    ensure!(model.is_object(), "a glTF document is a JSON object");
+    for (field, item) in [("buffers", "buffer"), ("images", "image")] {
+        let items = model[field].as_array().into_iter().flatten();
+        if let Some(i) = items.into_iter().position(|it| it.get("uri").is_some()) {
+            bail!("its {item} {i} points to data; a fixture keeps no mesh or texture data");
+        }
     }
-    Ok(json)
+    Ok(())
 }
 
 /// Checks that the `bundle/` folder `folder` is there exactly when
@@ -482,16 +527,16 @@ fn check_bundle(folder: &Path, bundle: Option<&Bundle>) -> Result<()> {
 fn check_cases(cases: &[Case]) -> Result<()> {
     let mut names = BTreeSet::new();
     for case in cases {
-        let id = format!("{}/{}", case.level, case.name);
+        let id = format!("{}/{}", case.level(), case.name);
         ensure!(
             !case.name.is_empty() && !case.name.contains('/'),
             "case `{id}`: a name is not empty and holds no `/`"
         );
         ensure!(
-            names.insert((case.level, case.name.as_str())),
+            names.insert((case.level(), case.name.as_str())),
             "two cases are `{id}`"
         );
-        if case.level == Level::Static {
+        if case.level() == Level::Static {
             let [step] = case.steps.as_slice() else {
                 bail!("case `{id}`: a static case has no steps");
             };
@@ -577,21 +622,6 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    /// `json` as a binary glTF holding its JSON chunk alone.
-    pub(crate) fn glb(json: &Json) -> Vec<u8> {
-        let mut text = serde_json::to_vec(json).unwrap();
-        while !text.len().is_multiple_of(4) {
-            text.push(b' ');
-        }
-        let mut glb = b"glTF".to_vec();
-        glb.extend(2u32.to_le_bytes());
-        glb.extend((20 + text.len() as u32).to_le_bytes());
-        glb.extend((text.len() as u32).to_le_bytes());
-        glb.extend(b"JSON");
-        glb.extend(text);
-        glb
-    }
-
     #[test]
     fn hidden_entries_of_robots_are_skipped() {
         let root = tempfile::tempdir().unwrap();
@@ -606,22 +636,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_model_keeps_its_json_alone() {
+    fn a_model_keeps_no_data() {
         let model = json!({"asset": {"version": "2.0"}, "buffers": [{"byteLength": 64}]});
-        assert_eq!(model_json(&glb(&model)).unwrap(), model);
+        assert!(check_model(&model).is_ok());
 
-        let mut with_bin = glb(&model);
-        with_bin.extend(8u32.to_le_bytes());
-        with_bin.extend(b"BIN\0");
-        with_bin.extend([0; 8]);
-        let total = with_bin.len() as u32;
-        with_bin[8..12].copy_from_slice(&total.to_le_bytes());
-        let error = model_json(&with_bin).unwrap_err().to_string();
-        assert!(error.contains("binary data"), "{error}");
+        let pointing =
+            json!({"buffers": [{"byteLength": 64}, {"byteLength": 8, "uri": "data.bin"}]});
+        let error = check_model(&pointing).unwrap_err().to_string();
+        assert!(error.contains("buffer 1 points to data"), "{error}");
 
-        let pointing = json!({"buffers": [{"byteLength": 64, "uri": "data.bin"}]});
-        let error = model_json(&glb(&pointing)).unwrap_err().to_string();
-        assert!(error.contains("buffer 0 points to data"), "{error}");
+        let textured = json!({"images": [{"uri": "data:image/png;base64,AAAA"}]});
+        let error = check_model(&textured).unwrap_err().to_string();
+        assert!(error.contains("image 0 points to data"), "{error}");
+
+        let error = check_model(&json!([])).unwrap_err().to_string();
+        assert!(error.contains("a JSON object"), "{error}");
     }
 
     #[test]
@@ -678,8 +707,8 @@ pub(crate) mod tests {
         };
         let one = json!({"exact": {"a": 1}});
         assert!(check_cases(&[
-            case("static", "a", one.clone()),
-            case("rig", "a", one.clone())
+            case("static", "chains", one.clone()),
+            case("rig", "chains", one.clone())
         ])
         .is_ok());
 
@@ -695,10 +724,35 @@ pub(crate) mod tests {
             .to_string();
         assert!(error.contains("under two value kinds"), "{error}");
 
-        let mut fed = case("static", "a", one);
+        let mut fed = case("static", "keys", one);
         fed.steps[0].inputs = json!({"x": 1});
         let error = check_cases(&[fed]).unwrap_err().to_string();
         assert!(error.contains("no inputs"), "{error}");
+    }
+
+    #[test]
+    fn a_static_case_is_named_for_its_kind() {
+        let kind = |level: &str, name: &str| {
+            serde_json::from_value::<Case>(json!({
+                "level": level, "name": name, "outputs": {"exact": {"a": 1}}
+            }))
+            .map(|case| (case.kind, case.level()))
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(kind("static", "chains"), Ok((Kind::Chains, Level::Static)));
+        assert_eq!(kind("static", "model"), Ok((Kind::Model, Level::Static)));
+        assert_eq!(kind("static", "keys"), Ok((Kind::Keys, Level::Static)));
+        assert_eq!(kind("rig", "reach"), Ok((Kind::Rig, Level::Rig)));
+        assert_eq!(kind("limits", "chains"), Ok((Kind::Limits, Level::Limits)));
+        assert_eq!(
+            kind("post-hal", "middle"),
+            Ok((Kind::PostHal, Level::PostHal))
+        );
+        let error = kind("static", "chain").unwrap_err();
+        assert!(
+            error.contains("case `static/chain`: a static case is `chains`, `model` or `keys`"),
+            "{error}"
+        );
     }
 
     /// A rig case from `case`'s JSON, its level and name added.
