@@ -29,7 +29,7 @@ pending.json
 robots/
   <robot>/
     robot.json
-    model.min.glb
+    model.min.gltf
     cases.json
     bundle/          when the robot's family has a device bundle
 ```
@@ -50,13 +50,13 @@ other.
 | `tolerances` | By value kind, the largest difference at which a number still matches its record: `closed-form` (default 1e-9) and `solve` (default 1e-6), in the values' own units |
 | `bundle` | The family's device bundle, its guests pinned (see [`bundle/`](#bundle)). Absent for a robot whose model is all it has |
 
-### `model.min.glb`
+### `model.min.gltf`
 
-The robot's GLB without its mesh data: node frames, `RobotData`, the rig,
-limits and physical attributes stay. It is a binary glTF holding its JSON
-chunk alone, and no buffer points to data; buffer declarations may stay. The
-harness refuses anything else, so no third-party geometry enters a fixtures
-repository.
+The robot's glTF JSON without its mesh data: node frames, `RobotData`, the
+rig, limits and physical attributes stay. No buffer and no image points to
+data, a file or a `data:` URI; buffer declarations, their data dropped, may
+stay. The harness refuses anything else, so no third-party geometry enters a
+fixtures repository. It is text, so a change to a robot reads as a diff.
 
 ### `bundle/`
 
@@ -117,7 +117,9 @@ for device bundles, so the harness reads nothing else in `bundle/`.
   | `limits` | Limit verdicts on short trajectories, and how a refused pose resolves |
   | `post-hal` | The robot's HAL inputs to what the device sends its motors |
 
-- a `name`, unique within its level and without `/`. A case's id is
+- a `name`, unique within its level and without `/`. A static case is named
+  for what it checks, `chains`, `model` or `keys`, and any other static name
+  fails the load; a case of another level names its scenario. A case's id is
   `<robot>/<level>/<name>`;
 - `inputs`, in the shape its level and name define;
 - `outputs`, by value kind, then by output key. A key is recorded under one
@@ -183,7 +185,11 @@ is pending, and the run holds. The run fails on:
 
 ## What Arora runs
 
-`Arora` runs one case and refuses every other, naming what Arora lacks.
+`run(root, implementation)` runs each case through `implementation`, a
+function of the fixture and the case that matches on the case's `Kind` and
+gives each step's outputs. It may keep what it needs between cases, such as
+a device it drives. `arora` is Arora's: it runs one case and refuses every
+other, naming what Arora lacks.
 
 `static/chains` is the chains of the model's rig (the `rig` of the one node
 whose `RobotData` carries one), and each serial chain's joints, as
