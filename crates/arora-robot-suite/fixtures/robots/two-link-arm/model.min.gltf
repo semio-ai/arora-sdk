@@ -1,0 +1,153 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "arora-robot-suite synthetic fixture"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "base",
+      "children": [
+        1
+      ],
+      "extensions": {
+        "RobotData": {
+          "id": "base",
+          "name": "base",
+          "rig": {
+            "chains": [
+              {
+                "id": "arm",
+                "kind": "serial",
+                "label": "Arm",
+                "root": {
+                  "node": "base"
+                },
+                "tip": {
+                  "node": "hand"
+                },
+                "target": {
+                  "address": "arm/tip/target.position",
+                  "type": "position",
+                  "label": "Arm target",
+                  "frame": "root",
+                  "units": {
+                    "position": "m"
+                  }
+                },
+                "solver": {
+                  "rotationWeight": 0.2,
+                  "positionTolerance": 0.00001,
+                  "rotationTolerance": 0.0001
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "shoulder-mount",
+      "translation": [
+        0,
+        0,
+        0.1
+      ],
+      "children": [
+        2
+      ]
+    },
+    {
+      "name": "shoulder",
+      "extensions": {
+        "RobotData": {
+          "id": "shoulder",
+          "name": "shoulder",
+          "type": "revolute",
+          "axis": {
+            "x": 0,
+            "y": 0,
+            "z": 1
+          },
+          "features": {
+            "jointValue": {
+              "value": {
+                "id": "arm-shoulder",
+                "default": 0.25,
+                "constraints": {
+                  "min": -1.5,
+                  "max": 1.5
+                }
+              }
+            }
+          }
+        }
+      },
+      "children": [
+        3
+      ]
+    },
+    {
+      "name": "upper-arm",
+      "translation": [
+        0.3,
+        0,
+        0
+      ],
+      "children": [
+        4
+      ]
+    },
+    {
+      "name": "elbow",
+      "extensions": {
+        "RobotData": {
+          "id": "elbow",
+          "name": "elbow",
+          "type": "revolute",
+          "axis": {
+            "x": 0,
+            "y": 0,
+            "z": 1
+          },
+          "features": {
+            "jointValue": {
+              "value": {
+                "id": "arm-elbow",
+                "default": 3,
+                "constraints": {
+                  "min": 0,
+                  "max": 2.5
+                }
+              }
+            }
+          }
+        }
+      },
+      "children": [
+        5
+      ]
+    },
+    {
+      "name": "hand",
+      "translation": [
+        0.2,
+        0,
+        0
+      ],
+      "extensions": {
+        "RobotData": {
+          "id": "hand",
+          "name": "hand"
+        }
+      }
+    }
+  ]
+}

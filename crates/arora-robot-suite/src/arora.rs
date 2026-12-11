@@ -6,22 +6,21 @@ use anyhow::{anyhow, bail, Context, Result};
 use arora_kinematics_module::chain::{chain_from_gltf, Solver};
 use serde_json::{json, Value as Json};
 
-use crate::fixture::{Case, Fixture, Level};
-use crate::harness::Implementation;
+use crate::fixture::{Case, Fixture, Kind};
 
-/// Arora, as the suite runs it.
+/// Runs `case` on `fixture`'s robot as Arora does: the implementation
+/// [`run`](crate::run) checks Arora through.
 ///
 /// It runs the static case `chains` and refuses every other case, naming
 /// what Arora lacks.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Arora;
-
-impl Implementation for Arora {
-    fn run(&self, fixture: &Fixture, case: &Case) -> Result<Vec<BTreeMap<String, Json>>> {
-        match (case.level, case.name.as_str()) {
-            (Level::Static, "chains") => Ok(vec![chains(&fixture.model)?]),
-            (level, name) => bail!("Arora runs no {level} case named `{name}` yet"),
-        }
+pub fn arora(fixture: &Fixture, case: &Case) -> Result<Vec<BTreeMap<String, Json>>> {
+    match case.kind {
+        Kind::Chains => Ok(vec![chains(&fixture.model)?]),
+        Kind::Model | Kind::Keys | Kind::Rig | Kind::Limits | Kind::PostHal => bail!(
+            "Arora runs no {} case named `{}` yet",
+            case.level(),
+            case.name
+        ),
     }
 }
 
