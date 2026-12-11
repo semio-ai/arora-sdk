@@ -269,14 +269,20 @@ case starts from the robot at rest, writes its inputs before its first tick,
 and runs 60 ticks of 16 ms (`period` 0.016), recording every rig joint's HAL
 input after tick 1 (step `tick-1`) and after tick 60 (`tick-60`): what the
 rig does at once, and where its tracking, the joints' declared speeds and
-its clearance take it. A pose at `f` puts each joint at `f` of its range
-from its minimum, or `f / 2` rad past its default where its range is open.
+its clearance take it.
+
+A pose gives each joint its own fraction of its range: joint `i` of the
+robot's `n`, in the chains' order, sits at `0.3 + 0.4 (i + ½) / n` of its
+range from its minimum in the rising pose, and at `0.7 − 0.4 (i + ½) / n` in
+the falling one, or that fraction / 2 rad past its default where its range is
+open. No two joints of one range share a value, so a rig that swapped two
+joints records differently.
 
 | Case | Inputs |
 |---|---|
-| `joints` | each joint at the pose at 0.6, every chain on its joints level, where it starts |
-| `target` | every chain on its target level, its target where the pose at 0.6 puts its tip |
-| `blend` | the joints at the pose at 0.6, each target where the pose at 0.4 puts it, and each chain's lead halfway between its levels |
+| `joints` | each joint at the rising pose, every chain on its joints level, where it starts |
+| `target` | every chain on its target level, its target where the rising pose puts its tip |
+| `blend` | the joints at the rising pose, each target where the falling pose puts it, and each chain's lead halfway between its levels |
 | `base` | for a rig with a floating base: every chain on its target level at rest, and the base moved 2 cm along x |
 
 A case writes only the inputs the rig opens to writers: a coupled chain,
@@ -293,3 +299,23 @@ recorded.
 | Output | Kind | Value |
 |---|---|---|
 | `<joint>/target` | solve | the HAL input the rig writes for the joint, by its animatable's id |
+
+`rig/face-rest` and `rig/face-inputs` are what a face's graph writes for each
+of the face's animatables, for a face whose file carries Vizij's graphs (its
+`VIZIJ_bundle`): the inputs of the `vizij-face` profile, through the face's
+adaptation and rig, to its shape-key weights, transforms and colours. Each
+case runs 60 ticks of 16 ms, as the rig cases above do, and records after
+tick 1 and after tick 60.
+
+| Case | Inputs |
+|---|---|
+| `face-rest` | none: the face at its rest, which its neutral pose and its inputs' rests give |
+| `face-inputs` | every input at its own rising fraction of its range, in the profile's order, or that fraction / 2 past its rest where its range is open |
+
+| Input | Value |
+|---|---|
+| `<input>` | a `vizij-face` profile input, under the face's rig prefix (`rig/<face>/standard/vizij/expression/happy`) |
+
+| Output | Kind | Value |
+|---|---|---|
+| `<animatable>` | closed-form | what the graph writes for the animatable, by its RobotData id: a number, or a structured value's components in order (`x`, `y`, `z`, `w`, or `r`, `g`, `b`, `a`) |
