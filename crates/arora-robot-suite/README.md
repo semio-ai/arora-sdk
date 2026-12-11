@@ -262,3 +262,34 @@ open range is left out.
 | Output | Kind | Value |
 |---|---|---|
 | `joints/<joint>` | closed-form | the joint's value, by joint id |
+
+`rig/joints`, `rig/target`, `rig/blend` and `rig/base` are what a robot's
+rig writes to its HAL inputs, for a robot whose file carries a rig. Each
+case starts from the robot at rest, writes its inputs before its first tick,
+and runs 60 ticks of 16 ms (`period` 0.016), recording every rig joint's HAL
+input after tick 1 (step `tick-1`) and after tick 60 (`tick-60`): what the
+rig does at once, and where its tracking, the joints' declared speeds and
+its clearance take it. A pose at `f` puts each joint at `f` of its range
+from its minimum, or `f / 2` rad past its default where its range is open.
+
+| Case | Inputs |
+|---|---|
+| `joints` | each joint at the pose at 0.6, every chain on its joints level, where it starts |
+| `target` | every chain on its target level, its target where the pose at 0.6 puts its tip |
+| `blend` | the joints at the pose at 0.6, each target where the pose at 0.4 puts it, and each chain's lead halfway between its levels |
+| `base` | for a rig with a floating base: every chain on its target level at rest, and the base moved 2 cm along x |
+
+A case writes only the inputs the rig opens to writers: a coupled chain,
+such as a Stewart platform, always follows its target, so its joints and its
+lead are no inputs. A case left with none, or a `blend` with no lead, is not
+recorded.
+
+| Input | Value |
+|---|---|
+| `joints/<joint>` | a joint's value on its chain's joints level, by its animatable's id |
+| `<address>.<field>` | a field of a chain's target or of the base, as the rig's file names its `address` (`arm/tip/target.pose.translation.x`) |
+| `<chain>/lead/before`, `after`, `phase` | the chain's lead between its joints level (0) and its target level (1) |
+
+| Output | Kind | Value |
+|---|---|---|
+| `<joint>/target` | solve | the HAL input the rig writes for the joint, by its animatable's id |
