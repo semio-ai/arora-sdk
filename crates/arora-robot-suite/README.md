@@ -263,7 +263,8 @@ open range is left out.
 |---|---|---|
 | `joints/<joint>` | closed-form | the joint's value, by joint id |
 
-`rig/joints`, `rig/target`, `rig/blend` and `rig/base` are what a robot's
+`rig/rest`, `rig/joints`, `rig/minimum`, `rig/maximum`, `rig/target`,
+`rig/unreachable`, `rig/blend` and `rig/base` are what a robot's
 rig writes to its HAL inputs, for a robot whose file carries a rig. Each
 case starts from the robot at rest, writes its inputs before its first tick,
 and runs 60 ticks of 16 ms (`period` 0.016), recording every rig joint's HAL
@@ -278,17 +279,23 @@ the falling one, or that fraction / 2 rad past its default where its range is
 open. No two joints of one range share a value, so a rig that swapped two
 joints records differently.
 
+A bound is an input's minimum or maximum, or 1 past its rest where that end
+of its range is open.
+
 | Case | Inputs |
 |---|---|
+| `rest` | none: the rig at rest |
 | `joints` | each joint at the rising pose, every chain on its joints level, where it starts |
+| `minimum`, `maximum` | each joint at its bound |
 | `target` | every chain on its target level, its target where the rising pose puts its tip |
+| `unreachable` | as `target`, each target moved 1 m along x past it, out of the chain's reach |
 | `blend` | the joints at the rising pose, each target where the falling pose puts it, and each chain's lead halfway between its levels |
 | `base` | for a rig with a floating base: every chain on its target level at rest, and the base moved 2 cm along x |
 
 A case writes only the inputs the rig opens to writers: a coupled chain,
 such as a Stewart platform, always follows its target, so its joints and its
-lead are no inputs. A case left with none, or a `blend` with no lead, is not
-recorded.
+lead are no inputs. A case other than `rest` left with none, or a `blend` with
+no lead, is not recorded.
 
 | Input | Value |
 |---|---|
@@ -312,6 +319,7 @@ its rest is no case.
 |---|---|
 | `bundle-defaults` | every input of the rig file at its default |
 | `bundle-inputs` | every input of the rig file at its own rising fraction of its range, in the rig file's order |
+| `bundle-minimum`, `bundle-maximum` | every input of the rig file at its bound, where a coupled rig's inputs together leave its reach |
 
 | Input | Value |
 |---|---|
@@ -332,6 +340,7 @@ tick 1 and after tick 60.
 |---|---|
 | `face-rest` | none: the face at its rest, which its neutral pose and its inputs' rests give |
 | `face-inputs` | every input at its own rising fraction of its range, in the profile's order, or that fraction / 2 past its rest where its range is open |
+| `face-minimum`, `face-maximum` | every input at its bound |
 
 | Input | Value |
 |---|---|
