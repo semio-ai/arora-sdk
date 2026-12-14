@@ -36,7 +36,7 @@ packages=$("$python" - "${UNIX_ONLY[@]}" <<'EOF'
 import json, subprocess, sys
 metadata = subprocess.run(
     ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-    check=True, capture_output=True, text=True,
+    check=True, capture_output=True, text=True, encoding="utf-8",
 ).stdout
 meta = json.loads(metadata)
 names = {package["id"]: package["name"] for package in meta["packages"]}
