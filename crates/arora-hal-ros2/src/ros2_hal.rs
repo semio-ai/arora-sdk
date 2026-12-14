@@ -1831,7 +1831,7 @@ mod keys_tests {
     /// topics are its own, so no other test's subscriber hears its command.
     #[tokio::test(flavor = "multi_thread")]
     #[cfg_attr(
-        windows,
+        all(feature = "dds", windows),
         ignore = "on Windows, a rustdds 0.11 participant fails to open on an adapter with no \
                   usable address (os error 10049). Linux CI runs it; to try it here, use \
                   `--ignored`."
