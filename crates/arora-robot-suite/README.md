@@ -13,10 +13,12 @@ from staging and arora-sdk is public. The crate is unpublished.
 
 ```bash
 cargo test -p arora-robot-suite        # the unit tests, and the synthetic fixtures
-ARORA_ROBOT_FIXTURES=<fixtures root> cargo test -p arora-robot-suite --test suite -- --ignored
+ARORA_ROBOT_FIXTURES=<fixtures root> cargo test -p arora-robot-suite --test suite -- --ignored --nocapture
 ```
 
-The second line runs a checkout of the fixtures repository. That repository's
+The second line runs a checkout of the fixtures repository, and `--nocapture`
+shows its report (passed, pending, problems), which cargo hides for a passing
+test. That repository's
 CI runs it against arora-sdk; arora-sdk's CI runs the synthetic fixtures
 only, since its logs are public and a failing case prints the robot's data.
 
