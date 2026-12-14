@@ -1,0 +1,31 @@
+name: Windows subsuite
+
+# The Windows subsuite (docs/testing.md, "On Windows") on a GitHub Windows
+# runner, on demand only: production runs on Unix, and no pull request waits
+# on Windows. Start it from the Actions tab, on any branch.
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # As the Linux test job builds: optimised, without LTO, with line tables.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+
+jobs:
+  subsuite:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Tests, Clippy and formatting
+        run: .github/scripts/windows_subsuite.sh --release

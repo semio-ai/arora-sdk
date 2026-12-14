@@ -71,10 +71,11 @@ fn refusal_records() -> Vec<(Level, String)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
-    all(feature = "dds", target_os = "macos"),
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-              has no unicast-peer/interface config); runs on Linux CI. To run locally, \
-              ensure an active multicast-capable interface and use `--ignored`."
+    all(feature = "dds", not(target_os = "linux")),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn a_refused_write_from_an_input_topic_is_logged_once_per_interval() {
     log::set_logger(&CAPTURE).expect("the test's logger is the process's first");

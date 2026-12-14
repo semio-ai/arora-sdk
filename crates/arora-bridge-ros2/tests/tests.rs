@@ -55,10 +55,11 @@ fn create_test_node(domain_id: u16, name_suffix: &str) -> (Context, ros2_client:
 #[tokio::test]
 #[serial]
 #[cfg_attr(
-    target_os = "macos",
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-              has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-              ensure an active multicast-capable interface and use `--ignored`."
+    not(target_os = "linux"),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn inbound_topic_becomes_update_command() {
     let _ = env_logger::try_init();
@@ -150,10 +151,11 @@ async fn inbound_topic_becomes_update_command() {
 #[tokio::test]
 #[serial]
 #[cfg_attr(
-    target_os = "macos",
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-              has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-              ensure an active multicast-capable interface and use `--ignored`."
+    not(target_os = "linux"),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn messages_of_another_type_leave_the_input_subscribed() {
     let _ = env_logger::try_init();
@@ -266,9 +268,11 @@ async fn messages_of_another_type_leave_the_input_subscribed() {
 #[tokio::test]
 #[serial]
 #[cfg_attr(
-    target_os = "macos",
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback; runs on Linux CI. \
-              To run locally, ensure a multicast-capable interface and use `--ignored`."
+    not(target_os = "linux"),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn a_typed_hri_expression_publisher_lands_the_device_key() {
     use arora_msgs_ros2::{builtin_interfaces, hri_msgs, interaction_skills, std_msgs, std_skills};
@@ -366,9 +370,11 @@ async fn a_typed_hri_expression_publisher_lands_the_device_key() {
 #[tokio::test]
 #[serial]
 #[cfg_attr(
-    target_os = "macos",
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback; runs on Linux CI. \
-              To run locally, ensure a multicast-capable interface and use `--ignored`."
+    not(target_os = "linux"),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn the_ros4hri_profile_fans_typed_topics_onto_face_keys() {
     use arora_bridge_ros2::ExposureProfile;
@@ -608,10 +614,11 @@ async fn the_ros4hri_profile_fans_typed_topics_onto_face_keys() {
 #[tokio::test]
 #[serial]
 #[cfg_attr(
-    target_os = "macos",
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-              has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-              ensure an active multicast-capable interface and use `--ignored`."
+    not(target_os = "linux"),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn send_data_reaches_topic_subscriber() {
     let _ = env_logger::try_init();
@@ -684,10 +691,11 @@ async fn send_data_reaches_topic_subscriber() {
 #[tokio::test]
 #[serial]
 #[cfg_attr(
-    target_os = "macos",
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-              has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-              ensure an active multicast-capable interface and use `--ignored`."
+    not(target_os = "linux"),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn the_ros4hri_profile_publishes_the_speech_text_as_a_string_topic() {
     let _ = env_logger::try_init();
@@ -763,10 +771,11 @@ async fn the_ros4hri_profile_publishes_the_speech_text_as_a_string_topic() {
 #[tokio::test]
 #[serial]
 #[cfg_attr(
-    target_os = "macos",
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-              has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-              ensure an active multicast-capable interface and use --ignored."
+    not(target_os = "linux"),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn a_look_at_action_runs_the_full_lifecycle_over_dds() {
     use arora_behavior::interpreter_module;
@@ -1125,10 +1134,11 @@ async fn a_look_at_action_runs_the_full_lifecycle_over_dds() {
 #[tokio::test]
 #[serial]
 #[cfg_attr(
-    target_os = "macos",
-    ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds 0.11 \
-              has no unicast-peer/interface config); these run on Linux CI. To run locally, \
-              ensure an active multicast-capable interface and use --ignored."
+    not(target_os = "linux"),
+    ignore = "rustdds 0.11 (no unicast-peer or interface config) is reliable on Linux only: macOS \
+              loopback loses its multicast SPDP discovery, and on Windows a participant fails to \
+              open on an adapter with no usable address (os error 10049). Linux CI runs it; \
+              elsewhere, ensure a multicast-capable interface and use `--ignored`."
 )]
 async fn the_bound_look_at_skill_serves_the_standard_contract() {
     use arora_behavior::interpreter_module;

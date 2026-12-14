@@ -1,0 +1,4 @@
+# Text files are checked out with LF on every platform, whatever Git's
+# `core.autocrlf` says: tests and build scripts read checked-out files (docs,
+# records, YAML, fixtures) and expect their committed bytes.
+* text=auto eol=lf

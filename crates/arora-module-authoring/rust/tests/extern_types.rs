@@ -12,7 +12,7 @@
 //!  * not declared, `Status` is generated, and the generated enum and
 //!    `arora_behavior::Status` produce identical `Value`s and buffer bytes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use arora_behavior::{
@@ -191,6 +191,12 @@ fn file_text(directory: &Directory, name: &str) -> Option<String> {
     }
 }
 
+/// `path` as a TOML string. JSON's string escapes are valid in TOML, so a
+/// Windows path's backslashes arrive escaped.
+fn toml_string(path: &Path) -> String {
+    serde_json::to_string(path).expect("a UTF-8 path")
+}
+
 /// Writes `generated` and `main_rs` into a throwaway crate, runs it, and
 /// checks it printed `marker`.
 async fn run_fixture(name: &str, generated: &Directory, main_rs: &str, marker: &str) {
@@ -207,15 +213,15 @@ edition = "2021"
 [workspace]
 
 [dependencies]
-arora-behavior = {{ path = "{behavior}" }}
-arora-buffers = {{ path = "{buffers}" }}
-arora-types = {{ path = "{types}" }}
+arora-behavior = {{ path = {behavior} }}
+arora-buffers = {{ path = {buffers} }}
+arora-types = {{ path = {types} }}
 derive_more = {{ version = "2", features = ["display"] }}
 uuid = {{ version = "1", features = ["v4"] }}
 "#,
-        behavior = crates_dir.join("arora-behavior").display(),
-        buffers = crates_dir.join("arora-buffers").display(),
-        types = crates_dir.join("arora-types").display(),
+        behavior = toml_string(&crates_dir.join("arora-behavior")),
+        buffers = toml_string(&crates_dir.join("arora-buffers")),
+        types = toml_string(&crates_dir.join("arora-types")),
     );
     std::fs::write(dir.join("Cargo.toml"), cargo_toml).unwrap();
     std::fs::write(dir.join("src/main.rs"), main_rs).unwrap();
