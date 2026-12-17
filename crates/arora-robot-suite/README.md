@@ -18,9 +18,13 @@ ARORA_ROBOT_FIXTURES=<fixtures root> cargo test -p arora-robot-suite --test suit
 
 The second line runs a checkout of the fixtures repository, and `--nocapture`
 shows its report (passed, pending, problems), which cargo hides for a passing
-test. That repository's
-CI runs it against arora-sdk; arora-sdk's CI runs the synthetic fixtures
-only, since its logs are public and a failing case prints the robot's data.
+test. That repository's CI runs it against arora-sdk.
+
+arora-sdk's CI runs none of the suite, because how QA runs it is still
+being settled: the crate is outside the workspace's default members, so
+`cargo test` without `-p` skips it. The staging robots stay out of arora-sdk's
+CI in any case, since its logs are public and a failing case prints the
+robot's data.
 
 A run only compares: nothing in this crate writes a record.
 
