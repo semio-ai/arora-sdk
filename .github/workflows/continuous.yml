@@ -36,6 +36,7 @@ jobs:
       test-arora-msgs-ros2: ${{ steps.affected.outputs.test-arora-msgs-ros2 }}
       test-arora-hal-ros2: ${{ steps.affected.outputs.test-arora-hal-ros2 }}
       test-arora-hal-restful: ${{ steps.affected.outputs.test-arora-hal-restful }}
+      test-arora-robot-suite: ${{ steps.affected.outputs.test-arora-robot-suite }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -93,6 +94,46 @@ jobs:
       # reaches. On failure it names the file and the INPUTS line to add.
       - name: Verify the selection covers every tracked input
         run: .github/scripts/list_modified_targets.sh verify
+
+  # The robot suite on the staging robots, whose fixtures live in the private
+  # arora-robot-fixtures repository: a failing case prints a robot's data, and
+  # this repository's logs are public. The job asks that repository's Suite
+  # workflow for a run on this commit, waits for it, and passes or fails with
+  # it; its own log holds only the run's link and verdict. It signs in as the
+  # robot suite GitHub App (variable ROBOT_SUITE_APP_ID, secret
+  # ROBOT_SUITE_APP_KEY; docs/testing.md), so it is skipped where those are
+  # missing: before the app is set up, and on a fork's pull request, which
+  # gets no secrets.
+  robot-suite:
+    needs: select
+    if: >-
+      needs.select.outputs.test-arora-robot-suite
+      && vars.ROBOT_SUITE_APP_ID != ''
+      && (github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: actions/create-github-app-token@v2
+        id: app
+        with:
+          app-id: ${{ vars.ROBOT_SUITE_APP_ID }}
+          private-key: ${{ secrets.ROBOT_SUITE_APP_KEY }}
+          owner: semio-ai
+          repositories: arora-robot-fixtures
+
+      - name: Run the suite on the staging robots
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ARORA_REF: ${{ github.sha }}
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          BASE_REF: ${{ github.base_ref }}
+          REQUEST: arora-sdk ${{ github.event.pull_request.number && format('#{0}', github.event.pull_request.number) || github.ref_name }} ${{ github.sha }} (run ${{ github.run_id }}.${{ github.run_attempt }})
+        run: .github/scripts/run_robot_suite.sh
 
   # The ROS 2 bridge's Zenoh backend is off by default and exclusive with DDS,
   # so the test job never builds it. Its unit tests need no ROS, and its live

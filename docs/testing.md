@@ -82,7 +82,7 @@ runs it.
 | The live DDS tests: `arora-hal-ros2`'s in `src/ros2_hal.rs` and `src/configs/nao.rs`, `arora-bridge-ros2`'s `tests/tests.rs`, `tests/device.rs` and `tests/refusal_log.rs` | Ignored outside Linux: on macOS, DDS discovery over multicast is unreliable on loopback; on Windows, a participant fails to open on an adapter with no usable address. `arora-hal-ros2`'s `keys_tests::a_device_opens_the_described_inputs` needs no peer, and is ignored on Windows only. They run on Linux, CI included. | `--ignored`, on a machine with an active multicast-capable interface |
 | `crates/arora-bridge-ros2/tests/zenoh_native.rs` | Needs Docker and an image with ROS 2 Jazzy and `rmw_zenoh`; the file's documentation shows one. | `ROS2_ZENOH_IMAGE=<image> cargo test -p arora-bridge-ros2 --no-default-features --features zenoh --test zenoh_native -- --ignored` |
 | `modules/polly/tests/polly_tests.rs` | Calls AWS Polly. | `cargo test -p polly -- --ignored`, with AWS credentials |
-| `arora-robot-suite`, the [robot suite](../crates/arora-robot-suite/README.md) | Outside the default members, so neither `cargo test` nor CI runs it while how QA runs the suite is settled. Its `fixtures_repository` test also needs a checkout of the private fixtures repository, whose own CI runs it, since arora-sdk's logs are public. | `cargo test -p arora-robot-suite` for its unit tests and synthetic fixtures; `ARORA_ROBOT_FIXTURES=<checkout> cargo test -p arora-robot-suite --test suite -- --ignored --nocapture` for the staging robots, which shows the report |
+| `arora-robot-suite`, the [robot suite](../crates/arora-robot-suite/README.md) | Outside the default members, so neither `cargo test` nor CI's `test` job runs it while how QA runs the suite is settled. Its `fixtures_repository` test also needs a checkout of the private fixtures repository, whose own CI runs it, since arora-sdk's logs are public, and arora-sdk's `robot-suite` job [asks it to](#the-robot-suite-on-the-staging-robots). | `cargo test -p arora-robot-suite` for its unit tests and synthetic fixtures; `ARORA_ROBOT_FIXTURES=<checkout> cargo test -p arora-robot-suite --test suite -- --ignored --nocapture` for the staging robots, which shows the report |
 | `arora`'s `module_reload_tests::measure` (macOS) | A measurement of reload cost, not a check. | `cargo test -p arora --lib module_reload_tests::measure -- --ignored --nocapture --test-threads=1` |
 
 ## The integration tests
@@ -217,6 +217,7 @@ line to add.
 | `runners` | `arora`, `arora-hal-ros2` or `arora-hal-restful` | [The runners](#robot-runners-and-semio-studio), with clippy over each feature set. |
 | `lint` | a default member, or `polly` | `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` over the selected default members; the same over `polly` when it is selected. |
 | `browser` | `arora-engine`, `arora` or `arora-web` | [The browser tests](#browser-tests), and `cargo build -p arora-web --target wasm32-unknown-unknown`. |
+| `robot-suite` | `arora-robot-suite`, where the robot suite app is set up | [The suite on the staging robots](#the-robot-suite-on-the-staging-robots), run in the private fixtures repository. |
 | `coverage` | pushes to `main` only | [Coverage](#coverage). |
 | `markdown-link-check` | always | Checks the links of every Markdown file. |
 
@@ -229,6 +230,26 @@ To check a page's links as CI does:
 ```bash
 npx markdown-link-check@3.13.7 --quiet --config .github/workflows/markdown-link-check-config.json docs/testing.md
 ```
+
+### The robot suite on the staging robots
+
+The fixtures of Studio staging's robots live in the private repository
+`semio-ai/arora-robot-fixtures`, because a failing case prints a robot's data
+and this repository's logs are public. `robot-suite` asks that repository's
+Suite workflow for a run on the commit under test, waits for it, and passes or
+fails with it; its log holds only the run's link, which members of semio-ai
+can open, and the verdict. The fixtures come from the first branch of that
+repository named like the change's branch, then its base, then `main`: a
+change that makes pending cases pass removes them from `pending.json` on a
+fixtures branch named like its own.
+
+The job signs in as a GitHub App of the semio-ai organization, installed on
+the fixtures repository with read and write access to its Actions. The app's
+id is the Actions variable `ROBOT_SUITE_APP_ID` of this repository and its
+private key the secret `ROBOT_SUITE_APP_KEY`. Without them the job is skipped,
+as it is on a pull request from a fork, which gets no secrets; a maintainer
+then runs the fixtures repository's Suite workflow by hand, with the fork's
+commit as `arora-ref`.
 
 ## Coverage
 
