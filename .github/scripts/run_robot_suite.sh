@@ -18,15 +18,17 @@ fixtures=semio-ai/arora-robot-fixtures
 
 title="Suite · $REQUEST"
 
-# The dispatch itself probes the branch: it is refused with "No ref found" when
-# the fixtures repository lacks it, so the app needs no read access to the
-# repository's contents, which hold the robots' data. Any other refusal is a
-# real failure and stops the job rather than falling back to another branch.
+# The dispatch itself probes the branch: the endpoint refuses with "No ref
+# found" when the fixtures repository lacks it, so the app needs no read access
+# to the repository's contents, which hold the robots' data. It is called
+# directly because `gh workflow run` can read the workflow file through the
+# contents API first. Any other refusal is a real failure and stops the job
+# rather than falling back to another branch.
 branch=
 for candidate in "$HEAD_REF" "$BASE_REF" main; do
   [[ -n $candidate ]] || continue
-  if err=$(gh workflow run suite.yml -R "$fixtures" --ref "$candidate" \
-    -f arora-ref="$ARORA_REF" -f request="$REQUEST" 2>&1); then
+  if err=$(gh api -X POST "repos/$fixtures/actions/workflows/suite.yml/dispatches" \
+    -f ref="$candidate" -f "inputs[arora-ref]=$ARORA_REF" -f "inputs[request]=$REQUEST" 2>&1); then
     branch=$candidate
     break
   fi
