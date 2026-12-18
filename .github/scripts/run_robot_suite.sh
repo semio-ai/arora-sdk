@@ -16,28 +16,36 @@ set -euo pipefail
 
 fixtures=semio-ai/arora-robot-fixtures
 
+title="Suite · $REQUEST"
+
+# The dispatch itself probes the branch: it is refused with "No ref found" when
+# the fixtures repository lacks it, so the app needs no read access to the
+# repository's contents, which hold the robots' data. Any other refusal is a
+# real failure and stops the job rather than falling back to another branch.
 branch=
 for candidate in "$HEAD_REF" "$BASE_REF" main; do
   [[ -n $candidate ]] || continue
-  if gh api "repos/$fixtures/branches/$candidate" --silent 2>/dev/null; then
+  if err=$(gh workflow run suite.yml -R "$fixtures" --ref "$candidate" \
+    -f arora-ref="$ARORA_REF" -f request="$REQUEST" 2>&1); then
     branch=$candidate
     break
+  fi
+  if [[ $err != *"No ref found"* ]]; then
+    echo "::error::Dispatching the suite on '$candidate' failed: $err"
+    exit 1
   fi
 done
 if [[ -z $branch ]]; then
   echo "::error::arora-robot-fixtures has none of the branches '$HEAD_REF', '$BASE_REF', main"
   exit 1
 fi
-
-title="Suite · $REQUEST"
 echo "Fixtures at $branch, arora-sdk at $ARORA_REF"
-gh workflow run suite.yml -R "$fixtures" --ref "$branch" -f arora-ref="$ARORA_REF" -f request="$REQUEST"
 
 # A dispatch returns no run id: the run is found by the name it was given.
 run=
 for _ in $(seq 30); do
   run=$(gh run list -R "$fixtures" --workflow suite.yml --event workflow_dispatch --limit 100 \
-    --json databaseId,displayTitle --jq "map(select(.displayTitle == \"$title\"))[0].databaseId // empty")
+    --json databaseId,displayTitle --jq "map(select(.displayTitle == \"$title\"))[0].databaseId // empty") || run=
   [[ -n $run ]] && break
   sleep 10
 done
@@ -51,11 +59,25 @@ echo "Suite run: $url"
 echo "[Robot suite run]($url) (open to members of semio-ai)" >>"$GITHUB_STEP_SUMMARY"
 
 # Polled rather than `gh run watch`, which can return before the run ends
-# when an API call fails.
-while [[ $(gh run view "$run" -R "$fixtures" --json status --jq .status) != completed ]]; do
+# when an API call fails. The app's token lasts 60 minutes, after which every
+# call fails and an unbounded poll would spin to the job's timeout with no
+# verdict: stop at 55 minutes from the script's start and name the run.
+deadline=3300
+give_up() {
+  echo "::error::No verdict from the robot suite run $url within $((deadline / 60)) minutes of the job's start (the app's token expires after 60); see the run for its outcome"
+  exit 1
+}
+while [[ $(gh run view "$run" -R "$fixtures" --json status --jq .status 2>/dev/null) != completed ]]; do
+  (( SECONDS < deadline )) || give_up
   sleep 30
 done
-conclusion=$(gh run view "$run" -R "$fixtures" --json conclusion --jq .conclusion)
+conclusion=
+until [[ -n $conclusion ]]; do
+  conclusion=$(gh run view "$run" -R "$fixtures" --json conclusion --jq .conclusion) || conclusion=
+  [[ -n $conclusion ]] && break
+  (( SECONDS < deadline )) || give_up
+  sleep 10
+done
 echo "Verdict: $conclusion"
 if [[ $conclusion != success ]]; then
   echo "::error::The robot suite run $url ended in $conclusion"

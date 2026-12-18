@@ -241,7 +241,10 @@ fails with it; its log holds only the run's link, which members of semio-ai
 can open, and the verdict. The fixtures come from the first branch of that
 repository named like the change's branch, then its base, then `main`: a
 change that makes pending cases pass removes them from `pending.json` on a
-fixtures branch named like its own.
+fixtures branch named like its own. Merge that fixtures branch into the
+fixtures repository's base as soon as the change merges here: later runs read
+the base's `pending.json`, and a case it still lists that now passes is a
+problem.
 
 The job signs in as a GitHub App of the semio-ai organization, installed on
 the fixtures repository with read and write access to its Actions. The app's
