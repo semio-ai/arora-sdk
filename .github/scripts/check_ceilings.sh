@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Checks each crate release.yml publishes against its ceiling, the highest major
+# .github/ceilings.txt allows it.
+#
+#   check_ceilings.sh    exit 1, naming each crate that fails (report on stdout)
+#
+# A crate fails when its workspace version's major is above its ceiling and
+# crates.io does not have that version yet, or when it has no ceiling. A version
+# crates.io already has passes, since publishing skips it: arora 18.0.0 under a
+# ceiling of 0. Only a crate above its ceiling is looked up on crates.io; an
+# answer other than found or not found fails it too, so a check that could not
+# ask never passes. The crates are release.yml's `publishable` list, and their
+# versions come from `cargo metadata`.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+ceilings=.github/ceilings.txt
+read -ra publishable < <(sed -n 's/^ *publishable=(\(.*\))$/\1/p' .github/workflows/release.yml)
+((${#publishable[@]})) || { echo "::error::no publishable list in .github/workflows/release.yml"; exit 1; }
+versions=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | "\(.name) \(.version)"')
+
+failed=0
+fail() { echo "::error::$1"; failed=1; }
+for crate in "${publishable[@]}"; do
+  ver=$(awk -v c="$crate" '$1 == c { print $2 }' <<<"$versions")
+  ceiling=$(awk -v c="$crate" '$1 == c { print $2 }' "$ceilings")
+  if [[ -z $ver ]]; then fail "$crate is not in the workspace"; continue; fi
+  if [[ -z $ceiling ]]; then fail "$crate $ver has no ceiling in $ceilings"; continue; fi
+  major=${ver%%.*}
+  if ((major <= ceiling)); then echo "$crate $ver: within its ceiling of $ceiling"; continue; fi
+  # crates.io requires a User-Agent, as in release.yml.
+  code=$(curl -s -o /dev/null -w '%{http_code}' -H "User-Agent: arora-sdk-ci (github.com/semio-ai/arora-sdk)" \
+    "https://crates.io/api/v1/crates/$crate/$ver" || true)
+  case $code in
+    200) echo "$crate $ver: above its ceiling of $ceiling, and already on crates.io" ;;
+    404) fail "$crate $ver is above its ceiling of $ceiling and not on crates.io: raise the ceiling, or choose a version within it" ;;
+    *) fail "$crate $ver is above its ceiling of $ceiling, and crates.io could not say whether it has it (HTTP ${code:-none})" ;;
+  esac
+done
+exit "$failed"

@@ -1,0 +1,33 @@
+# The highest major each crate release.yml publishes may take: "<crate> <major>".
+# check_ceilings.sh fails a crate whose version is above its ceiling and not yet
+# on crates.io, or that has no line here. A ceiling is raised in the change that
+# sets the crate's breaking version (docs/building.md, "Releasing").
+#
+# arora and arora-web follow Cargo's 0.x rule from 0.19.0; their majors 3 to 18
+# are retired. The other crates keep their numbers.
+arora 0
+arora-web 0
+arora-types-derive 2
+arora-types 3
+arora-geometry 1
+arora-graphics-types 1
+arora-buffers 3
+arora-engine 7
+arora-vfs 0
+arora-behavior 10
+arora-module-macros 3
+arora-module 2
+arora-animation 1
+arora-animation-module 2
+arora-msgs-ros2 2
+arora-bridge 6
+arora-bridge-ws 7
+arora-behavior-tree-types 3
+arora-hal 4
+arora-simple-data-store 3
+arora-registry 2
+arora-module-core 4
+arora-module-rust 5
+arora-behavior-tree 10
+arora-dataflow-nodes 3
+arora-bridge-ros2 11
