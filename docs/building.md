@@ -297,11 +297,14 @@ would be two distinct `Bridge` traits that do not type-check together.
 
 ## Releasing
 
-[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on every
-push to `main`. It walks its `publishable` list in dependency order and
-publishes each crate whose manifest version is not on crates.io yet, so a crate
-is released by raising its version. It authenticates with crates.io's trusted
-publishing (OIDC), with no stored token.
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on a
+version tag (`v*`, such as `v0.19.0`) or by hand (`workflow_dispatch`), never on
+a push to a branch. It checks each crate against its [ceiling](#ceilings), then
+walks its `publishable` list in dependency order and publishes each crate whose
+manifest version is not on crates.io yet, so a crate is released by raising its
+version. It authenticates with crates.io's trusted publishing (OIDC), with no
+stored token. Each crate's Trusted Publisher on crates.io names the file
+`release.yml`, so the file keeps that name.
 
 The published crates, in the order they are published:
 
@@ -324,10 +327,13 @@ guests.
 
 To release a crate:
 
-1. Raise its `version`, following Semantic Versioning, and add the version's
-   entry to its `CHANGELOG.md`.
+1. Raise its `version`, following the
+   [version rules](../AGENTS.md#versions-and-releases), and add the version's
+   entry to its `CHANGELOG.md`. A breaking version above the crate's ceiling
+   raises the ceiling in the same change.
 2. Raise the requirement in the crates that use what the new version adds.
-3. Merge to `main`. A crate that a crate of the same release depends on is
+3. Merge, then push a `v*` tag on the merged commit, or run the workflow by
+   hand on it. A crate that a crate of the same release depends on is
    published first, and the workflow retries a publish while the index catches
    up.
 
@@ -337,7 +343,30 @@ once the cause is fixed (an index that had not caught up needs only the
 re-run); the crates already published are skipped. A new crate joins the list once it
 exists on crates.io with a Trusted Publisher for `semio-ai/arora-sdk` and
 `release.yml`; crates.io configures one only on an existing crate, so a new
-crate's first version is published by hand.
+crate's first version is published by hand. It gets its line in the ceiling
+file in the same change.
+
+### Ceilings
+
+[`.github/ceilings.txt`](../.github/ceilings.txt) gives each crate
+`release.yml` publishes its highest major: 0 for `arora` and `arora-web`, whose
+majors 3 to 18 are retired, and its current major for the rest.
+[`check_ceilings.sh`](../.github/scripts/check_ceilings.sh) fails a crate whose
+version is above its ceiling and not yet on crates.io, or that has no ceiling,
+naming the crate, its version and its ceiling. A version crates.io already has
+passes, since publishing skips it: `arora` 18.0.0 under a ceiling of 0. The
+`ceilings` job of `continuous.yml` runs the check on every pull request, and
+`release.yml` before it publishes.
+
+A ceiling is raised in the change that sets a crate's breaking version, by one,
+so the break shows in that change's diff and its review. Below 1.0.0 a break
+raises the minor, so a 0.x crate's ceiling stays 0. To run the check, and its
+tests, which need `jq` and `cargo` as CI has them:
+
+```bash
+.github/scripts/check_ceilings.sh
+bash .github/scripts/check_ceilings_test.sh
+```
 
 ## Troubleshooting
 

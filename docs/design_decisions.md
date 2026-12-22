@@ -445,6 +445,32 @@ that read the C++ guests from `target/<profile>/modules/` pick `release` from
 `debug_assertions`. The browser tests take their guest from the artifact
 dependency's `CARGO_CDYLIB_FILE_*` path, whatever the profile.
 
+## Versions and publishing
+
+### Cargo's 0.x convention, not the real major
+
+Versions follow Cargo's convention below 1.0.0 too: a break raises the minor
+(`0.18.x` → `0.19.0`), at most once per crate per planned release
+([the rules](../AGENTS.md#versions-and-releases)). `arora` and `arora-web`
+continue at `0.19.0`, and their majors 3 to 18 are retired.
+
+**Why:** bumping the real major on every break, below 1.0.0 too, so that a
+break always reads as a major, took `arora` from 3.0.0 to 18.0.0 in 113 days,
+and every major made its consumers re-pin. A planned release gathers a crate's
+breaks into one version.
+
+### Crates publish on a tag, under a ceiling on their major
+
+`release.yml` publishes on a `v*` tag or by hand, and
+[`.github/ceilings.txt`](../.github/ceilings.txt) caps each published crate's
+major, which every pull request checks ([releasing](building.md#releasing)).
+
+**Why:** publishing on every push to `main` publishes whatever version a merge
+carries, so a pull request that raises `arora` to 19.0.0 publishes it on
+merge. crates.io serves the highest version that is not yanked, so one stray
+publish above the retired majors becomes every new consumer's default; the
+ceiling fails it before it merges.
+
 ## Out of scope (recorded so we remember why)
 
 - **Porting `arora-cli` and the remote registry to `wasm32`** — the browser

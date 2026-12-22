@@ -1,13 +1,16 @@
 name: Release (publish changed crates)
 
-# Publishes workspace crates to crates.io automatically on push to main.
-# "Only when actually changed" is enforced by version: a crate is published
-# only when its manifest version is not already on crates.io (so bump the
-# version to release; unchanged crates are skipped). This is more precise than
-# path filters for a workspace — a crate's version only moves when it changes.
+# Publishes workspace crates to crates.io on a version tag (`v*`) or when run
+# by hand, never on a push to a branch. "Only when actually changed" is
+# enforced by version: a crate is published only when its manifest version is
+# not already on crates.io (so bump the version to release; unchanged crates
+# are skipped). This is more precise than path filters for a workspace — a
+# crate's version only moves when it changes. The file keeps its name: each
+# crate's Trusted Publisher on crates.io names release.yml.
 on:
   push:
-    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
 
 jobs:
   publish:
@@ -17,6 +20,10 @@ jobs:
       id-token: write # crates.io trusted publishing (OIDC) — no stored token
     steps:
       - uses: actions/checkout@v6
+
+      # No crate publishes past its major's ceiling (.github/ceilings.txt).
+      - name: Check each crate's version against its ceiling
+        run: .github/scripts/check_ceilings.sh
 
       # Workspace resolution still pulls the private semio-* git deps (for the
       # not-yet-publishable crates), so configure git auth even though the

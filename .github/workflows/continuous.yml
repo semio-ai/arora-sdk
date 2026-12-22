@@ -330,6 +330,30 @@ jobs:
             lcov.info
             coverage.txt
 
+  # Each published crate's version against its ceiling (.github/ceilings.txt),
+  # on every pull request whatever it selects, then the check's own tests.
+  ceilings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      # The tests run the selection, whose `cargo metadata` resolves the
+      # private semio-* git dependencies.
+      - name: Configure cargo git access
+        run: |
+          mkdir -p ~/.cargo
+          echo "net.git-fetch-with-cli = true" >> ~/.cargo/config.toml
+          echo "${{ secrets.GH_PAT_STUDIO_ARORA }}" > ~/.my-credentials
+          git config --global credential.helper 'store --file ~/.my-credentials'
+
+      - name: Check each crate's version against its ceiling
+        run: .github/scripts/check_ceilings.sh
+
+      - name: Test the ceiling check
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/check_ceilings_test.sh
+
   markdown-link-check:
     runs-on: ubuntu-latest
     steps:

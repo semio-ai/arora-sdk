@@ -261,17 +261,30 @@ case it does not name.
 [`docs/building.md`](docs/building.md#releasing) has the mechanics; these are
 the rules.
 
-- **A breaking change bumps the real major**, below 1.0 too (`0.4` → `1.0.0` →
-  `2.0.0`): cargo's 0.x-minor convention is not used, so "we broke the API"
-  always reads as a major. Dependents re-pin in the same change, and a
-  dependent whose API carries the changed types bumps its own major.
-- **Before a major, list who can hit the break.** A change no consumer can
-  hit is not one: public fields added to a struct nobody builds by literal
-  ship as a minor.
-- **A requirement names the minor the code calls into** (`"1.2"`, not `"1"`),
+- **Versions follow Cargo's convention, below 1.0.0 too.** From 1.0.0 a break
+  raises the major; below it, a break raises the minor (`0.18.x` → `0.19.0`)
+  and anything else the patch. A crate takes at most one breaking version per
+  planned release, which carries all its breaks in that release. Dependents
+  re-pin in the same change, and a dependent whose API carries the changed
+  types takes its own breaking version. `arora`'s and `arora-web`'s majors 3
+  to 18 are retired: both continue at `0.19.0`.
+- **A requirement on a beta pins it exactly** (`=0.19.0-beta.1`): a caret
+  requirement on a prerelease also takes the later betas, which may break.
+- **Before a breaking version, list who can hit the break.** A change no
+  consumer can hit is not one: public fields added to a struct nobody builds
+  by literal ship as an addition.
+- **A requirement names the version the code calls into**: the minor from
+  1.0.0 (`"1.2"`, not `"1"`), the patch below it (`"0.19.2"`, not `"0.19"`),
   raised in the change that first uses the new API: a lockfile holding 1.0.0
   satisfies `"1"`. Path dependencies hide this inside the workspace; they
   still carry `version =`, which publishing keeps as the requirement.
+- **A version is set before its code reaches `main`**: in the pull request
+  for a fix, on the step's branch for a beta, on the staging branch before a
+  feature lands.
+- **A push publishes nothing.** Crates publish on a `v*` tag or by hand, and
+  none above its major's ceiling in `.github/ceilings.txt`, which every pull
+  request checks; a ceiling is raised in the change that sets the breaking
+  version.
 - **Every published crate keeps a Keep a Changelog `CHANGELOG.md`.**
 - **A crate whose API differs from its published version of the same number
   is bumped**: publishing resolves dependencies from crates.io only, so it
