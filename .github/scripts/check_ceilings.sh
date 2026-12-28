@@ -28,8 +28,10 @@ for crate in "${publishable[@]}"; do
   if [[ -z $ceiling ]]; then fail "$crate $ver has no ceiling in $ceilings"; continue; fi
   major=${ver%%.*}
   if ((major <= ceiling)); then echo "$crate $ver: within its ceiling of $ceiling"; continue; fi
-  # crates.io requires a User-Agent, as in release.yml.
-  code=$(curl -s -o /dev/null -w '%{http_code}' -H "User-Agent: arora-sdk-ci (github.com/semio-ai/arora-sdk)" \
+  # crates.io requires a User-Agent, as in release.yml. A timeout, a refused
+  # connection or an HTTP 408, 429 or 5xx is retried, so one transient error does
+  # not fail the check; the answer after the last attempt still decides it.
+  code=$(curl -s --retry 3 --retry-connrefused --max-time 20 -o /dev/null -w '%{http_code}' -H "User-Agent: arora-sdk-ci (github.com/semio-ai/arora-sdk)" \
     "https://crates.io/api/v1/crates/$crate/$ver" || true)
   case $code in
     200) echo "$crate $ver: above its ceiling of $ceiling, and already on crates.io" ;;
