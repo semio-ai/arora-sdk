@@ -8,10 +8,10 @@
 # A crate fails when its workspace version is above its ceiling (by major, and by
 # minor for a ceiling that names one) and crates.io does not have that version
 # yet, or when it has no ceiling. A version crates.io already has passes, since
-# publishing skips it: arora 18.0.0 under a ceiling of 0.19. Only a crate above its ceiling is looked up on crates.io; an
-# answer other than found or not found fails it too, so a check that could not
-# ask never passes. The crates are release.yml's `publishable` list, and their
-# versions come from `cargo metadata`.
+# publishing skips it: arora 18.0.0 under a ceiling of 0.19. Only a crate above
+# its ceiling is looked up on crates.io; an answer other than found or not found
+# fails it too, so a check that could not ask never passes. The crates are
+# release.yml's `publishable` list, and their versions come from `cargo metadata`.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 

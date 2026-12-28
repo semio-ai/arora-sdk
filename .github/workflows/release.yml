@@ -32,7 +32,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: .github/scripts/check_release_tag.sh "$TAG"
 
-      # No crate publishes past its major's ceiling (.github/ceilings.txt).
+      # No crate publishes past its ceiling (.github/ceilings.txt).
       - name: Check each crate's version against its ceiling
         run: .github/scripts/check_ceilings.sh
 

@@ -305,11 +305,11 @@ stops the run otherwise, before anything is published, so `v0.19.0-beta.1`
 publishes from a tree whose `arora` is 0.19.0-beta.1, never from one whose
 `arora` is 0.19.0. A tag with a prerelease also stops the run when a
 `publishable` crate has a final version crates.io lacks, because a published
-version is permanent: a beta tag releases no crate's final version. A run by hand publishes what the ref it runs on carries. The
-workflow then checks each crate against its [ceiling](#ceilings), walks its
-`publishable` list in dependency order and publishes each crate whose manifest
-version is not on crates.io yet, so a crate is released by raising its
-version. It authenticates with crates.io's trusted publishing (OIDC), with no
+version is permanent: a beta tag releases no crate's final version. A run by
+hand publishes what the ref it runs on carries. The workflow then checks each
+crate against its [ceiling](#ceilings), walks its `publishable` list in
+dependency order and publishes each crate whose manifest version is not on
+crates.io yet, so a crate is released by raising its version. It authenticates with crates.io's trusted publishing (OIDC), with no
 stored token. Each crate's Trusted Publisher on crates.io names the file
 `release.yml`, so the file keeps that name.
 
@@ -360,7 +360,8 @@ file in the same change.
 [`.github/ceilings.txt`](../.github/ceilings.txt) gives each crate
 `release.yml` publishes its highest version line: for `arora` and `arora-web`,
 whose majors 3 to 18 are retired, and for `arora-vfs`, which is below 1.0.0, a
-major and minor (`0.19`); for the rest, the current major.
+major and minor (`0.19` for the first two, `0.1` for `arora-vfs`); for the rest,
+the current major.
 [`check_ceilings.sh`](../.github/scripts/check_ceilings.sh) fails a crate whose
 version is above its ceiling and not yet on crates.io, or that has no ceiling,
 naming the crate, its version and its ceiling. A version crates.io already has
@@ -371,9 +372,8 @@ passes, since publishing skips it: `arora` 18.0.0 under a ceiling of 0.19. The
 A ceiling is raised in the change that sets a crate's breaking version, by one,
 so the break shows in that change's diff and its review. Below 1.0.0 a break
 raises the minor, so a 0.x crate's ceiling is raised by one minor (`0.19` to
-`0.20`). To run the check, then the
-tests of it, of the tag check and of `release.yml`'s steps, which need `jq` and
-`cargo` as CI has them:
+`0.20`). To run the check, then the tests of it, of the tag check and of
+`release.yml`'s steps, which need `jq` and `cargo` as CI has them:
 
 ```bash
 .github/scripts/check_ceilings.sh

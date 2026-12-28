@@ -458,7 +458,7 @@ continue at `0.19.0`, and their majors 3 to 18 are retired.
 consumer re-pin on each break. A planned release gathers a crate's breaks into
 one version.
 
-### Crates publish on a tag, under a ceiling on their major
+### Crates publish on a tag, under a ceiling
 
 `release.yml` publishes on a `v*` tag that names `arora`'s version, or by
 hand, and [`.github/ceilings.txt`](../.github/ceilings.txt) caps each published
@@ -469,8 +469,9 @@ crate's major, or its minor below 1.0.0, which every pull request checks
 carries, so a pull request that raises `arora` to 19.0.0 publishes it on
 merge. crates.io serves the highest version that is not yanked, so one stray
 publish above the ceiling, such as `arora` 19.0.0 or 0.99.0, becomes every new
-consumer's default; the ceiling fails it before it merges. A tag can be pushed on any branch, and the
-workflow publishes what the tagged tree carries: without the match,
+consumer's default; the ceiling fails it before it merges. A tag can be pushed
+on any branch, and the workflow publishes what the tagged tree carries: without
+the match,
 `v0.19.0-beta.1` pushed on `arora/0.19.0`, where `arora` is 0.19.0, would
 publish 0.19.0. Matching the tag to `arora`'s version keeps a beta publishable
 from the branch it is tagged on, and never the release in its place.

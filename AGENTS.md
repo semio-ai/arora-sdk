@@ -281,6 +281,9 @@ the rules.
 - **A version is set before its code reaches `main`**: in the pull request
   for a fix, on the step's branch for a beta, on the staging branch before a
   feature lands.
+- **A beta publishes no final version.** On a prerelease tag, every crate
+  whose version crates.io lacks takes a prerelease (`arora-engine 8.0.0-beta.1`,
+  pinned exactly) or is published before the tag is pushed.
 - **A push publishes nothing.** Crates publish on the tag that names
   `arora`'s version (`v0.19.0`) or by hand, and none above its ceiling in
   `.github/ceilings.txt` (its major, or below 1.0.0 its minor), which every
