@@ -309,9 +309,10 @@ version is permanent: a beta tag releases no crate's final version. A run by
 hand publishes what the ref it runs on carries. The workflow then checks each
 crate against its [ceiling](#ceilings), walks its `publishable` list in
 dependency order and publishes each crate whose manifest version is not on
-crates.io yet, so a crate is released by raising its version. It authenticates with crates.io's trusted publishing (OIDC), with no
-stored token. Each crate's Trusted Publisher on crates.io names the file
-`release.yml`, so the file keeps that name.
+crates.io yet, so a crate is released by raising its version. It authenticates
+with crates.io's trusted publishing (OIDC), with no stored token. Each crate's
+Trusted Publisher on crates.io names the file `release.yml`, so the file keeps
+that name.
 
 The published crates, in the order they are published:
 
