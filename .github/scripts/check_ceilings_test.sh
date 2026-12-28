@@ -117,7 +117,10 @@ prerelease_tag_publishes_no_final_version() {
   expect "$(check_tag v0.19.0-beta.1 "$tree")" 'exit=1' 'arora-engine 8.0.0 is a final version crates.io lacks' || return 1
   expect "$(check_tag v0.19.0-beta.1 "$tree" '' $'arora-engine 8.0.0')" 'exit=0' || return 1
   expect "$(check_tag v0.19.0-beta.1 "$tree" 'arora arora-web')" 'exit=0' "tag v0.19.0-beta.1 names arora 0.19.0-beta.1" || return 1
-  expect "$(check_tag v0.19.0 $'arora 0.19.0\narora-engine 8.0.0')" 'exit=0'
+  expect "$(check_tag v0.19.0 $'arora 0.19.0\narora-engine 8.0.0')" 'exit=0' || return 1
+  # A hyphen in build metadata is not a prerelease.
+  expect "$(check_tag v0.19.0+build-1 $'arora 0.19.0+build-1\narora-engine 8.0.0')" 'exit=0' || return 1
+  expect "$(check_tag v0.19.0-beta.1 $'arora 0.19.0-beta.1\narora-engine 8.0.0+build-1')" 'exit=1' 'arora-engine 8.0.0\+build-1 is a final version'
 }
 
 # release.yml's top-level `on:` block holds a push of `v*` tags and

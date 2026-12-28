@@ -8,7 +8,7 @@
 # then publishes only from a tree whose arora is 0.19.0-beta.1, never from one
 # whose arora is 0.19.0. The version is arora's in `cargo metadata`.
 #
-# A tag with a prerelease (`-`) publishes no final version: release.yml publishes
+# A tag with a prerelease (a `-` before any `+build` metadata) publishes no final version: release.yml publishes
 # every crate whose version crates.io lacks, and a version on crates.io is
 # permanent, so a beta tag must not release a crate's final version before its
 # release exists. Each of release.yml's `publishable` crates then has a
@@ -25,14 +25,14 @@ if [[ $tag != "v$ver" ]]; then
   echo "::error::tag $tag does not name arora's version $ver: only the tag v$ver publishes this tree"
   exit 1
 fi
-if [[ $ver == *-* ]]; then
+if [[ ${ver%%+*} == *-* ]]; then
   read -ra publishable < <(sed -n 's/^ *publishable=(\(.*\))$/\1/p' .github/workflows/release.yml)
   ((${#publishable[@]})) || { echo "::error::no publishable list in .github/workflows/release.yml"; exit 1; }
   versions=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | "\(.name) \(.version)"')
   failed=0
   for crate in "${publishable[@]}"; do
     cver=$(awk -v c="$crate" '$1 == c { print $2 }' <<<"$versions")
-    [[ -z $cver || $cver == *-* ]] && continue
+    [[ -z $cver || ${cver%%+*} == *-* ]] && continue
     # crates.io requires a User-Agent, as in release.yml; retries as in check_ceilings.sh.
     code=$(curl -s --retry 3 --retry-connrefused --max-time 20 -o /dev/null -w '%{http_code}' -H "User-Agent: arora-sdk-ci (github.com/semio-ai/arora-sdk)" \
       "https://crates.io/api/v1/crates/$crate/$cver" || true)
