@@ -356,18 +356,20 @@ file in the same change.
 ### Ceilings
 
 [`.github/ceilings.txt`](../.github/ceilings.txt) gives each crate
-`release.yml` publishes its highest major: 0 for `arora` and `arora-web`, whose
-majors 3 to 18 are retired, and its current major for the rest.
+`release.yml` publishes its highest version line: for `arora` and `arora-web`,
+whose majors 3 to 18 are retired, and for `arora-vfs`, which is below 1.0.0, a
+major and minor (`0.19`); for the rest, the current major.
 [`check_ceilings.sh`](../.github/scripts/check_ceilings.sh) fails a crate whose
 version is above its ceiling and not yet on crates.io, or that has no ceiling,
 naming the crate, its version and its ceiling. A version crates.io already has
-passes, since publishing skips it: `arora` 18.0.0 under a ceiling of 0. The
+passes, since publishing skips it: `arora` 18.0.0 under a ceiling of 0.19. The
 `ceilings` job of `continuous.yml` runs the check on every pull request, and
 `release.yml` before it publishes.
 
 A ceiling is raised in the change that sets a crate's breaking version, by one,
 so the break shows in that change's diff and its review. Below 1.0.0 a break
-raises the minor, so a 0.x crate's ceiling stays 0. To run the check, then the
+raises the minor, so a 0.x crate's ceiling is raised by one minor (`0.19` to
+`0.20`). To run the check, then the
 tests of it, of the tag check and of `release.yml`'s steps, which need `jq` and
 `cargo` as CI has them:
 

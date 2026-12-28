@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Checks each crate release.yml publishes against its ceiling, the highest major
-# .github/ceilings.txt allows it.
+# Checks each crate release.yml publishes against its ceiling, the highest version
+# line .github/ceilings.txt allows it: a major ("3"), or for a crate below 1.0.0 a
+# major and minor ("0.19").
 #
 #   check_ceilings.sh    exit 1, naming each crate that fails (report on stdout)
 #
-# A crate fails when its workspace version's major is above its ceiling and
-# crates.io does not have that version yet, or when it has no ceiling. A version
-# crates.io already has passes, since publishing skips it: arora 18.0.0 under a
-# ceiling of 0. Only a crate above its ceiling is looked up on crates.io; an
+# A crate fails when its workspace version is above its ceiling (by major, and by
+# minor for a ceiling that names one) and crates.io does not have that version
+# yet, or when it has no ceiling. A version crates.io already has passes, since
+# publishing skips it: arora 18.0.0 under a ceiling of 0.19. Only a crate above its ceiling is looked up on crates.io; an
 # answer other than found or not found fails it too, so a check that could not
 # ask never passes. The crates are release.yml's `publishable` list, and their
 # versions come from `cargo metadata`.
@@ -27,7 +28,14 @@ for crate in "${publishable[@]}"; do
   if [[ -z $ver ]]; then fail "$crate is not in the workspace"; continue; fi
   if [[ -z $ceiling ]]; then fail "$crate $ver has no ceiling in $ceilings"; continue; fi
   major=${ver%%.*}
-  if ((major <= ceiling)); then echo "$crate $ver: within its ceiling of $ceiling"; continue; fi
+  minor=${ver#*.}; minor=${minor%%.*}
+  # A ceiling "<major>.<minor>" caps the minor too; "<major>" caps the major only.
+  if [[ $ceiling == *.* ]]; then
+    ((major < ${ceiling%%.*} || (major == ${ceiling%%.*} && minor <= ${ceiling#*.}))) && within=1 || within=0
+  else
+    ((major <= ceiling)) && within=1 || within=0
+  fi
+  if ((within)); then echo "$crate $ver: within its ceiling of $ceiling"; continue; fi
   # crates.io requires a User-Agent, as in release.yml. A timeout, a refused
   # connection or an HTTP 408, 429 or 5xx is retried, so one transient error does
   # not fail the check; the answer after the last attempt still decides it.

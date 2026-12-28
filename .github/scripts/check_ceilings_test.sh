@@ -36,7 +36,7 @@ EOF
 chmod +x "$scratch/bin/cargo" "$scratch/bin/curl"
 
 # Runs the check in a repository whose release.yml publishes $1 (crates, space
-# separated) under the ceilings $2 ("<crate> <major>" lines), with the workspace
+# separated) under the ceilings $2 ("<crate> <ceiling>" lines), with the workspace
 # versions $3 and the crates.io versions $4 (both "<crate> <version>" lines).
 # Prints the check's output, then "exit=<status>".
 check() {
@@ -74,21 +74,23 @@ expect() {
 
 over_ceiling_fails() {
   local v
-  for v in 19.0.0 19.0.0-beta.1; do
-    expect "$(check arora 'arora 0' "arora $v" '')" 'exit=1' "arora $v is above its ceiling of 0" || return 1
+  for v in 19.0.0 19.0.0-beta.1 0.20.0 0.99.0 1.0.0; do
+    expect "$(check arora 'arora 0.19' "arora $v" '')" 'exit=1' "arora $v is above its ceiling of 0.19" || return 1
   done
+  expect "$(check arora-types 'arora-types 3' 'arora-types 4.0.0' '')" 'exit=1' 'arora-types 4.0.0 is above its ceiling of 3'
 }
 
 within_ceiling_passes() {
   local v
-  for v in 0.19.0 0.19.0-beta.1; do
-    expect "$(check arora 'arora 0' "arora $v" '')" 'exit=0' || return 1
+  for v in 0.19.0 0.19.0-beta.1 0.19.7 0.18.2; do
+    expect "$(check arora 'arora 0.19' "arora $v" '')" 'exit=0' || return 1
   done
-  expect "$(check arora 'arora 0' 'arora 18.0.0' 'arora 18.0.0')" 'exit=0' 'arora 18.0.0: above its ceiling of 0, and already on crates.io'
+  expect "$(check arora-types 'arora-types 3' 'arora-types 3.2.1' '')" 'exit=0' || return 1
+  expect "$(check arora 'arora 0.19' 'arora 18.0.0' 'arora 18.0.0')" 'exit=0' 'arora 18.0.0: above its ceiling of 0.19, and already on crates.io'
 }
 
 missing_ceiling_fails() {
-  expect "$(check 'arora arora-web' 'arora 0' $'arora 0.19.0\narora-web 0.19.0' '')" 'exit=1' 'arora-web 0.19.0 has no ceiling'
+  expect "$(check 'arora arora-web' 'arora 0.19' $'arora 0.19.0\narora-web 0.19.0' '')" 'exit=1' 'arora-web 0.19.0 has no ceiling'
 }
 
 tag_matches_arora() {
@@ -126,17 +128,25 @@ release_workflow() {
 
 # A commit on a copy of HEAD that changes only the ceiling files and the tag
 # check selects no member, as checked by this checkout's list_modified_targets.sh.
+# The copy's Cargo.lock is refreshed first, in the parent commit: the selection
+# runs `cargo metadata`, which rewrites a lock that is out of step with the
+# manifests, and that rewrite would otherwise select members.
 ceiling_files_select_nothing() {
   local wt=$scratch/wt
   git -C "$repo" worktree add -q --detach "$wt" HEAD || return 1
+  # A commit object made directly, so no identity or hook of this machine is involved.
+  commit() {
+    GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_NAME=test \
+      GIT_COMMITTER_EMAIL=test@example.invalid git -C "$wt" commit-tree "$(git -C "$wt" write-tree)" -p HEAD -m "$1"
+  }
+  (cd "$wt" && cargo metadata --format-version 1 --all-features >/dev/null) || return 1
+  git -C "$wt" add Cargo.lock || return 1
+  local base; base=$(commit 'Refresh Cargo.lock') && git -C "$wt" switch -q --detach "$base" || return 1
   local f; for f in .github/ceilings.txt .github/scripts/check_ceilings.sh .github/scripts/check_ceilings_test.sh \
     .github/scripts/check_release_tag.sh; do
     echo '# a change' >>"$wt/$f" && git -C "$wt" add "$f" || return 1
   done
-  # A commit object made directly, so no identity or hook of this machine is involved.
-  local c; c=$(GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_NAME=test \
-    GIT_COMMITTER_EMAIL=test@example.invalid git -C "$wt" commit-tree "$(git -C "$wt" write-tree)" -p HEAD -m 'Change the release checks') &&
-    git -C "$wt" switch -q --detach "$c" || return 1
+  local c; c=$(commit 'Change the release checks') && git -C "$wt" switch -q --detach "$c" || return 1
   local out status=0
   out=$(cd "$wt" && bash "$here/list_modified_targets.sh" HEAD~1 2>&1) || status=$?
   git -C "$repo" worktree remove --force "$wt"
