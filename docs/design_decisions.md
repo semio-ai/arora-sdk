@@ -471,9 +471,8 @@ merge. crates.io serves the highest version that is not yanked, so one stray
 publish above the ceiling, such as `arora` 19.0.0 or 0.99.0, becomes every new
 consumer's default; the ceiling fails it before it merges. A tag can be pushed
 on any branch, and the workflow publishes what the tagged tree carries: without
-the match,
-`v0.19.0-beta.1` pushed on `arora/0.19.0`, where `arora` is 0.19.0, would
-publish 0.19.0. Matching the tag to `arora`'s version keeps a beta publishable
+the match, `v0.19.0-beta.1` pushed on `arora/0.19.0`, where `arora` is 0.19.0,
+would publish 0.19.0. Matching the tag to `arora`'s version keeps a beta publishable
 from the branch it is tagged on, and never the release in its place.
 
 ## Out of scope (recorded so we remember why)

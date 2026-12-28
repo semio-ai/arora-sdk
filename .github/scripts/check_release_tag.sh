@@ -8,13 +8,13 @@
 # then publishes only from a tree whose arora is 0.19.0-beta.1, never from one
 # whose arora is 0.19.0. The version is arora's in `cargo metadata`.
 #
-# A tag with a prerelease (a `-` before any `+build` metadata) publishes no final version: release.yml publishes
-# every crate whose version crates.io lacks, and a version on crates.io is
-# permanent, so a beta tag must not release a crate's final version before its
-# release exists. Each of release.yml's `publishable` crates then has a
-# prerelease version or one crates.io already has; an answer from crates.io other
-# than found or not found fails the check, so a check that could not ask never
-# passes.
+# A tag with a prerelease (a `-` before any `+build` metadata) publishes no
+# final version: release.yml publishes every crate whose version crates.io
+# lacks, and a version on crates.io is permanent, so a beta tag must not release
+# a crate's final version before its release exists. Each of release.yml's
+# `publishable` crates then has a prerelease version or one crates.io already
+# has; an answer from crates.io other than found or not found fails the check,
+# so a check that could not ask never passes.
 set -euo pipefail
 tag=${1:?usage: check_release_tag.sh <tag>}
 cd "$(git rev-parse --show-toplevel)"
