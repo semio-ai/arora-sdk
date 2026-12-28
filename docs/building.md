@@ -303,7 +303,9 @@ a push to a branch. A tag publishes only when it is `v` followed by `arora`'s
 manifest version: [`check_release_tag.sh`](../.github/scripts/check_release_tag.sh)
 stops the run otherwise, before anything is published, so `v0.19.0-beta.1`
 publishes from a tree whose `arora` is 0.19.0-beta.1, never from one whose
-`arora` is 0.19.0. A run by hand publishes what the ref it runs on carries. The
+`arora` is 0.19.0. A tag with a prerelease also stops the run when a
+`publishable` crate has a final version crates.io lacks, because a published
+version is permanent: a beta tag releases no crate's final version. A run by hand publishes what the ref it runs on carries. The
 workflow then checks each crate against its [ceiling](#ceilings), walks its
 `publishable` list in dependency order and publishes each crate whose manifest
 version is not on crates.io yet, so a crate is released by raising its

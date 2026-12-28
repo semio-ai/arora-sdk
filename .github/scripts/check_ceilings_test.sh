@@ -54,14 +54,19 @@ check() {
 }
 
 # Runs check_release_tag.sh on the tag $1 in a repository with the workspace
-# versions $2 ("<crate> <version>" lines). Prints the check's output, then
-# "exit=<status>".
+# versions $2 ("<crate> <version>" lines), whose release.yml publishes $3 (crates,
+# space separated; default, or when empty: every crate in $2) and whose crates.io has the
+# versions $4 ("<crate> <version>" lines; default: none). Prints the check's
+# output, then "exit=<status>".
 check_tag() {
   local dir; dir=$(mktemp -d -p "$scratch")
   git -C "$dir" init -q
+  mkdir -p "$dir/.github/workflows"
+  printf '          publishable=(%s)\n' "${3:-$(cut -d' ' -f1 <<<"$2" | tr '\n' ' ' | sed 's/ $//')}" >"$dir/.github/workflows/release.yml"
   printf '%s\n' "$2" >"$dir/versions"
+  printf '%s\n' "${4-}" >"$dir/published"
   local status=0
-  (cd "$dir" && PATH="$scratch/bin:$PATH" STUB_VERSIONS="$dir/versions" \
+  (cd "$dir" && PATH="$scratch/bin:$PATH" STUB_VERSIONS="$dir/versions" STUB_PUBLISHED="$dir/published" \
     bash "$here/check_release_tag.sh" "$1") || status=$?
   echo "exit=$status"
 }
@@ -101,6 +106,18 @@ tag_matches_arora() {
   expect "$(check_tag v0.19.0-beta.1 'arora 0.19.0')" 'exit=1' "tag v0.19.0-beta.1 does not name arora's version 0.19.0" || return 1
   expect "$(check_tag v0.19.0 'arora 0.19.0-beta.1')" 'exit=1' || return 1
   expect "$(check_tag 0.19.0 'arora 0.19.0')" 'exit=1'
+}
+
+# A tag with a prerelease publishes no final version crates.io lacks: a beta tag
+# on a tree that also carries arora-engine 8.0.0 fails, naming it, unless
+# crates.io has 8.0.0 already; prerelease versions pass; a final tag is not
+# looked up at all (no crates.io answer is needed for it).
+prerelease_tag_publishes_no_final_version() {
+  local tree=$'arora 0.19.0-beta.1\narora-engine 8.0.0\narora-web 0.19.0-beta.1'
+  expect "$(check_tag v0.19.0-beta.1 "$tree")" 'exit=1' 'arora-engine 8.0.0 is a final version crates.io lacks' || return 1
+  expect "$(check_tag v0.19.0-beta.1 "$tree" '' $'arora-engine 8.0.0')" 'exit=0' || return 1
+  expect "$(check_tag v0.19.0-beta.1 "$tree" 'arora arora-web')" 'exit=0' "tag v0.19.0-beta.1 names arora 0.19.0-beta.1" || return 1
+  expect "$(check_tag v0.19.0 $'arora 0.19.0\narora-engine 8.0.0')" 'exit=0'
 }
 
 # release.yml's top-level `on:` block holds a push of `v*` tags and
@@ -154,7 +171,7 @@ ceiling_files_select_nothing() {
   ((status == 0)) || { echo "list_modified_targets.sh exited $status"; return 1; }
 }
 
-tests=(over_ceiling_fails within_ceiling_passes missing_ceiling_fails tag_matches_arora release_workflow ceiling_files_select_nothing)
+tests=(over_ceiling_fails within_ceiling_passes missing_ceiling_fails tag_matches_arora prerelease_tag_publishes_no_final_version release_workflow ceiling_files_select_nothing)
 (($#)) && tests=("$@")
 failed=0
 for t in "${tests[@]}"; do
