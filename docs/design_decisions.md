@@ -454,10 +454,9 @@ Versions follow Cargo's convention below 1.0.0 too: a break raises the minor
 ([the rules](../AGENTS.md#versions-and-releases)). `arora` and `arora-web`
 continue at `0.19.0`, and their majors 3 to 18 are retired.
 
-**Why:** bumping the real major on every break, below 1.0.0 too, so that a
-break always reads as a major, took `arora` from 3.0.0 to 18.0.0 in 113 days,
-and every major made its consumers re-pin. A planned release gathers a crate's
-breaks into one version.
+**Why:** bumping the real major on every break, below 1.0.0 too, makes every
+consumer re-pin on each break. A planned release gathers a crate's breaks into
+one version.
 
 ### Crates publish on a tag, under a ceiling on their major
 
