@@ -299,9 +299,14 @@ would be two distinct `Bridge` traits that do not type-check together.
 
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on a
 version tag (`v*`, such as `v0.19.0`) or by hand (`workflow_dispatch`), never on
-a push to a branch. It checks each crate against its [ceiling](#ceilings), then
-walks its `publishable` list in dependency order and publishes each crate whose
-manifest version is not on crates.io yet, so a crate is released by raising its
+a push to a branch. A tag publishes only when it is `v` followed by `arora`'s
+manifest version: [`check_release_tag.sh`](../.github/scripts/check_release_tag.sh)
+stops the run otherwise, before anything is published, so `v0.19.0-beta.1`
+publishes from a tree whose `arora` is 0.19.0-beta.1, never from one whose
+`arora` is 0.19.0. A run by hand publishes what the ref it runs on carries. The
+workflow then checks each crate against its [ceiling](#ceilings), walks its
+`publishable` list in dependency order and publishes each crate whose manifest
+version is not on crates.io yet, so a crate is released by raising its
 version. It authenticates with crates.io's trusted publishing (OIDC), with no
 stored token. Each crate's Trusted Publisher on crates.io names the file
 `release.yml`, so the file keeps that name.
@@ -332,8 +337,10 @@ To release a crate:
    entry to its `CHANGELOG.md`. A breaking version above the crate's ceiling
    raises the ceiling in the same change.
 2. Raise the requirement in the crates that use what the new version adds.
-3. Merge, then push a `v*` tag on the merged commit, or run the workflow by
-   hand on it. A crate that a crate of the same release depends on is
+3. Merge, then push the tag that names `arora`'s version on the merged commit
+   (`v0.19.0` for `arora` 0.19.0), or run the workflow by hand on it. A release
+   that leaves `arora`'s version as it is has no new tag to push, so it runs by
+   hand. A crate that a crate of the same release depends on is
    published first, and the workflow retries a publish while the index catches
    up.
 
@@ -360,8 +367,9 @@ passes, since publishing skips it: `arora` 18.0.0 under a ceiling of 0. The
 
 A ceiling is raised in the change that sets a crate's breaking version, by one,
 so the break shows in that change's diff and its review. Below 1.0.0 a break
-raises the minor, so a 0.x crate's ceiling stays 0. To run the check, and its
-tests, which need `jq` and `cargo` as CI has them:
+raises the minor, so a 0.x crate's ceiling stays 0. To run the check, then the
+tests of it, of the tag check and of `release.yml`'s steps, which need `jq` and
+`cargo` as CI has them:
 
 ```bash
 .github/scripts/check_ceilings.sh

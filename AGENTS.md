@@ -281,10 +281,10 @@ the rules.
 - **A version is set before its code reaches `main`**: in the pull request
   for a fix, on the step's branch for a beta, on the staging branch before a
   feature lands.
-- **A push publishes nothing.** Crates publish on a `v*` tag or by hand, and
-  none above its major's ceiling in `.github/ceilings.txt`, which every pull
-  request checks; a ceiling is raised in the change that sets the breaking
-  version.
+- **A push publishes nothing.** Crates publish on the tag that names
+  `arora`'s version (`v0.19.0`) or by hand, and none above its major's ceiling
+  in `.github/ceilings.txt`, which every pull request checks; a ceiling is
+  raised in the change that sets the breaking version.
 - **Every published crate keeps a Keep a Changelog `CHANGELOG.md`.**
 - **A crate whose API differs from its published version of the same number
   is bumped**: publishing resolves dependencies from crates.io only, so it

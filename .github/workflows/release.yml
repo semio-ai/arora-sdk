@@ -1,7 +1,8 @@
 name: Release (publish changed crates)
 
-# Publishes workspace crates to crates.io on a version tag (`v*`) or when run
-# by hand, never on a push to a branch. "Only when actually changed" is
+# Publishes workspace crates to crates.io on a version tag (`v*`) that names
+# arora's version, or when run by hand, never on a push to a branch. A run by
+# hand publishes what the ref it runs on carries. "Only when actually changed" is
 # enforced by version: a crate is published only when its manifest version is
 # not already on crates.io (so bump the version to release; unchanged crates
 # are skipped). This is more precise than path filters for a workspace — a
@@ -20,6 +21,16 @@ jobs:
       id-token: write # crates.io trusted publishing (OIDC) — no stored token
     steps:
       - uses: actions/checkout@v6
+
+      # A tag publishes only the release it names: arora's version, so a tag
+      # such as v0.19.0-beta.1 on a tree whose arora is 0.19.0 publishes
+      # nothing. The tag reaches the script through the environment, never
+      # spliced into the command.
+      - name: Check the tag against arora's version
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: .github/scripts/check_release_tag.sh "$TAG"
 
       # No crate publishes past its major's ceiling (.github/ceilings.txt).
       - name: Check each crate's version against its ceiling

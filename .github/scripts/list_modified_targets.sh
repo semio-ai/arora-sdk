@@ -24,7 +24,8 @@ IGNORE=(
   '*.md' LICENSE NOTICE 'docs/*' 'examples/policy-modules/*' '.vscode/*' .gitignore
   .github/workflows/release.yml .github/workflows/markdown-link-check-config.json
   .github/workflows/windows.yml .github/scripts/windows_subsuite.sh   # no Linux job runs them
-  .github/ceilings.txt .github/scripts/check_ceilings.sh .github/scripts/check_ceilings_test.sh   # the ceilings job runs them on every pull request
+  # The ceilings job runs these on every pull request.
+  .github/ceilings.txt .github/scripts/check_ceilings.sh .github/scripts/check_ceilings_test.sh .github/scripts/check_release_tag.sh
 )
 # Files outside a member that it reads: "<glob> <package>".
 INPUTS=(

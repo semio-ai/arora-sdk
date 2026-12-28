@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Tests check_ceilings.sh, release.yml's triggers, and what list_modified_targets.sh
-# selects for the ceiling files.
+# Tests the checks release.yml runs before it publishes (check_ceilings.sh and
+# check_release_tag.sh), release.yml's triggers and steps, and what
+# list_modified_targets.sh selects for the checks' files.
 #
 #   bash .github/scripts/check_ceilings_test.sh [test ...]    every test, or those named
 #
-# The check runs in a throwaway repository with stand-ins for `cargo metadata`
+# A check runs in a throwaway repository with stand-ins for `cargo metadata`
 # (the versions a test gives) and for crates.io (the versions a test says it
 # has). The last two tests read this repository: release.yml as it is, and the
 # selection over a copy of HEAD; the selection needs jq and cargo, as in CI.
@@ -52,6 +53,19 @@ check() {
   echo "exit=$status"
 }
 
+# Runs check_release_tag.sh on the tag $1 in a repository with the workspace
+# versions $2 ("<crate> <version>" lines). Prints the check's output, then
+# "exit=<status>".
+check_tag() {
+  local dir; dir=$(mktemp -d -p "$scratch")
+  git -C "$dir" init -q
+  printf '%s\n' "$2" >"$dir/versions"
+  local status=0
+  (cd "$dir" && PATH="$scratch/bin:$PATH" STUB_VERSIONS="$dir/versions" \
+    bash "$here/check_release_tag.sh" "$1") || status=$?
+  echo "exit=$status"
+}
+
 # Fails, naming the output, unless it matches every pattern (grep -E).
 expect() {
   local out=$1; shift
@@ -77,32 +91,51 @@ missing_ceiling_fails() {
   expect "$(check 'arora arora-web' 'arora 0' $'arora 0.19.0\narora-web 0.19.0' '')" 'exit=1' 'arora-web 0.19.0 has no ceiling'
 }
 
+tag_matches_arora() {
+  local v
+  for v in 0.19.0 0.19.0-beta.1; do
+    expect "$(check_tag "v$v" "arora $v")" 'exit=0' "tag v$v names arora $v" || return 1
+  done
+  expect "$(check_tag v0.19.0-beta.1 'arora 0.19.0')" 'exit=1' "tag v0.19.0-beta.1 does not name arora's version 0.19.0" || return 1
+  expect "$(check_tag v0.19.0 'arora 0.19.0-beta.1')" 'exit=1' || return 1
+  expect "$(check_tag 0.19.0 'arora 0.19.0')" 'exit=1'
+}
+
 # release.yml's top-level `on:` block holds a push of `v*` tags and
-# workflow_dispatch, and nothing else; the ceiling check comes before the
-# publish step.
+# workflow_dispatch, and nothing else. The tag check runs on a push only, on the
+# pushed tag; it and the ceiling check come before the publish step.
 release_workflow() {
   local wf=$repo/.github/workflows/release.yml triggers
   triggers=$(awk '/^on:/ { on = 1; next } on && /^[^ #]/ { exit } on && NF && $1 !~ /^#/' "$wf" | tr -s ' ' | sed 's/^ //')
   [[ $triggers == $'push:\ntags: [\'v*\']\nworkflow_dispatch:' ]] ||
     { printf 'release.yml triggers on:\n%s\n' "$triggers"; return 1; }
-  local check publish
-  check=$(grep -n 'check_ceilings.sh' "$wf" | head -n1 | cut -d: -f1)
+  # The step that runs the tag check, from its `- ` line to the next step's.
+  local step
+  step=$(awk '/^      - / { if (s ~ /check_release_tag\.sh/) { found = 1; exit } s = "" } { s = s $0 "\n" }
+    END { if (found || s ~ /check_release_tag\.sh/) printf "%s", s }' "$wf")
+  expect "$step" "^ +if: github\.event_name == 'push'$" '^ +TAG: \$\{\{ github\.ref_name \}\}$' \
+    'check_release_tag\.sh "\$TAG"$' || return 1
+  local publish script line
   publish=$(grep -n 'cargo publish' "$wf" | head -n1 | cut -d: -f1)
-  [[ -n $check && -n $publish ]] && ((check < publish)) ||
-    { echo "release.yml runs check_ceilings.sh at line ${check:-none}, cargo publish at ${publish:-none}"; return 1; }
+  for script in check_release_tag.sh check_ceilings.sh; do
+    line=$(grep -n "$script" "$wf" | head -n1 | cut -d: -f1)
+    [[ -n $line && -n $publish ]] && ((line < publish)) ||
+      { echo "release.yml runs $script at line ${line:-none}, cargo publish at ${publish:-none}"; return 1; }
+  done
 }
 
-# A commit on a copy of HEAD that changes only the ceiling files selects no
-# member, as checked by this checkout's list_modified_targets.sh.
+# A commit on a copy of HEAD that changes only the ceiling files and the tag
+# check selects no member, as checked by this checkout's list_modified_targets.sh.
 ceiling_files_select_nothing() {
   local wt=$scratch/wt
   git -C "$repo" worktree add -q --detach "$wt" HEAD || return 1
-  local f; for f in .github/ceilings.txt .github/scripts/check_ceilings.sh .github/scripts/check_ceilings_test.sh; do
+  local f; for f in .github/ceilings.txt .github/scripts/check_ceilings.sh .github/scripts/check_ceilings_test.sh \
+    .github/scripts/check_release_tag.sh; do
     echo '# a change' >>"$wt/$f" && git -C "$wt" add "$f" || return 1
   done
   # A commit object made directly, so no identity or hook of this machine is involved.
   local c; c=$(GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_NAME=test \
-    GIT_COMMITTER_EMAIL=test@example.invalid git -C "$wt" commit-tree "$(git -C "$wt" write-tree)" -p HEAD -m 'Change the ceiling files') &&
+    GIT_COMMITTER_EMAIL=test@example.invalid git -C "$wt" commit-tree "$(git -C "$wt" write-tree)" -p HEAD -m 'Change the release checks') &&
     git -C "$wt" switch -q --detach "$c" || return 1
   local out status=0
   out=$(cd "$wt" && bash "$here/list_modified_targets.sh" HEAD~1 2>&1) || status=$?
@@ -111,7 +144,7 @@ ceiling_files_select_nothing() {
   ((status == 0)) || { echo "list_modified_targets.sh exited $status"; return 1; }
 }
 
-tests=(over_ceiling_fails within_ceiling_passes missing_ceiling_fails release_workflow ceiling_files_select_nothing)
+tests=(over_ceiling_fails within_ceiling_passes missing_ceiling_fails tag_matches_arora release_workflow ceiling_files_select_nothing)
 (($#)) && tests=("$@")
 failed=0
 for t in "${tests[@]}"; do

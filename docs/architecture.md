@@ -252,6 +252,7 @@ ceiling. A pull request builds only the members its diff reaches.
 [Testing](testing.md#what-ci-runs) details each job and how the selection is
 made.
 
-[`release.yml`](../.github/workflows/release.yml) publishes, on a `v*` tag or
-when run by hand, each publishable crate whose version is not yet on crates.io
-and is within its ceiling ([releasing](building.md#releasing)).
+[`release.yml`](../.github/workflows/release.yml) publishes, on a `v*` tag that
+names `arora`'s version or when run by hand, each publishable crate whose
+version is not yet on crates.io and is within its ceiling
+([releasing](building.md#releasing)).

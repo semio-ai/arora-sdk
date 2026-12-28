@@ -331,7 +331,8 @@ jobs:
             coverage.txt
 
   # Each published crate's version against its ceiling (.github/ceilings.txt),
-  # on every pull request whatever it selects, then the check's own tests.
+  # on every pull request whatever it selects, then the tests of that check and
+  # of release.yml's tag check.
   ceilings:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -350,7 +351,7 @@ jobs:
       - name: Check each crate's version against its ceiling
         run: .github/scripts/check_ceilings.sh
 
-      - name: Test the ceiling check
+      - name: Test the ceiling and tag checks
         if: ${{ !cancelled() }}
         run: bash .github/scripts/check_ceilings_test.sh
 

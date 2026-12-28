@@ -218,7 +218,7 @@ line to add.
 | `browser` | `arora-engine`, `arora` or `arora-web` | [The browser tests](#browser-tests), and `cargo build -p arora-web --target wasm32-unknown-unknown`. |
 | `coverage` | pushes to `main` only | [Coverage](#coverage). |
 | `markdown-link-check` | always | Checks the links of every Markdown file. |
-| `ceilings` | always | `check_ceilings.sh`, each published crate's version against its [ceiling](building.md#ceilings), then the check's tests. |
+| `ceilings` | always | `check_ceilings.sh`, each published crate's version against its [ceiling](building.md#ceilings), then the tests of it and of `release.yml`'s [tag check](building.md#releasing). |
 
 `select` has ten minutes, every Rust job forty. The Rust jobs restore a cache of
 the dependencies, which only `main` saves. A pull request that changes only
