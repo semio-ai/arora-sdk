@@ -445,6 +445,49 @@ that read the C++ guests from `target/<profile>/modules/` pick `release` from
 `debug_assertions`. The browser tests take their guest from the artifact
 dependency's `CARGO_CDYLIB_FILE_*` path, whatever the profile.
 
+## Versions and publishing
+
+### Cargo's 0.x convention, not the real major
+
+Versions follow Cargo's convention below 1.0.0 too: a break raises the minor
+(`0.18.x` → `0.19.0`), at most once per crate per planned release
+([the rules](../AGENTS.md#versions-and-releases)). `arora` and `arora-web`
+continue at `0.19.0`, and their majors 3 to 18 are retired.
+
+**Why:** bumping the real major on every break, below 1.0.0 too, makes every
+consumer re-pin on each break. A planned release gathers a crate's breaks into
+one version.
+
+### Crates publish on a tag
+
+`release.yml` publishes on a `v*` tag that names `arora`'s version, or by
+hand ([releasing](building.md#releasing)).
+
+**Why:** publishing on every push to `main` publishes whatever version a merge
+carries, so a pull request that raises `arora` to 19.0.0 publishes it on
+merge, and crates.io serves the highest version that is not yanked, so one
+stray publish becomes every new consumer's default. A tag can be pushed
+on any branch, and the workflow publishes what the tagged tree carries: without
+the match, `v0.19.0-beta.1` pushed on `arora/0.19.0`, where `arora` is 0.19.0,
+would publish 0.19.0. Matching the tag to `arora`'s version keeps a beta publishable
+from the branch it is tagged on, and never the release in its place.
+
+### The version rules are written, with one check
+
+The version rules live in [`AGENTS.md`](../AGENTS.md#versions-and-releases),
+and one CI job checks one of them: `arora` and `arora-web` stay below 1.0.0
+([version checks](building.md#version-checks)).
+
+**Why:** the stray publish that does most harm is `arora` or `arora-web` back
+above 1.0.0, which would become every new consumer's default over the 0.x
+line; the check fails it on the pull request. The other rules are judged by
+the author and the review.
+
+**Not chosen:** a file of per-crate ceilings, checked on every pull request
+and before publishing. The commit that raises a version can raise its
+ceiling too, so the check proves only that two files agree, at the cost of a
+file, a script and a CI job to keep.
+
 ## Out of scope (recorded so we remember why)
 
 - **Porting `arora-cli` and the remote registry to `wasm32`** — the browser

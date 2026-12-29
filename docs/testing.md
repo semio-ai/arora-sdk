@@ -218,10 +218,12 @@ line to add.
 | `browser` | `arora-engine`, `arora` or `arora-web` | [The browser tests](#browser-tests), and `cargo build -p arora-web --target wasm32-unknown-unknown`. |
 | `coverage` | pushes to `main` only | [Coverage](#coverage). |
 | `markdown-link-check` | always | Checks the links of every Markdown file. |
+| `versions` | always | `check_zero_x.sh`: `arora` and `arora-web` below 1.0.0 ([version checks](building.md#version-checks)). |
 
 `select` has ten minutes, every Rust job forty. The Rust jobs restore a cache of
 the dependencies, which only `main` saves. A pull request that changes only
-files `IGNORE` matches runs `select` and `markdown-link-check` alone.
+files `IGNORE` matches runs `select`, `markdown-link-check` and `versions`
+alone.
 
 To check a page's links as CI does:
 

@@ -330,6 +330,17 @@ jobs:
             lcov.info
             coverage.txt
 
+  # arora and arora-web below 1.0.0, Cargo's 0.x convention (AGENTS.md,
+  # "Versions and releases"), on every pull request whatever it selects.
+  versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check that arora and arora-web stay below 1.0.0
+        run: .github/scripts/check_zero_x.sh
+
   markdown-link-check:
     runs-on: ubuntu-latest
     steps:

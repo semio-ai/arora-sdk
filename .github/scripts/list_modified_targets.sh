@@ -24,6 +24,8 @@ IGNORE=(
   '*.md' LICENSE NOTICE 'docs/*' 'examples/policy-modules/*' '.vscode/*' .gitignore
   .github/workflows/release.yml .github/workflows/markdown-link-check-config.json
   .github/workflows/windows.yml .github/scripts/windows_subsuite.sh   # no Linux job runs them
+  # The release checks and their tests: the versions job runs the 0.x check on every pull request.
+  .github/scripts/check_release_tag.sh .github/scripts/check_zero_x.sh .github/scripts/check_release_test.sh
 )
 # Files outside a member that it reads: "<glob> <package>".
 INPUTS=(

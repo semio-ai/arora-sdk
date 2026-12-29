@@ -297,11 +297,18 @@ would be two distinct `Bridge` traits that do not type-check together.
 
 ## Releasing
 
-[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on every
-push to `main`. It walks its `publishable` list in dependency order and
-publishes each crate whose manifest version is not on crates.io yet, so a crate
-is released by raising its version. It authenticates with crates.io's trusted
-publishing (OIDC), with no stored token.
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on a
+version tag (`v*`, such as `v0.19.0`) or by hand (`workflow_dispatch`), never on
+a push to a branch. A tag publishes only when it is `v` followed by `arora`'s
+manifest version: [`check_release_tag.sh`](../.github/scripts/check_release_tag.sh)
+stops the run otherwise, before anything is published, so `v0.19.0-beta.1`
+publishes from a tree whose `arora` is 0.19.0-beta.1, never from one whose
+`arora` is 0.19.0. A run by hand publishes what the ref it runs on carries.
+The workflow then walks its `publishable` list in dependency order and publishes each crate whose manifest version is not on
+crates.io yet, so a crate is released by raising its version. It authenticates
+with crates.io's trusted publishing (OIDC), with no stored token. Each crate's
+Trusted Publisher on crates.io names the file `release.yml`, so the file keeps
+that name.
 
 The published crates, in the order they are published:
 
@@ -324,10 +331,14 @@ guests.
 
 To release a crate:
 
-1. Raise its `version`, following Semantic Versioning, and add the version's
+1. Raise its `version`, following the
+   [version rules](../AGENTS.md#versions-and-releases), and add the version's
    entry to its `CHANGELOG.md`.
 2. Raise the requirement in the crates that use what the new version adds.
-3. Merge to `main`. A crate that a crate of the same release depends on is
+3. Merge, then push the tag that names `arora`'s version on the merged commit
+   (`v0.19.0` for `arora` 0.19.0), or run the workflow by hand on it. A release
+   that leaves `arora`'s version as it is has no new tag to push, so it runs by
+   hand. A crate that a crate of the same release depends on is
    published first, and the workflow retries a publish while the index catches
    up.
 
@@ -338,6 +349,24 @@ re-run); the crates already published are skipped. A new crate joins the list on
 exists on crates.io with a Trusted Publisher for `semio-ai/arora-sdk` and
 `release.yml`; crates.io configures one only on an existing crate, so a new
 crate's first version is published by hand.
+
+### Version checks
+
+The version rules live in [`AGENTS.md`](../AGENTS.md#versions-and-releases),
+for every contributor and agent, and one of them is checked:
+[`check_zero_x.sh`](../.github/scripts/check_zero_x.sh) fails when `arora` or
+`arora-web` is at 1.0.0 or above in a version crates.io lacks, naming the crate
+and the version. A version crates.io already has passes, since publishing skips
+it (`arora` 18.0.0). The `versions` job of `continuous.yml` runs it on every
+pull request.
+
+To run it, then the tests of it, of the tag check and of `release.yml`'s
+triggers and steps, which need `jq` and `cargo` as CI has them:
+
+```bash
+.github/scripts/check_zero_x.sh
+bash .github/scripts/check_release_test.sh
+```
 
 ## Troubleshooting
 
