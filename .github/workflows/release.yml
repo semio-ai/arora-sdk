@@ -32,10 +32,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: .github/scripts/check_release_tag.sh "$TAG"
 
-      # No crate publishes past its ceiling (.github/ceilings.txt).
-      - name: Check each crate's version against its ceiling
-        run: .github/scripts/check_ceilings.sh
-
       # Workspace resolution still pulls the private semio-* git deps (for the
       # not-yet-publishable crates), so configure git auth even though the
       # publishable crates themselves are semio-free.

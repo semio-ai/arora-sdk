@@ -279,16 +279,14 @@ the rules.
   satisfies `"1"`. Path dependencies hide this inside the workspace; they
   still carry `version =`, which publishing keeps as the requirement.
 - **A version is set before its code reaches `main`**: in the pull request
-  for a fix, on the step's branch for a beta, on the staging branch before a
-  feature lands.
+  for a fix, on the staging branch before a feature lands.
 - **A beta publishes no final version.** On a prerelease tag, every crate
   whose version crates.io lacks takes a prerelease (`arora-engine 8.0.0-beta.1`,
   pinned exactly) or is published before the tag is pushed.
 - **A push publishes nothing.** Crates publish on the tag that names
-  `arora`'s version (`v0.19.0`) or by hand, and none above its ceiling in
-  `.github/ceilings.txt` (its major, or below 1.0.0 its minor), which every
-  pull request checks; a ceiling is raised in the change that sets the breaking
-  version.
+  `arora`'s version (`v0.19.0`) or by hand. Every pull request checks that
+  `arora` and `arora-web` stay below 1.0.0; every other version rule is kept
+  by its author and its review.
 - **Every published crate keeps a Keep a Changelog `CHANGELOG.md`.**
 - **A crate whose API differs from its published version of the same number
   is bumped**: publishing resolves dependencies from crates.io only, so it

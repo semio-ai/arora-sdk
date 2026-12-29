@@ -247,12 +247,12 @@ guests are built by CMake, invoked from their `build.rs`, with a WASI SDK the
 request and every push to `main`, as parallel jobs: the tests of the default
 members, the ROS 2 Zenoh backend, the robot runners and their Studio builds,
 clippy and rustfmt, the browser tests in headless Firefox, coverage on `main`,
-a link check of the Markdown, and each published crate's version against its
-ceiling. A pull request builds only the members its diff reaches.
+a link check of the Markdown, and a check that `arora` and `arora-web` stay
+below 1.0.0. A pull request builds only the members its diff reaches.
 [Testing](testing.md#what-ci-runs) details each job and how the selection is
 made.
 
 [`release.yml`](../.github/workflows/release.yml) publishes, on a `v*` tag that
 names `arora`'s version or when run by hand, each publishable crate whose
-version is not yet on crates.io and is within its ceiling
+version is not yet on crates.io
 ([releasing](building.md#releasing)).
