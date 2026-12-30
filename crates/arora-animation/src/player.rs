@@ -293,13 +293,21 @@ impl Player {
     /// so do bounds of no width once it reaches them.
     ///
     /// A player that does not move, one within bounds of no width included,
-    /// and a `duration` of 0 or less, are paused at once; so is a player whose
+    /// and a `duration` of 0 or less, are paused at once; so is one that has
+    /// not started, where it waits, although the instant it was given may be
+    /// past; and so is a player whose
     /// clock is set back, before the stop or during it: slowing resumes only
     /// once the clock has caught up, which would move it long after it was
     /// told to stop. One already coming to rest slows from the speed it is
     /// left with, when that rests it sooner; otherwise nothing changes, so
     /// asking again never prolongs a stop.
     pub fn ease_to_rest(&mut self, at: Nanos, duration: Nanos, length: Nanos) {
+        let waits = matches!(self.clock, Clock::Waiting { .. });
+        if waits && self.now.is_some_and(|last| at <= last) {
+            // Advancing would start it, from its instant on.
+            self.hold();
+            return;
+        }
         self.advance(at, length);
         let speed = self.velocity().abs();
         let set_back = self.now.is_some_and(|last| at < last);
@@ -796,12 +804,21 @@ mod tests {
         let mut waiting = Player::new();
         waiting.play_at(0, 2_000 * MS, length);
         waiting.ease_to_rest(1_000 * MS, 400 * MS, length);
+        let mut late = Player::new();
+        late.play_at(1_000 * MS, 200 * MS, length);
+        late.ease_to_rest(1_000 * MS, 400 * MS, length);
         let mut still = playing(LoopMode::Once);
         still.set_speed(0, 0.0, length);
         still.ease_to_rest(1_000 * MS, 400 * MS, length);
         let mut empty = playing(LoopMode::Loop);
         empty.ease_to_rest(1_000 * MS, 400 * MS, 0);
-        for (mut p, at) in [(now, 1_000), (waiting, 0), (still, 0), (empty, 0)] {
+        for (mut p, at) in [
+            (now, 1_000),
+            (waiting, 0),
+            (late, 0),
+            (still, 0),
+            (empty, 0),
+        ] {
             assert_eq!((p.state(), p.waiting()), (State::Paused, false));
             p.advance(9_000 * MS, length);
             assert_eq!(p.position(), at * MS);

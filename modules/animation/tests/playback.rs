@@ -888,24 +888,66 @@ fn a_module_not_stepped_through_the_loss_does_not_play_on_through_it() {
     assert_eq!(now.time_ns, before);
 }
 
+#[test]
+fn a_module_not_stepped_during_the_stop_does_not_go_on_with_it() {
+    let (mut a, driven, _) = driven_and_autonomous();
+    let lost = SECOND + TIMEOUT;
+    for t in (SECOND..=lost + STOP / 4).step_by(5 * MS as usize) {
+        a.step(0, Some(t));
+    }
+    let before = player(&mut a, driven);
+    assert_eq!(before.state, "playing");
+    a.step(0, Some(lost + STOP / 4 + TIMEOUT));
+    let now = player(&mut a, driven);
+    assert_eq!(
+        (now.state.as_str(), now.time_ns),
+        ("paused", before.time_ns)
+    );
+}
+
+/// A beat that a later one overtook names a player nobody stated since.
+#[test]
+fn a_loss_holds_the_players_of_a_beat_that_arrives_out_of_order() {
+    let (mut a, driven, other) = driven_and_autonomous();
+    a.pause(other);
+    for t in (SECOND..=SECOND + TIMEOUT).step_by(50 * MS as usize) {
+        a.step(0, Some(t));
+    }
+    beat(&mut a, "studio", 30, 19, driven);
+    assert_eq!(a.play(other), other);
+    a.pause(other);
+    beat(&mut a, "studio", 21, 19, other);
+    for player in [driven, other] {
+        assert_eq!(a.play(player), u32::MAX);
+        assert_eq!(a.seek(player, 0), u32::MAX);
+    }
+    assert_eq!(a.driver_contact().unwrap().players, vec![driven]);
+    beat(&mut a, "studio", 31, 30, driven);
+    assert_eq!(a.play(other), other);
+}
+
 /// Beats taken before the step that follows a gap acknowledge an answer the
 /// module had not seen acknowledged, but do not tell when they were sent.
 #[test]
 fn what_reaches_a_module_that_was_not_stepped_plays_nothing() {
-    let (mut a, driven, _) = driven_and_autonomous();
-    a.pause(driven);
-    a.step(0, Some(SECOND + 10 * MS));
-    let held = player(&mut a, driven);
-    beat(&mut a, "studio", 21, 20, driven);
-    a.play(driven);
-    for t in 0..20 {
-        a.step(0, Some(8 * SECOND + t * 10 * MS));
+    type Command = fn(&mut AnimationModule, u32) -> u32;
+    let plays: [Command; 2] = [|a, p| a.play(p), |a, p| a.play_at(p, SECOND / 2)];
+    for play in plays {
+        let (mut a, driven, _) = driven_and_autonomous();
+        a.pause(driven);
+        a.step(0, Some(SECOND + 10 * MS));
+        let held = player(&mut a, driven);
+        beat(&mut a, "studio", 21, 20, driven);
+        play(&mut a, driven);
+        for t in 0..20 {
+            a.step(0, Some(8 * SECOND + t * 10 * MS));
+        }
+        assert!(a.driver_contact().unwrap().lost);
+        assert_eq!(player(&mut a, driven), held);
+        beat(&mut a, "studio", 22, 21, driven);
+        beat(&mut a, "studio", 23, 22, driven);
+        assert_eq!(a.play(driven), driven);
     }
-    assert!(a.driver_contact().unwrap().lost);
-    assert_eq!(player(&mut a, driven), held);
-    beat(&mut a, "studio", 22, 21, driven);
-    beat(&mut a, "studio", 23, 22, driven);
-    assert_eq!(a.play(driven), driven);
 }
 
 /// The gap since a step that came before the contact is none of its own.
