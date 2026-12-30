@@ -181,12 +181,18 @@ A module that loses its driver stops by itself. On the step that finds the
 loss, the players the driver stated slow to rest over its `stop_ns`, along
 their animations, and hold. Contact returns once the driver acknowledges an
 answer given after that step. Until then, a command that would start one of
-those players or take it elsewhere is refused (`play`, `play_at`, `seek`,
-`stop`, an offset, a rate, a weight above 0): a link that was silent may deliver
-what it kept all at once, and nothing sent before the driver heard of the module
-again acknowledges such an answer. Contact that returns starts
+those players or take it elsewhere is refused: `play`, `play_at`, `seek`,
+`stop`, a length, an offset, a rate, a weight above 0, and another version of an
+animation it plays. A link that was silent may deliver what it kept all at once,
+and nothing sent before the driver heard of the module again acknowledges such
+an answer. If the driver never returns, its players are held until another
+driver opens a contact. Contact that returns starts
 nothing: the players hold until a command plays them. Players no driver states,
 and those of a driver that released the contact, play on.
+
+A module that was not stepped for the timeout has lost its driver too, and its
+players hold where the last step left them. It has no clock between steps, so it
+finds the loss on the next one: a `seek` that arrives just before is applied.
 
 ## Records
 

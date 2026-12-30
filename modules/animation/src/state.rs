@@ -76,8 +76,18 @@ impl AnimationModule {
         id
     }
 
+    /// Whether a player that plays `anim` is held by the loss of its driver.
+    fn holds_one_of(&self, anim: u32) -> bool {
+        self.engine.players().iter().any(|player| {
+            self.drivers.holds(player.id.0) && player.instances.iter().any(|i| i.anim.0 == anim)
+        })
+    }
+
     fn reload(&mut self, anim: u32, clip: arora_animation::Clip, narrow: Vec<bool>) -> bool {
-        if clip.validate().is_err() || !self.engine.reload(AnimId(anim), clip, narrow.clone()) {
+        if self.holds_one_of(anim)
+            || clip.validate().is_err()
+            || !self.engine.reload(AnimId(anim), clip, narrow.clone())
+        {
             return false;
         }
         self.narrow.insert(anim, narrow);
@@ -324,7 +334,8 @@ impl AnimationContract for AnimationModule {
     fn set_length(&mut self, player: u32, length_ns: Option<u64>) -> u32 {
         result(
             player,
-            self.engine.set_length(PlayerId(player), length_ns.map(ns)),
+            !self.drivers.holds(player)
+                && self.engine.set_length(PlayerId(player), length_ns.map(ns)),
         )
     }
     fn set_reversed(&mut self, player: u32, reversed: bool) -> u32 {

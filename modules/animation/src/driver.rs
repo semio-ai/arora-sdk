@@ -27,12 +27,22 @@ pub trait DriverContract {
     /// loss was found, or another driver replaces it. Until then, what would
     /// start one of the driver's players or take it elsewhere is refused:
     /// `play`, `play_at`, `seek`, `stop`, `set_start_offset`, `set_rate`,
-    /// `set_time_scale`, and an instance added or weighed above 0. A link that
-    /// was silent may deliver at once all that it kept, and nothing sent
-    /// before the driver heard of the module again acknowledges such an
-    /// answer, so no command from before the loss moves a player after it. A
-    /// refused `stop` still has the player rest where it is. A driver sends
-    /// its next command after the beat that acknowledges.
+    /// `set_time_scale`, `set_length`, an instance added or weighed above 0,
+    /// and `reload_clip` and `reload_animation` of what one of them plays.
+    /// Those are the players stated when the loss was found and in every beat
+    /// since. A link that was silent may deliver at once all that it kept, and
+    /// nothing sent before the driver heard of the module again acknowledges
+    /// such an answer, so no command from before the loss moves a player after
+    /// it. A refused `stop` still has the player rest where it is. A driver
+    /// sends its next command after the beat that acknowledges.
+    ///
+    /// A module that was not stepped for `timeout_ns` finds the loss on its
+    /// next step, whatever beats it received meanwhile, and its players hold
+    /// where the last one left them. What reached it before that step was not
+    /// refused: a play among it starts nothing, but a `seek` is applied.
+    ///
+    /// The players of a driver that never returns stay held until another
+    /// contact replaces it.
     ///
     /// Answers the greatest beat received from the driver, which the driver
     /// acknowledges in its next beats: a beat whose answer never arrives does
@@ -155,16 +165,16 @@ impl Drivers {
     pub(crate) fn holds(&self, player: u32) -> bool {
         self.contact
             .as_ref()
-            .is_some_and(|c| c.lost.is_some() && c.players.contains(&player))
+            .and_then(|c| c.lost.as_ref())
+            .is_some_and(|loss| loss.players.contains(&player))
     }
 
     /// Moves the contact from the module's clock `last` to `now`, and tells
     /// whether it is lost then: the players to slow to rest, and how long
     /// from `last` is left of the stop, 0 or less once it is over.
     pub(crate) fn step(&mut self, last: i64, now: i64) -> Option<(&[u32], i64)> {
-        let contact = self.contact.as_mut()?;
-        let rests = contact.step(last, now)?;
-        Some((contact.players.as_slice(), rests.saturating_sub(last)))
+        let loss = self.contact.as_mut()?.step(last, now)?;
+        Some((loss.players.as_slice(), loss.rests.saturating_sub(last)))
     }
 }
 
@@ -186,17 +196,23 @@ pub(crate) struct Contact {
     /// to come before it, the module's standing still between steps. None
     /// until that step.
     fresh: Option<i64>,
+    /// Whether a step came since the contact opened, so that the next one tells
+    /// how long the module was not stepped during it.
+    stepped: bool,
     lost: Option<Loss>,
 }
 
 /// A loss of contact, from the step that finds it until the driver
 /// acknowledges a later answer.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Loss {
     /// When the players are to be at rest.
     rests: i64,
     /// The greatest beat answered before it was found.
     beat: u64,
+    /// The players it holds: those the driver stated when it was found, and in
+    /// any beat since. A late beat that states others frees none.
+    players: Vec<u32>,
 }
 
 impl Contact {
@@ -210,6 +226,7 @@ impl Contact {
             timeout,
             stop,
             fresh: None,
+            stepped: false,
             lost: None,
         }
     }
@@ -229,12 +246,19 @@ impl Contact {
             if answered.contains(&acknowledged) && acknowledged > self.acknowledged {
                 self.acknowledged = acknowledged;
                 // What a silent link kept acknowledges answers from before.
-                if self.lost.is_none_or(|loss| acknowledged > loss.beat) {
+                if (self.lost.as_ref()).is_none_or(|loss| acknowledged > loss.beat) {
                     self.fresh = None;
                     self.lost = None;
                 }
             }
             self.beat = beat;
+            if let Some(loss) = &mut self.lost {
+                for player in &players {
+                    if !loss.players.contains(player) {
+                        loss.players.push(*player);
+                    }
+                }
+            }
             self.players = players;
             self.timeout = timeout;
             self.stop = stop;
@@ -242,18 +266,25 @@ impl Contact {
         self.beat
     }
 
-    /// When the players are to be at rest, if the contact is lost at `now`.
-    fn step(&mut self, last: i64, now: i64) -> Option<i64> {
+    /// The loss as it stands at `now`, if the contact is lost then.
+    fn step(&mut self, last: i64, now: i64) -> Option<&Loss> {
         // A clock set back starts the silence again, rather than hide it
         // until the clock is past where it was.
         self.fresh = Some(self.fresh.map_or(now, |fresh| fresh.min(now)));
-        if self.lost.is_none() && self.silent(now) >= self.timeout {
+        // The beats received while the module was not stepped may all have been
+        // kept by a silent link: they do not tell when they were sent.
+        let unstepped = self.stepped && now.saturating_sub(last) >= self.timeout;
+        self.stepped = true;
+        if self.lost.is_none() && (unstepped || self.silent(now) >= self.timeout) {
             self.lost = Some(Loss {
-                rests: last.saturating_add(self.stop),
+                // What the players drive has stood still since that step: it
+                // rests there, rather than go on by the way of an eased stop.
+                rests: last.saturating_add(if unstepped { 0 } else { self.stop }),
                 beat: self.beat,
+                players: self.players.clone(),
             });
         }
-        self.lost.map(|loss| loss.rests)
+        self.lost.as_ref()
     }
 
     /// How long ago, at the module's clock `now`, the driver last

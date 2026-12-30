@@ -885,10 +885,40 @@ fn a_module_not_stepped_through_the_loss_does_not_play_on_through_it() {
     a.step(0, Some(4 * SECOND));
     let now = player(&mut a, driven);
     assert_eq!(now.state, "paused");
-    assert_eq!(
-        (now.time_ns + now.duration_ns - before) % now.duration_ns,
-        STOP / 2
-    );
+    assert_eq!(now.time_ns, before);
+}
+
+/// Beats taken before the step that follows a gap acknowledge an answer the
+/// module had not seen acknowledged, but do not tell when they were sent.
+#[test]
+fn what_reaches_a_module_that_was_not_stepped_plays_nothing() {
+    let (mut a, driven, _) = driven_and_autonomous();
+    a.pause(driven);
+    a.step(0, Some(SECOND + 10 * MS));
+    let held = player(&mut a, driven);
+    beat(&mut a, "studio", 21, 20, driven);
+    a.play(driven);
+    for t in 0..20 {
+        a.step(0, Some(8 * SECOND + t * 10 * MS));
+    }
+    assert!(a.driver_contact().unwrap().lost);
+    assert_eq!(player(&mut a, driven), held);
+    beat(&mut a, "studio", 22, 21, driven);
+    beat(&mut a, "studio", 23, 22, driven);
+    assert_eq!(a.play(driven), driven);
+}
+
+/// The gap since a step that came before the contact is none of its own.
+#[test]
+fn a_contact_opened_after_a_pause_of_the_steps_is_held() {
+    let (mut a, _, driven, _) = setup(clip());
+    a.step(0, Some(0));
+    beat(&mut a, "studio", 1, 0, driven);
+    a.play(driven);
+    a.step(0, Some(60 * SECOND));
+    a.step(0, Some(60 * SECOND + 10 * MS));
+    assert!(!a.driver_contact().unwrap().lost);
+    assert_eq!(player(&mut a, driven).state, "playing");
 }
 
 /// A burst of what a silent link kept, all of it sent before the driver could
@@ -897,7 +927,7 @@ fn a_module_not_stepped_through_the_loss_does_not_play_on_through_it() {
 #[test]
 fn what_a_silent_link_kept_moves_nothing_once_it_is_delivered() {
     type Command = fn(&mut AnimationModule, u32, u32) -> u32;
-    let commands: [(&str, Command); 8] = [
+    let commands: [(&str, Command); 10] = [
         ("play", |a, p, _| a.play(p)),
         ("play_at", |a, p, _| a.play_at(p, 0)),
         ("seek", |a, p, _| a.seek(p, SECOND / 4)),
@@ -908,9 +938,17 @@ fn what_a_silent_link_kept_moves_nothing_once_it_is_delivered() {
             a.set_start_offset(p, i, 100 * MS as i64)
         }),
         ("set_rate", |a, p, i| a.set_rate(p, i, 0.5)),
+        ("set_length", |a, p, _| a.set_length(p, Some(SECOND / 4))),
+        ("reload_clip", |a, p, _| {
+            if a.reload_clip(0, clip()) {
+                p
+            } else {
+                u32::MAX
+            }
+        }),
     ];
     for (name, command) in commands {
-        let (mut a, driven, _) = driven_and_autonomous();
+        let (mut a, driven, autonomous) = driven_and_autonomous();
         let returned = SECOND + TIMEOUT + 7 * SECOND;
         for t in (SECOND..returned).step_by(10 * MS as usize) {
             a.step(0, Some(t));
@@ -923,7 +961,10 @@ fn what_a_silent_link_kept_moves_nothing_once_it_is_delivered() {
             beat(&mut a, "studio", n, 20, driven);
         }
         assert_eq!(command(&mut a, driven, instance), u32::MAX, "{name}");
-        beat(&mut a, "studio", 30, 20, driven);
+        // A late beat that states another player frees this one no more than
+        // one that states it.
+        beat(&mut a, "studio", 30, 20, autonomous);
+        assert_eq!(command(&mut a, driven, instance), u32::MAX, "{name}");
         for t in 0..20 {
             a.step(0, Some(returned + t * 10 * MS));
         }
