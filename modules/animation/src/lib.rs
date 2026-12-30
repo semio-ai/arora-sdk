@@ -14,6 +14,7 @@ mod convert;
 #[cfg(feature = "module-dir")]
 pub mod module_dir;
 mod records;
+mod shared;
 mod state;
 use arora_types::module::declared::AroraFunction;
 pub use convert::ConversionError;
@@ -199,7 +200,7 @@ pub trait AnimationContract {
 
 /// Every function, acting on `state` alone: one registration's.
 pub fn exports(state: AnimationModule) -> Vec<AroraFunction> {
-    animation_contract::exports(state)
+    animation_contract::exports(shared::Shared::new(state))
 }
 
 thread_local! {
