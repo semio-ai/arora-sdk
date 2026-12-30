@@ -1004,10 +1004,11 @@ fn a_play_kept_by_a_link_through_the_loss_starts_nothing_wherever_it_arrives() {
         let lost = SECOND + TIMEOUT;
         a.step(0, Some(lost));
         a.step(0, Some(lost + 600 * MS));
-        assert_eq!(player(&mut a, driven).state, "paused");
+        let held = player(&mut a, driven);
+        assert_eq!(held.state, "paused");
         let start = |a: &mut AnimationModule| {
             assert_eq!(a.play(driven), u32::MAX);
-            assert_eq!(a.play_at(driven, lost + SECOND), u32::MAX);
+            assert_eq!(a.play_at(driven, lost + 700 * MS), u32::MAX);
             assert_eq!(a.seek(driven, 0), u32::MAX);
         };
         for kept in 0..3 {
@@ -1025,8 +1026,9 @@ fn a_play_kept_by_a_link_through_the_loss_starts_nothing_wherever_it_arrives() {
         // starts nothing by itself.
         beat(&mut a, "studio", last + 4, last + 3, driven);
         a.step(0, Some(lost + 620 * MS));
-        a.step(0, Some(lost + 2 * SECOND));
-        assert!(player(&mut a, driven).state == "paused", "{play_after}");
+        a.step(0, Some(lost + SECOND));
+        assert!(!a.driver_contact().unwrap().lost);
+        assert_eq!(player(&mut a, driven), held, "{play_after}");
     }
 }
 
