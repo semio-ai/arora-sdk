@@ -18,6 +18,9 @@ All notable changes to `arora-animation-module`. The format follows
   `DriverContact` 1.0.0. Without a first beat nothing is monitored.
 - A module that loses its driver slows the driver's players to rest over the
   duration the driver asked for, and holds them, also once contact returns.
+  From the loss until the driver acknowledges an answer given after it, what
+  would move them is refused, so a command that a silent link kept and
+  delivers late moves nothing.
   Players that no driver states play on. `stops_on_loss` states that it does,
   for a client to read before it relies on it.
 - `DriverContract`, the contract of these four functions. `exports`
