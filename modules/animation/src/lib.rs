@@ -4,11 +4,10 @@
 //! registration.
 //!
 //! The functions are declared twice, with the same ids: as contracts
-//! ([`AnimationContract`], and [`DriverContract`] for the client that drives
-//! players), whose methods take the state they act on, so a host that runs many devices in one process registers one state per device
-//! ([`AnimationContract`], and [`EaseContract`] for the eased stop), whose
-//! methods take the state they act on, so a host that runs many devices in one
-//! process registers one state per device
+//! ([`AnimationContract`], [`DriverContract`] for the client that drives
+//! players, and [`EaseContract`] for the eased stop), whose methods take the
+//! state they act on, so a host that runs many devices in one process registers
+//! one state per device
 //! (`HostModule::from_exports(animation::ids::MODULE, exports(AnimationModule::new()))`);
 //! and as the module [`animation`], whose free functions act on the guest's
 //! one state and give the guest its entry points and its header. A test
