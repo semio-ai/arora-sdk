@@ -291,8 +291,8 @@ impl Player {
     /// of heading end the stop at once, and hold it; another speed is kept for
     /// the next play. A loop mode that stops it at a bound rests it there.
     ///
-    /// A player that does not move, and a `duration` of 0 or less, are paused
-    /// at once; so is a player whose clock is set back, before the stop or
+    /// A player that does not move, one within bounds of no width included,
+    /// and a `duration` of 0 or less, are paused at once; so is a player whose clock is set back, before the stop or
     /// during it: slowing resumes only once the clock has caught up, which
     /// would move it long after it was told to stop. One already coming to rest slows from the speed it is left
     /// with, when that rests it sooner; otherwise nothing changes, so asking
@@ -301,7 +301,9 @@ impl Player {
         self.advance(at, length);
         let speed = self.velocity().abs();
         let set_back = self.now.is_some_and(|last| at < last);
-        if speed == 0.0 || duration <= 0 || set_back {
+        let (lo, hi) = self.bounds_of_window(length);
+        let held = lo == hi && self.position == lo;
+        if speed == 0.0 || held || duration <= 0 || set_back {
             self.hold();
             return;
         }
@@ -788,7 +790,9 @@ mod tests {
         let mut still = playing(LoopMode::Once);
         still.set_speed(0, 0.0, length);
         still.ease_to_rest(1_000 * MS, 400 * MS, length);
-        for (mut p, at) in [(now, 1_000), (waiting, 0), (still, 0)] {
+        let mut empty = playing(LoopMode::Loop);
+        empty.ease_to_rest(1_000 * MS, 400 * MS, 0);
+        for (mut p, at) in [(now, 1_000), (waiting, 0), (still, 0), (empty, 0)] {
             assert_eq!((p.state(), p.waiting()), (State::Paused, false));
             p.advance(9_000 * MS, length);
             assert_eq!(p.position(), at * MS);
