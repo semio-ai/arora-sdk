@@ -108,7 +108,8 @@ order; `animation::ids` holds the module, function and parameter ids.
 - **Feedback.** `player_states` reports each player's transport and
   instances as `PlayerState`s.
 - **Driver.** `heartbeat`, `release_driver` and `driver_contact` keep the
-  contact with the remote client that drives players ([below](#a-drivers-contact)).
+  contact with the remote client that drives players, and `stops_on_loss`
+  states that they come to rest without it ([below](#a-drivers-contact)).
 - **Baking.** `bake` and `bake_with_derivatives` sample a loaded animation
   over a window of its local time at a frame rate (60 by default), as a
   `BakedAnimation`.

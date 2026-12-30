@@ -793,6 +793,7 @@ fn player(a: &mut AnimationModule, p: u32) -> PlayerState {
 #[test]
 fn loss_stops_only_driven_motion() {
     let (mut a, driven, autonomous) = driven_and_autonomous();
+    assert!(a.stops_on_loss());
     // The last answer acknowledged was dated by the step at 1 s.
     let lost = SECOND + TIMEOUT;
     a.step(0, Some(lost - 10 * MS));

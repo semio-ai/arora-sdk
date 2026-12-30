@@ -60,6 +60,13 @@ pub trait DriverContract {
     /// The contact as it stands at the last step; none without a driver.
     #[export(id = "76697a69-6a00-0000-0f00-000000000022")]
     fn driver_contact(&mut self) -> Option<DriverContact>;
+    /// Whether the module brings a lost driver's players to rest by itself,
+    /// as [`heartbeat`](DriverContract::heartbeat) describes: a client reads
+    /// the capability here, since taking beats alone promises to tell of a
+    /// loss, not to stop for it. A module that does not describe this
+    /// function is to be taken for one that plays on.
+    #[export(id = "76697a69-6a00-0000-0f00-000000000024")]
+    fn stops_on_loss(&mut self) -> bool;
 }
 
 /// How many former drivers of each kind are remembered: a beat that arrives

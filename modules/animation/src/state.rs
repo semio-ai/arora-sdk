@@ -393,4 +393,7 @@ impl DriverContract for AnimationModule {
         let exists = |player| players.iter().any(|p| p.id.0 == player);
         Some(self.drivers.contact()?.state(self.clock, exists))
     }
+    fn stops_on_loss(&mut self) -> bool {
+        true
+    }
 }

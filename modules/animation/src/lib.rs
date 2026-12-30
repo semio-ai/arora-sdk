@@ -478,4 +478,8 @@ pub mod animation {
     ) -> u32 {
         guest(|a| EaseContract::ease_to_rest(a, player, duration_ns))
     }
+    #[export(id = "76697a69-6a00-0000-0f00-000000000024")]
+    pub fn stops_on_loss() -> bool {
+        guest(DriverContract::stops_on_loss)
+    }
 }
