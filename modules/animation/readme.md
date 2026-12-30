@@ -192,7 +192,10 @@ and those of a driver that released the contact, play on.
 
 A module that was not stepped for the timeout has lost its driver too, and its
 players hold where the last step left them. It has no clock between steps, so it
-finds the loss on the next one: a `seek` that arrives just before is applied.
+finds the loss on the next one: of the commands that arrive just before, a play
+starts nothing, but one that places a player (`play_at`, `seek`, `stop`, a
+length, an offset, a rate, a weight, another version of its animation) is
+applied.
 
 ## Records
 

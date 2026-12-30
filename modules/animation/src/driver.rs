@@ -39,7 +39,8 @@ pub trait DriverContract {
     /// A module that was not stepped for `timeout_ns` finds the loss on its
     /// next step, whatever beats it received meanwhile, and its players hold
     /// where the last one left them. What reached it before that step was not
-    /// refused: a play among it starts nothing, but a `seek` is applied.
+    /// refused: a play among it starts nothing, but a command that places a
+    /// player, as `seek` or `stop` does, is applied.
     ///
     /// The players of a driver that never returns stay held until another
     /// contact replaces it.
