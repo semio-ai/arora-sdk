@@ -28,7 +28,9 @@ pub trait DriverContract {
     /// start one of the driver's players or take it elsewhere is refused:
     /// `play`, `play_at`, `seek`, `stop`, `set_start_offset`, `set_rate`,
     /// `set_time_scale`, `set_length`, an instance added or weighed above 0,
-    /// and `reload_clip` and `reload_animation` of what one of them plays.
+    /// and `reload_clip` and `reload_animation` of what one of them plays; so
+    /// are `set_loop` and `set_window` until the player rests, which would lead
+    /// its stop elsewhere.
     /// Those are the players stated when the loss was found and in every beat
     /// received since, whatever its number. A link that was silent may deliver at once all that it kept, and
     /// nothing sent before the driver heard of the module again acknowledges

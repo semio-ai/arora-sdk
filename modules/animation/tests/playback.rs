@@ -889,6 +889,44 @@ fn a_module_not_stepped_through_the_loss_does_not_play_on_through_it() {
 }
 
 #[test]
+fn settings_that_arrive_during_the_stop_do_not_lead_it_elsewhere() {
+    type Setting = fn(&mut AnimationModule, u32) -> u32;
+    let settings: [Setting; 5] = [
+        |a, p| a.set_loop(p, "loop".into()),
+        |a, p| a.set_loop(p, "pingpong".into()),
+        |a, p| a.set_window(p, 0, Some(950 * MS)),
+        |a, p| a.set_window(p, SECOND / 10, Some(SECOND / 5)),
+        |a, p| a.set_length(p, Some(950 * MS)),
+    ];
+    for setting in settings {
+        let (mut a, _, p, _) = setup(clip());
+        a.set_loop(p, "once".into());
+        a.step(0, Some(0));
+        beat(&mut a, "studio", 1, 0, p);
+        a.play_at(p, TIMEOUT - 900 * MS);
+        for t in (0..=TIMEOUT).step_by(50 * MS as usize) {
+            a.step(0, Some(t));
+        }
+        // It is 900 ms into its second as the loss is found.
+        assert_eq!(setting(&mut a, p), u32::MAX);
+        let mut last = player(&mut a, p).time_ns;
+        for t in 1..=60 {
+            a.step(0, Some(TIMEOUT + t * 10 * MS));
+            let now = player(&mut a, p).time_ns;
+            assert!(now >= last);
+            last = now;
+        }
+        let held = player(&mut a, p);
+        assert_eq!((held.time_ns, held.state.as_str()), (SECOND, "paused"));
+        // At rest, how it plays next moves nothing.
+        assert_eq!(a.set_loop(p, "loop".into()), p);
+        assert_eq!(a.set_window(p, 0, Some(950 * MS)), p);
+        a.step(0, Some(TIMEOUT + SECOND));
+        assert_eq!(player(&mut a, p).time_ns, SECOND);
+    }
+}
+
+#[test]
 fn a_module_not_stepped_during_the_stop_does_not_go_on_with_it() {
     let (mut a, driven, _) = driven_and_autonomous();
     let lost = SECOND + TIMEOUT;
