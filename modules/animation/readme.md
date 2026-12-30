@@ -8,8 +8,8 @@ animations and players.
 
 | | |
 |---|---|
-| Package | `arora-animation-module` 2.0.0 |
-| Module | `@arora/animation` 3.0.0: named `animation` in the `arora` scope, record path `arora.animation` |
+| Package | `arora-animation-module` 2.1.0 |
+| Module | `@arora/animation` 3.1.0: named `animation` in the `arora` scope, record path `arora.animation` |
 | Module id | `76697a69-6a00-0000-0d00-000000000000` |
 
 ## Playing an animation from a behavior

@@ -7,9 +7,10 @@
 pub trait EaseContract {
     /// Slows `player` evenly to rest over `duration_ns` of the module's
     /// clock, along its animation and under its loop mode, then holds it. Its
-    /// state is `playing` until it rests, then `paused`. Meanwhile `play` and
-    /// `play_at` start it again; `pause`, `stop`, `seek`, a speed of 0 or of
-    /// the other sign and a change of heading hold it at once.
+    /// state is `playing` until it rests, then `paused`. Meanwhile `play`
+    /// starts it again and `play_at` holds it until its instant; `pause`,
+    /// `stop`, `seek`, a speed of 0 or of the other sign, a change of heading
+    /// and a clock set back hold it at once.
     ///
     /// A duration of 0 pauses it at once, and so does any on a player that
     /// does not move. Asked again before it rests, it rests at the sooner of

@@ -26,7 +26,7 @@ yaml_serde = "0.10"
 uuid = "1"
 # The declared guest, host-side: its header and type records.
 test-rust-wasm = { path = "../modules/test-rust-wasm" }
-arora-animation-module = { path = "../modules/animation", version = "2", features = ["module-dir"] }
+arora-animation-module = { path = "../modules/animation", version = "2.1", features = ["module-dir"] }
 # The status and tick ids the behavior-tree node guest's calls carry.
 arora-behavior = { path = "../crates/arora-behavior" }
 arora-behavior-tree-types = { path = "../crates/arora-behavior-tree-types" }
