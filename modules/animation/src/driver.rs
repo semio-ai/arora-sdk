@@ -20,9 +20,11 @@ pub trait DriverContract {
     /// On the step that finds the loss, the driver's players that play slow
     /// to rest over `stop_ns` and hold, as
     /// [`ease_to_rest`](crate::EaseContract::ease_to_rest) does. Until the
-    /// contact returns, or another driver's replaces it, so does any of them
-    /// started meanwhile. They stay at rest once it returns: only a new
-    /// command starts them. A player no driver states is left alone.
+    /// contact returns, or another driver's replaces it, any of them started
+    /// meanwhile rests by the end of that same stop, and one started after it
+    /// does not move: starting again never prolongs the stop. They stay at
+    /// rest once contact returns: only a new command starts them. A player no
+    /// driver states is left alone.
     ///
     /// Answers the greatest beat received from the driver, which the driver
     /// acknowledges in its next beats: a beat whose answer never arrives does
@@ -130,14 +132,13 @@ impl Drivers {
         current
     }
 
-    /// Moves the contact to the module's clock `now`, and tells whether it is
-    /// lost then: the players to slow to rest, and over how long.
-    pub(crate) fn step(&mut self, now: i64) -> Option<(&[u32], i64)> {
+    /// Moves the contact from the module's clock `last` to `now`, and tells
+    /// whether it is lost then: the players to slow to rest, and how long
+    /// from `last` is left of the stop, 0 or less once it is over.
+    pub(crate) fn step(&mut self, last: i64, now: i64) -> Option<(&[u32], i64)> {
         let contact = self.contact.as_mut()?;
-        contact.step(now);
-        contact
-            .lost(now)
-            .then_some((contact.players.as_slice(), contact.stop))
+        let rests = contact.step(last, now)?;
+        Some((contact.players.as_slice(), rests.saturating_sub(last)))
     }
 }
 
@@ -159,6 +160,10 @@ pub(crate) struct Contact {
     /// to come before it, the module's standing still between steps. None
     /// until that step.
     fresh: Option<i64>,
+    /// While the contact is lost: when the players are to be at rest. One
+    /// time for the whole loss, so players started again during it do not
+    /// move on for another stop each.
+    rests: Option<i64>,
 }
 
 impl Contact {
@@ -172,6 +177,7 @@ impl Contact {
             timeout,
             stop,
             fresh: None,
+            rests: None,
         }
     }
 
@@ -199,10 +205,15 @@ impl Contact {
         self.beat
     }
 
-    fn step(&mut self, now: i64) {
+    /// When the players are to be at rest, if the contact is lost at `now`.
+    fn step(&mut self, last: i64, now: i64) -> Option<i64> {
         // A clock set back starts the silence again, rather than hide it
         // until the clock is past where it was.
         self.fresh = Some(self.fresh.map_or(now, |fresh| fresh.min(now)));
+        self.rests = self
+            .lost(now)
+            .then(|| self.rests.unwrap_or(last.saturating_add(self.stop)));
+        self.rests
     }
 
     /// How long ago, at the module's clock `now`, the driver last

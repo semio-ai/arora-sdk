@@ -38,8 +38,8 @@ impl AnimationModule {
     fn advance(&mut self, dt_ns: u64, time_ns: Option<u64>) -> Vec<Output> {
         let dt = ns(dt_ns);
         let now = time_ns.map_or_else(|| self.clock.unwrap_or(0).saturating_add(dt), ns);
-        self.clock = Some(now);
-        if let Some((players, stop)) = self.drivers.step(now) {
+        let last = self.clock.replace(now).unwrap_or(now);
+        if let Some((players, stop)) = self.drivers.step(last, now) {
             // Told before the engine moves, so a module that was not stepped
             // for a while does not play on through the time it missed.
             for player in self.engine.players() {

@@ -843,6 +843,24 @@ fn a_play_that_arrives_after_the_loss_comes_to_rest_too() {
 }
 
 #[test]
+fn plays_repeated_during_the_loss_do_not_prolong_the_stop() {
+    let (mut a, driven, _) = driven_and_autonomous();
+    let lost = SECOND + TIMEOUT;
+    a.step(0, Some(lost - 10 * MS));
+    for t in 0..50 {
+        a.play(driven);
+        a.step(0, Some(lost + t * 10 * MS));
+    }
+    let held = player(&mut a, driven);
+    assert_eq!(held.state, "paused");
+    for t in 50..100 {
+        a.play(driven);
+        a.step(0, Some(lost + t * 10 * MS));
+        assert_eq!(player(&mut a, driven), held);
+    }
+}
+
+#[test]
 fn a_module_not_stepped_through_the_loss_does_not_play_on_through_it() {
     let (mut a, driven, _) = driven_and_autonomous();
     let before = player(&mut a, driven).time_ns;
