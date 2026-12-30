@@ -38,9 +38,10 @@ pub trait DriverContract {
     /// later beat opens it too while there is none, so a driver whose first
     /// beat was lost, or whose module started again, needs no new name.
     /// Answers 0, changing nothing, to a later beat while another driver is
-    /// the current one, to a beat 1 under a name already used, to a driver
-    /// that released, to an empty name, and to a beat or a timeout of 0. The
-    /// last 64 names replaced and the last 64 released are remembered.
+    /// the current one, to a beat 1 of the current driver, to a driver that
+    /// was replaced or that released, also once nobody holds the contact, to
+    /// an empty name, and to a beat or a timeout of 0. The last 64 names
+    /// replaced or released are remembered.
     #[export(id = "76697a69-6a00-0000-0f00-000000000020")]
     fn heartbeat(
         &mut self,
@@ -69,25 +70,19 @@ pub trait DriverContract {
     fn stops_on_loss(&mut self) -> bool;
 }
 
-/// How many former drivers of each kind are remembered: a beat that arrives
+/// How many former drivers are remembered: a beat that arrives
 /// later than this many contacts is no longer told from a new driver's.
 const REMEMBERED: usize = 64;
-
-fn remember(names: &mut VecDeque<String>, name: String) {
-    names.retain(|n| *n != name);
-    names.push_back(name);
-    if names.len() > REMEMBERED {
-        names.pop_front();
-    }
-}
 
 /// The current driver, and those before it, whose late beats are told from a
 /// new driver's by their names.
 #[derive(Debug, Default)]
 pub(crate) struct Drivers {
     contact: Option<Contact>,
-    replaced: VecDeque<String>,
-    released: VecDeque<String>,
+    /// The names replaced or released. A late beat of theirs opens nothing:
+    /// it would hold to its timeout players that others have by then, a
+    /// client that sends no beats among them.
+    former: VecDeque<String>,
 }
 
 impl Drivers {
@@ -105,7 +100,7 @@ impl Drivers {
         timeout: i64,
         stop: i64,
     ) -> u64 {
-        if driver.is_empty() || beat == 0 || timeout == 0 || self.released.contains(&driver) {
+        if driver.is_empty() || beat == 0 || timeout == 0 || self.former.contains(&driver) {
             return 0;
         }
         match &self.contact {
@@ -117,11 +112,11 @@ impl Drivers {
                 }
             }
             Some(current) => {
-                if beat != 1 || self.replaced.contains(&driver) {
+                if beat != 1 {
                     return 0;
                 }
-                remember(&mut self.replaced, current.driver.clone());
-                self.contact = None;
+                let replaced = current.driver.clone();
+                self.leave(replaced);
             }
             None => {}
         }
@@ -133,10 +128,18 @@ impl Drivers {
     pub(crate) fn release(&mut self, driver: String) -> bool {
         let current = self.contact.as_ref().is_some_and(|c| c.driver == driver);
         if current {
-            self.contact = None;
-            remember(&mut self.released, driver);
+            self.leave(driver);
         }
         current
+    }
+
+    /// Ends the contact of `driver`, whose beats are refused from then on.
+    fn leave(&mut self, driver: String) {
+        self.contact = None;
+        self.former.push_back(driver);
+        if self.former.len() > REMEMBERED {
+            self.former.pop_front();
+        }
     }
 
     /// Moves the contact from the module's clock `last` to `now`, and tells
