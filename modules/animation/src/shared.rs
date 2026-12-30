@@ -6,7 +6,7 @@ use std::{cell::RefCell, rc::Rc};
 /// declared in: `exports` takes an implementation by value for each contract,
 /// and every contract of one registration acts on the same state.
 #[derive(Clone)]
-pub(crate) struct Shared(pub(crate) Rc<RefCell<AnimationModule>>);
+pub(crate) struct Shared(Rc<RefCell<AnimationModule>>);
 
 impl Shared {
     pub(crate) fn new(state: AnimationModule) -> Self {

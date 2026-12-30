@@ -1,4 +1,4 @@
-use crate::{convert::value, driver::Contact, *};
+use crate::{convert::value, driver::Drivers, *};
 use arora_animation::{
     clip1::ClipV1, engine::Output, AnimId, Engine, InstId, LoopMode, PlayerId, Timing,
 };
@@ -12,10 +12,7 @@ pub struct AnimationModule {
     clock: Option<i64>,
     // Bakes preserve 1.x number widths too; the engine's bake returns scalars.
     narrow: HashMap<u32, Vec<bool>>,
-    contact: Option<Contact>,
-    /// The driver that released the contact last: a beat of its own that
-    /// arrives after its release opens none.
-    released: Option<String>,
+    drivers: Drivers,
 }
 
 /// A time the interface carries unsigned, in the engine's signed
@@ -41,9 +38,7 @@ impl AnimationModule {
         let dt = ns(dt_ns);
         let now = time_ns.map_or_else(|| self.clock.unwrap_or(0).saturating_add(dt), ns);
         self.clock = Some(now);
-        if let Some(contact) = &mut self.contact {
-            contact.step(now);
-        }
+        self.drivers.step(now);
         self.engine.step(now, dt)
     }
 
@@ -365,11 +360,7 @@ impl DriverContract for AnimationModule {
         timeout_ns: u64,
         stop_ns: u64,
     ) -> u64 {
-        if self.released.as_ref() == Some(&driver) {
-            return 0;
-        }
-        Contact::beat(
-            &mut self.contact,
+        self.drivers.beat(
             driver,
             beat,
             acknowledged,
@@ -379,16 +370,11 @@ impl DriverContract for AnimationModule {
         )
     }
     fn release_driver(&mut self, driver: String) -> bool {
-        let released = self.contact.as_ref().is_some_and(|c| c.is_of(&driver));
-        if released {
-            self.contact = None;
-            self.released = Some(driver);
-        }
-        released
+        self.drivers.release(driver)
     }
     fn driver_contact(&mut self) -> Option<DriverContact> {
         let players = self.engine.players();
         let exists = |player| players.iter().any(|p| p.id.0 == player);
-        Some(self.contact.as_ref()?.state(self.clock, exists))
+        Some(self.drivers.contact()?.state(self.clock, exists))
     }
 }

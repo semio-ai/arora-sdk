@@ -619,8 +619,18 @@ fn a_new_driver_takes_over_and_the_former_ones_beats_are_ignored() {
     assert_eq!(beat(&mut a, "first", 2, 1, p), 0);
     assert!(!a.release_driver("first".into()));
     assert_eq!(a.driver_contact().unwrap().driver, "second");
+    // A late opening beat of the driver that was replaced takes nothing back,
+    // and one of the current driver restarts nothing.
+    assert_eq!(beat(&mut a, "first", 1, 0, p), 0);
+    assert_eq!(beat(&mut a, "second", 2, 1, p), 2);
+    assert_eq!(beat(&mut a, "second", 1, 0, p), 0);
+    assert_eq!(a.driver_contact().unwrap().beat, 2);
     assert!(a.release_driver("second".into()));
     assert_eq!(a.driver_contact(), None);
+    // Every driver that released stays refused, not the last one alone.
+    assert_eq!(beat(&mut a, "third", 1, 0, p), 1);
+    assert!(a.release_driver("third".into()));
+    assert_eq!(beat(&mut a, "second", 1, 0, p), 0);
     assert_eq!(beat(&mut a, "second", 2, 1, p), 0);
     assert_eq!(a.driver_contact(), None);
 }
