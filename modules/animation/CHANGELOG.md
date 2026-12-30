@@ -27,8 +27,7 @@ All notable changes to `arora-animation-module`. The format follows
   started again, as a page that reloads does: nothing that plays or rests
   changes, and a lost contact stays lost until the new name acknowledges an
   answer. The module takes the current driver's name only, once its beats
-  stopped for 300 ms and for two minutes after the last answer it
-  acknowledged.
+  stopped for 300 ms and for 30 s after the last answer it acknowledged.
 - `DriverContract`, the contract of these five functions. `exports`
   registers them beside `AnimationContract`'s, which is unchanged, as is
   every function and record of module 3.0.0.

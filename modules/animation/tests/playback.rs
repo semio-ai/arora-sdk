@@ -545,7 +545,7 @@ fn weights_blend_widths_and_reload_keeps_transport_and_instance_settings() {
 }
 
 const MS: u64 = SECOND / 1000;
-const TIMEOUT: u64 = 1500 * MS;
+const TIMEOUT: u64 = SECOND;
 const STOP: u64 = 500 * MS;
 
 /// Beat `beat` of `driver` on player `p`, acknowledging `acknowledged`.
@@ -756,11 +756,11 @@ fn expires_reload_identity() {
         |a: &mut AnimationModule, driver: &str| a.recover_driver(driver.into(), "reloaded".into());
 
     let (mut a, _) = driven();
-    a.step(0, Some(50 * MS + 120 * SECOND - 1));
+    a.step(0, Some(50 * MS + 30 * SECOND - 1));
     assert!(recover(&mut a, "studio"));
 
     let (mut a, _) = driven();
-    a.step(0, Some(50 * MS + 120 * SECOND));
+    a.step(0, Some(50 * MS + 30 * SECOND));
     assert!(!recover(&mut a, "studio"));
 
     let (mut a, p) = driven();
@@ -987,6 +987,49 @@ fn a_play_that_arrives_after_the_loss_starts_nothing() {
     a.play(driven);
     a.step(0, Some(lost + 5 * SECOND));
     assert_eq!(player(&mut a, driven).state, "playing");
+}
+
+#[test]
+fn a_play_kept_by_a_link_through_the_loss_starts_nothing_wherever_it_arrives() {
+    // What a client sent while the link was down arrives in order once it is
+    // back: the play before, among or after the beats, none of which can
+    // acknowledge an answer given since.
+    for play_after in 0..=3 {
+        let (mut a, driven, _) = driven_and_autonomous();
+        let DriverContact {
+            beat: last,
+            acknowledged,
+            ..
+        } = a.driver_contact().unwrap();
+        let lost = SECOND + TIMEOUT;
+        a.step(0, Some(lost));
+        a.step(0, Some(lost + 600 * MS));
+        let held = player(&mut a, driven);
+        assert_eq!(held.state, "paused");
+        let start = |a: &mut AnimationModule| {
+            assert_eq!(a.play(driven), u32::MAX);
+            assert_eq!(a.play_at(driven, lost + 700 * MS), u32::MAX);
+            assert_eq!(a.seek(driven, 0), u32::MAX);
+        };
+        for kept in 0..3 {
+            if kept == play_after {
+                start(&mut a);
+            }
+            beat(&mut a, "studio", last + 1 + kept, acknowledged, driven);
+        }
+        if play_after == 3 {
+            start(&mut a);
+        }
+        a.step(0, Some(lost + 610 * MS));
+        assert!(a.driver_contact().unwrap().lost);
+        // The first beat sent once an answer came back ends the loss, and
+        // starts nothing by itself.
+        beat(&mut a, "studio", last + 4, last + 3, driven);
+        a.step(0, Some(lost + 620 * MS));
+        a.step(0, Some(lost + SECOND));
+        assert!(!a.driver_contact().unwrap().lost);
+        assert_eq!(player(&mut a, driven), held, "{play_after}");
+    }
 }
 
 #[test]
