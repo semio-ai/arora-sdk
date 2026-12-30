@@ -108,8 +108,9 @@ order; `animation::ids` holds the module, function and parameter ids.
 - **Feedback.** `player_states` reports each player's transport and
   instances as `PlayerState`s.
 - **Driver.** `heartbeat`, `release_driver` and `driver_contact` keep the
-  contact with the remote client that drives players, and `stops_on_loss`
-  states that they come to rest without it ([below](#a-drivers-contact)).
+  contact with the remote client that drives players, `stops_on_loss`
+  states that they come to rest without it, and `recover_driver` lets that
+  client, started again, take the contact up ([below](#a-drivers-contact)).
 - **Baking.** `bake` and `bake_with_derivatives` sample a loaded animation
   over a window of its local time at a frame rate (60 by default), as a
   `BakedAnimation`.
@@ -196,6 +197,18 @@ finds the loss on the next one: of the commands that arrive just before, a play
 starts nothing, but one that places a player (`play_at`, `seek`, `stop`, a
 length, an offset, a rate, a weight, another version of its animation) is
 applied.
+
+A client that starts again, as a page that reloads does, takes its contact up
+with `recover_driver`: it gives the name it had, which it kept, and the one it
+goes on under. Nothing moves or stops for it: what plays plays on, monitored as
+before, and a contact lost meanwhile stays lost until the new name acknowledges
+an answer, its players at rest until a command plays them. The client reads
+`driver_contact` first, for the players its first beat is to restate. The module
+refuses while the former name still sends beats, until none came for 300 ms, so
+two clients that hold the same name do not take it from each other while the
+first is there; after two minutes with no new answer acknowledged; and once the
+driver was replaced or released. A client whose module does not describe the
+function opens a new contact.
 
 ## Records
 
