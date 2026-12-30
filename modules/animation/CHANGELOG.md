@@ -10,10 +10,10 @@ All notable changes to `arora-animation-module`. The format follows
 
 - `@arora/animation` 3.1.0: the contact between the module and the remote
   client that drives its players, on the module's clock. `heartbeat` takes
-  the client's beat, the last beat of the module's it received, the players
-  it drives, a timeout and an eased stop's duration, and answers the
-  module's own beat; contact is lost once the timeout passes with no new
-  beat acknowledged, so a link that fails in one direction is a loss.
+  the client's beat, the last answer it received, the players it drives, a
+  timeout and an eased stop's duration, and answers the greatest beat it
+  received; contact is lost once the timeout passes with no new answer
+  acknowledged, so a link that fails in one direction is a loss.
   `release_driver` ends the contact, and `driver_contact` states it as a
   `DriverContact` 1.0.0. Without a first beat nothing is monitored.
 - `DriverContract`, the contract of these three functions. `exports`

@@ -665,57 +665,45 @@ fn a_contact_states_the_latest_beats_players_that_exist() {
 #[test]
 fn a_driver_whose_first_beat_was_lost_or_whose_module_restarted_opens_with_a_later_one() {
     let (mut a, _, p, _) = setup(clip());
-    // The module never saw beats 1 to 6, nor sent the 40 acknowledged.
-    assert_eq!(beat(&mut a, "studio", 7, 40, p), 1);
-    assert_eq!(beat(&mut a, "studio", 8, 1, p), 2);
+    // The module never saw beats 1 to 6, nor answered the 5 acknowledged.
+    assert_eq!(beat(&mut a, "studio", 7, 5, p), 7);
+    assert_eq!(beat(&mut a, "studio", 8, 7, p), 8);
     let contact = a.driver_contact().unwrap();
-    assert_eq!((contact.beat, contact.acknowledged), (8, 1));
+    assert_eq!((contact.beat, contact.acknowledged), (8, 7));
     // A driver that was replaced takes the contact up once the other is gone.
     beat(&mut a, "other", 1, 0, p);
-    assert_eq!(beat(&mut a, "studio", 9, 2, p), 0);
+    assert_eq!(beat(&mut a, "studio", 9, 8, p), 0);
     a.release_driver("other".into());
-    assert_eq!(beat(&mut a, "studio", 10, 2, p), 1);
+    assert_eq!(beat(&mut a, "studio", 10, 8, p), 10);
+    assert_eq!(a.driver_contact().unwrap().acknowledged, 0);
 }
 
 #[test]
-fn an_acknowledgement_from_before_a_restart_never_becomes_a_new_one() {
-    let (mut a, _, p, _) = setup(clip());
-    a.step(0, Some(0));
-    // No answer reaches the driver since the module started again, and the
-    // module's own beats go past the 40 it still acknowledges.
-    for n in 1..=60 {
-        assert_eq!(beat(&mut a, "studio", 100 + n, 40, p), n);
-        a.step(0, Some(n * 50 * MS));
-    }
-    let contact = a.driver_contact().unwrap();
-    assert_eq!((contact.acknowledged, contact.lost), (0, true));
-    // The first answer that reaches it restores the contact, and a beat of
-    // that number acknowledged later counts.
-    beat(&mut a, "studio", 161, 39, p);
-    assert!(!a.driver_contact().unwrap().lost);
-    beat(&mut a, "studio", 162, 40, p);
-    assert_eq!(a.driver_contact().unwrap().acknowledged, 40);
-}
-
-#[test]
-fn late_beats_from_before_a_restart_acknowledge_nothing() {
-    // Around the newest of them, beats sent before the module started again
-    // arrive late: one opens the contact, the other follows it.
+fn what_a_driver_acknowledges_from_before_a_restart_counts_for_nothing() {
+    // Beats sent before the module started again, some arriving late, and the
+    // last answer that reached the driver before it: no other does.
     for late in [
         [(99, 38), (101, 40), (100, 39)],
         [(101, 40), (100, 39), (99, 38)],
+        [(101, 1), (102, 1), (103, 2)],
+        [(101, 98), (102, 99), (103, 100)],
     ] {
         let (mut a, _, p, _) = setup(clip());
         a.step(0, Some(0));
         for (n, acknowledged) in late {
             assert_ne!(beat(&mut a, "studio", n, acknowledged, p), 0);
         }
-        for n in 1..=60 {
-            beat(&mut a, "studio", 101 + n, 40, p);
+        let last = late.map(|(_, acknowledged)| acknowledged).into_iter().max();
+        for n in 1..=200 {
+            assert_eq!(beat(&mut a, "studio", 103 + n, last.unwrap(), p), 103 + n);
             a.step(0, Some(n * 50 * MS));
+            let lost = a.driver_contact().unwrap().lost;
+            assert_eq!(lost, (n - 1) * 50 * MS >= TIMEOUT, "{late:?} {n}");
         }
-        let contact = a.driver_contact().unwrap();
-        assert_eq!((contact.acknowledged, contact.lost), (0, true));
+        assert_eq!(a.driver_contact().unwrap().acknowledged, 0);
+        // The first answer that reaches it restores the contact.
+        beat(&mut a, "studio", 304, 303, p);
+        assert!(!a.driver_contact().unwrap().lost);
     }
 }
 

@@ -157,9 +157,9 @@ pub struct PlayerState {
     pub waiting: bool,
 }
 /// The contact with the remote client that drives players: its name, the last
-/// beat received from it, the last beat of the module's it acknowledged, the
-/// players it drives that the module holds, how long ago it last acknowledged
-/// a new beat, the timeout and stop durations it asked for, and whether that
+/// beat received from it, the last answer it acknowledged, the players it
+/// drives that the module holds, how long ago it last acknowledged a new
+/// answer, the timeout and stop durations it asked for, and whether that
 /// silence reached the timeout (`lost`). Durations are of the module's clock.
 #[derive(Debug, Clone, PartialEq, AroraType)]
 #[arora(id = "76697a69-6a00-0000-0000-000000000116")]

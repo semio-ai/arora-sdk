@@ -156,10 +156,11 @@ direction while the other still works, and the bridge may take seconds to say
 so. The two watch each other through `heartbeat`, which the client calls at a
 steady interval:
 
-- The client numbers its beats from 1 and passes the last beat of the
-  module's it received. The module answers with its own beat number.
+- The client numbers its beats from 1. The module answers each with the
+  greatest it received, and the client passes the last answer it received in
+  its next beats.
 - The module dates the contact from the last time the client acknowledged a
-  **new** beat. When the client's calls stop arriving, or its calls arrive but
+  **new** answer. When the client's calls stop arriving, or its calls arrive but
   the answers do not, nothing new is acknowledged, and contact is lost after
   the client's `timeout_ns`. The client applies the same rule to the answers.
 - Time is the module's clock, so the steps alone find a loss.

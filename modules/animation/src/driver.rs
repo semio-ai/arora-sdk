@@ -12,16 +12,17 @@ use std::collections::VecDeque;
 #[arora_module::contract(name = "driver")]
 pub trait DriverContract {
     /// The driver's beat number `beat`, counted from 1: it drives `players`,
-    /// and the last beat of the module's it received is `acknowledged` (0:
-    /// none). Contact is lost once `timeout_ns` of the module's clock pass
+    /// and the last answer it received is `acknowledged` (0: none). Contact is lost once `timeout_ns` of the module's clock pass
     /// without `acknowledged` advancing, and `stop_ns` is how long an eased
     /// stop on that loss is to take. The players and the durations of the
     /// latest beat hold.
     ///
-    /// Answers the module's own beat number, counted from 1, which the
-    /// driver acknowledges in its next beats: a beat whose answer never
-    /// arrives does not refresh the contact, so a link that carries one
-    /// direction only is a loss on both ends.
+    /// Answers the greatest beat received from the driver, which the driver
+    /// acknowledges in its next beats: a beat whose answer never arrives does
+    /// not refresh the contact, so a link that carries one direction only is
+    /// a loss on both ends. An answer sent before the contact opened, by a
+    /// module that started again since, acknowledges nothing: it is of an
+    /// earlier beat than the one that opened it.
     ///
     /// Beat 1 opens the contact, in place of any other driver's: `driver`
     /// names one contact, so a client opening another takes another name. A
@@ -109,7 +110,7 @@ impl Drivers {
             None => {}
         }
         self.contact
-            .get_or_insert_with(|| Contact::new(driver, timeout, stop))
+            .get_or_insert_with(|| Contact::new(driver, beat, timeout, stop))
             .beat(beat, acknowledged, players, timeout, stop)
     }
 
@@ -134,21 +135,16 @@ impl Drivers {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Contact {
     driver: String,
-    /// The greatest beat received from the driver.
+    /// The beat that opened the contact.
+    opened: u64,
+    /// The greatest beat received from the driver, and answered.
     beat: u64,
-    /// The greatest beat of the module's the driver acknowledged.
+    /// The greatest answer the driver acknowledged.
     acknowledged: u64,
-    /// The last acknowledgement of a beat this contact had not sent: one of an
-    /// earlier contact, sent by the module before it started again, whose
-    /// number this contact's own beats come to in time. 0 for none, and once
-    /// the driver acknowledges a beat of this contact.
-    carried: u64,
-    /// How many beats the module answered.
-    sent: u64,
     players: Vec<u32>,
     timeout: i64,
     stop: i64,
-    /// When the driver opened the contact or last acknowledged a new beat:
+    /// When the driver opened the contact or last acknowledged a new answer:
     /// the first step from then on, whose clock is the first to be sure not
     /// to come before it, the module's standing still between steps. None
     /// until that step.
@@ -156,13 +152,12 @@ pub(crate) struct Contact {
 }
 
 impl Contact {
-    fn new(driver: String, timeout: i64, stop: i64) -> Contact {
+    fn new(driver: String, opened: u64, timeout: i64, stop: i64) -> Contact {
         Contact {
             driver,
+            opened,
             beat: 0,
             acknowledged: 0,
-            carried: 0,
-            sent: 0,
             players: Vec::new(),
             timeout,
             stop,
@@ -181,20 +176,17 @@ impl Contact {
         // Beats may arrive out of order: an older one states older players, and
         // acknowledges nothing the newest does not.
         if beat > self.beat {
+            let answered = self.opened..=self.beat;
+            if answered.contains(&acknowledged) && acknowledged > self.acknowledged {
+                self.acknowledged = acknowledged;
+                self.fresh = None;
+            }
             self.beat = beat;
             self.players = players;
             self.timeout = timeout;
             self.stop = stop;
-            if acknowledged > self.sent {
-                self.carried = acknowledged;
-            } else if acknowledged > self.acknowledged && acknowledged != self.carried {
-                self.acknowledged = acknowledged;
-                self.carried = 0;
-                self.fresh = None;
-            }
         }
-        self.sent += 1;
-        self.sent
+        self.beat
     }
 
     fn step(&mut self, now: i64) {
