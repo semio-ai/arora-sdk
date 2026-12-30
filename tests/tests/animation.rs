@@ -155,7 +155,7 @@ fn wasm_and_host_linked_animation_match_through_calls() {
     // A driver's contact crosses the boundary both ways: its beat, the
     // module's answer, and the record of where it stands.
     use ids::heartbeat as beat;
-    let second = Value::U64(1_000_000_000);
+    let half_second = || vec![(ids::step::DT_NS, Value::U64(500_000_000))];
     assert_eq!(
         both(
             beat::FUNCTION,
@@ -164,28 +164,30 @@ fn wasm_and_host_linked_animation_match_through_calls() {
                 (beat::BEAT, Value::U64(1)),
                 (beat::ACKNOWLEDGED, Value::U64(0)),
                 (beat::PLAYERS, Value::ArrayU32(vec![0]),),
-                (beat::TIMEOUT_NS, second.clone()),
+                (beat::TIMEOUT_NS, Value::U64(1_000_000_000)),
                 (beat::STOP_NS, Value::U64(500_000_000)),
             ],
         ),
         Value::U64(1)
     );
-    // The first step dates the contact, and the second finds it lost.
+    // The first step dates the contact, the second plays on to 625 ms, and the
+    // third finds the contact lost.
     both(ids::step::FUNCTION, vec![(ids::step::DT_NS, Value::U64(0))]);
-    both(ids::step::FUNCTION, vec![(ids::step::DT_NS, second)]);
+    both(ids::step::FUNCTION, half_second());
+    both(ids::step::FUNCTION, half_second());
     let Value::Option(Some(contact)) = both(ids::driver_contact::FUNCTION, vec![]) else {
         panic!("a contact")
     };
     let contact = DriverContact::try_from(*contact).unwrap();
     assert_eq!((contact.players, contact.lost), (vec![0], true));
 
-    // The loss brought the driver's player to rest over 500 ms from 125 ms.
+    // The loss brought the driver's player to rest over 500 ms from there.
     let rests_at = |states: Value, time_ns: u64| {
         let states = states.into_elements().unwrap();
         let state = PlayerState::try_from(states[0].clone()).unwrap();
         assert_eq!((state.time_ns, state.state.as_str()), (time_ns, "paused"));
     };
-    rests_at(both(ids::player_states::FUNCTION, vec![]), 375_000_000);
+    rests_at(both(ids::player_states::FUNCTION, vec![]), 875_000_000);
 
     // Released, it plays again, and an eased stop of 200 ms rests it 100 ms on.
     assert_eq!(
@@ -209,11 +211,8 @@ fn wasm_and_host_linked_animation_match_through_calls() {
         ),
         player
     );
-    both(
-        ids::step::FUNCTION,
-        vec![(ids::step::DT_NS, Value::U64(500_000_000))],
-    );
-    rests_at(both(ids::player_states::FUNCTION, vec![]), 475_000_000);
+    both(ids::step::FUNCTION, half_second());
+    rests_at(both(ids::player_states::FUNCTION, vec![]), 975_000_000);
 }
 
 /// A device runner given the module directory the guest ships in
