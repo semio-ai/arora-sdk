@@ -151,6 +151,30 @@ fn wasm_and_host_linked_animation_match_through_calls() {
         assert_eq!(state.time_ns, now % 1_000_000_000);
         assert_eq!(state.instances[0].rate, 1.0);
     }
+
+    // Eased over 200 ms from 125 ms, it rests 100 ms on.
+    assert_eq!(
+        both(
+            ids::ease_to_rest::FUNCTION,
+            vec![
+                (ids::ease_to_rest::PLAYER, player.clone()),
+                (ids::ease_to_rest::DURATION_NS, Value::U64(200_000_000)),
+            ],
+        ),
+        player
+    );
+    both(
+        ids::step::FUNCTION,
+        vec![(ids::step::DT_NS, Value::U64(500_000_000))],
+    );
+    let states = both(ids::player_states::FUNCTION, vec![])
+        .into_elements()
+        .unwrap();
+    let state = PlayerState::try_from(states[0].clone()).unwrap();
+    assert_eq!(
+        (state.time_ns, state.state.as_str()),
+        (225_000_000, "paused")
+    );
 }
 
 /// A device runner given the module directory the guest ships in
@@ -290,7 +314,7 @@ fn vizij_s_published_records_and_the_module_directory_s_load_into_one_registry()
             "animation"
         );
         assert_eq!(
-            registry.module_at(&module, &v("3.0.0")).unwrap().name,
+            registry.module_at(&module, &v("3.1.0")).unwrap().name,
             "animation"
         );
     };
@@ -308,7 +332,7 @@ fn vizij_s_published_records_and_the_module_directory_s_load_into_one_registry()
         &mut registry,
     ))
     .expect("vizij's records load");
-    block_on(registry.add_declared_module::<animation::Module>(v("3.0.0")))
+    block_on(registry.add_declared_module::<animation::Module>(v("3.1.0")))
         .expect("the declared module adds beside them");
     holds_both(&registry);
     std::fs::remove_dir_all(&arora).unwrap();

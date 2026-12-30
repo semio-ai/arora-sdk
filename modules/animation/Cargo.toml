@@ -1,6 +1,6 @@
 [package]
 name = "arora-animation-module"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/semio-ai/arora-sdk"
@@ -18,7 +18,7 @@ crate-type = ["cdylib", "rlib"]
 arora-module = { path = "../../crates/arora-module", version = "2.3" }
 # 3.8: the derived types' records.
 arora-types = { path = "../../crates/arora-types", version = "3.8" }
-arora-animation = { path = "../../crates/arora-animation", version = "1" }
+arora-animation = { path = "../../crates/arora-animation", version = "1.1" }
 # `module-dir`: write the module directory a device loads the guest from.
 arora-registry = { path = "../../crates/arora-registry", version = "2.1", optional = true }
 futures = { version = "0.3", optional = true }

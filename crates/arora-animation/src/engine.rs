@@ -196,6 +196,7 @@ enum Command {
     Play,
     PlayAt(Nanos),
     Pause,
+    Ease(Nanos),
     Stop,
     Seek(Nanos),
     Speed(f64),
@@ -376,6 +377,12 @@ impl Engine {
 
     pub fn pause(&mut self, player: PlayerId) -> bool {
         self.command(player, Command::Pause)
+    }
+
+    /// Slows `player` to rest over `duration` nanoseconds, then holds it (see
+    /// [`Player::ease_to_rest`]).
+    pub fn ease_to_rest(&mut self, player: PlayerId, duration: Nanos) -> bool {
+        self.command(player, Command::Ease(duration))
     }
 
     pub fn stop(&mut self, player: PlayerId) -> bool {
@@ -584,6 +591,7 @@ impl Engine {
             Command::Play => p.play(at, length),
             Command::PlayAt(start) => p.play_at(at, start, length),
             Command::Pause => p.pause(at, length),
+            Command::Ease(duration) => p.ease_to_rest(at, duration, length),
             Command::Stop => p.stop(at, length),
             Command::Seek(position) => p.seek(at, position, length),
             Command::Speed(speed) => p.set_speed(at, speed, length),

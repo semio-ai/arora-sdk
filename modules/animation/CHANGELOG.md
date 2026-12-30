@@ -4,6 +4,17 @@ All notable changes to `arora-animation-module`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - unreleased
+
+### Added
+
+- `@arora/animation` 3.1.0: `ease_to_rest` slows a player evenly to rest over
+  a duration, along its animation, then holds it. `pause` and `stop` still act
+  at once.
+- `EaseContract`, the contract of this function. `exports` registers it beside
+  `AnimationContract`'s, which is unchanged, as is every function and record of
+  module 3.0.0.
+
 ## [2.0.0] - 2026-10-23
 
 ### Changed

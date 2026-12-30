@@ -4,6 +4,15 @@ All notable changes to `arora-animation`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - unreleased
+
+### Added
+
+- `Player::ease_to_rest` and `Engine::ease_to_rest`: slow a player evenly to
+  rest over a duration, along its path, then hold it, paused. `Player::velocity`
+  follows the slowing speed. `pause` and `stop` still act at once, and `State`
+  keeps its three states: a player coming to rest is playing.
+
 ## [1.0.0] - unreleased
 
 ### Added

@@ -57,3 +57,7 @@ forward!(AnimationContract {
     set_length(player: u32, length_ns: Option<u64>) -> u32;
     set_reversed(player: u32, reversed: bool) -> u32;
 });
+
+forward!(EaseContract {
+    ease_to_rest(player: u32, duration_ns: u64) -> u32;
+});

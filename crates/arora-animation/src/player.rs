@@ -32,6 +32,12 @@
 //! player the heading another has after a turn, so a player started late
 //! plays alongside it — to within a nanosecond at a speed that rounds, as
 //! each player's travel is rounded from its own start.
+//!
+//! **Coming to rest.** `pause` holds the playhead at once. `ease_to_rest`
+//! slows it evenly to a stop along its path, by the same rules at the
+//! bounds: over a duration `D` from the speed `v`, it stands
+//! `v × t(2D − t) / 2D` past where it was at `t`, and holds from `D` on,
+//! paused, half of `v × D` on.
 
 use crate::time::Nanos;
 
@@ -102,6 +108,32 @@ enum Clock {
     Waiting { at: Nanos },
 }
 
+/// An eased stop under way: the playhead slows evenly from `speed` to rest
+/// over the `duration` that follows the start of its clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Braking {
+    duration: Nanos,
+    /// The speed it began at, without its sign, apart from the player's: a speed set meanwhile
+    /// is the next play's.
+    speed: f64,
+}
+
+impl Braking {
+    /// How much of the duration is left, from 1 to 0, `elapsed` after it
+    /// began.
+    fn left(&self, elapsed: i128) -> f64 {
+        let duration = i128::from(self.duration);
+        (duration - elapsed.clamp(0, duration)) as f64 / duration as f64
+    }
+
+    /// The time at full speed that travels as far as `elapsed` of braking.
+    fn at_speed(&self, elapsed: i128) -> i128 {
+        let duration = i128::from(self.duration);
+        let elapsed = elapsed.clamp(0, duration);
+        elapsed * (2 * duration - elapsed) / (2 * duration)
+    }
+}
+
 /// A playhead and its transport.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Player {
@@ -119,6 +151,8 @@ pub struct Player {
     /// Stopped at a bound by the loop mode.
     ended: bool,
     clock: Clock,
+    /// Slowing to rest, while its clock runs.
+    braking: Option<Braking>,
     /// The device time the player was last moved to.
     now: Option<Nanos>,
 }
@@ -144,6 +178,7 @@ impl Player {
             entered: false,
             ended: false,
             clock: Clock::Idle,
+            braking: None,
             now: None,
         }
     }
@@ -163,15 +198,23 @@ impl Player {
     }
 
     /// The speed the playhead moves at now, signed: the set speed, reversed
-    /// after a turn at a bound; 0 while it does not move.
+    /// after a turn at a bound, less what an eased stop has taken off; 0
+    /// while it does not move.
     pub fn velocity(&self) -> f64 {
         if !self.is_moving() {
             return 0.0;
         }
+        let speed = match (self.braking, self.clock, self.now) {
+            (Some(braking), Clock::From { from, .. }, Some(now)) => {
+                let left = braking.left(i128::from(now) - i128::from(from));
+                (braking.speed * left).copysign(self.speed)
+            }
+            _ => self.speed,
+        };
         if self.reversed {
-            -self.speed
+            -speed
         } else {
-            self.speed
+            speed
         }
     }
 
@@ -214,6 +257,7 @@ impl Player {
         self.advance(at, length);
         self.state = State::Playing;
         self.afresh();
+        self.braking = None;
         self.clock = Clock::From {
             from: at,
             travelled: 0,
@@ -228,43 +272,81 @@ impl Player {
         self.advance(at, length);
         self.state = State::Playing;
         self.afresh();
+        self.braking = None;
         self.clock = Clock::Waiting { at: start };
     }
 
     /// Holds the playhead where it is at device time `at`.
     pub fn pause(&mut self, at: Nanos, length: Nanos) {
         self.advance(at, length);
-        self.state = State::Paused;
-        self.clock = Clock::Idle;
+        self.hold();
+    }
+
+    /// Slows the playhead evenly to rest over `duration` nanoseconds of
+    /// device time from `at`, along its path and under its loop mode, then
+    /// holds it, paused. It counts as playing until it rests. Meanwhile
+    /// `play` and `play_at` start it again; `pause`, `stop`, `seek`, a speed
+    /// of 0 or of the other sign and a change of heading end the stop at
+    /// once, and hold it; another speed is kept for the next play.
+    ///
+    /// A player that does not move, and a `duration` of 0 or less, are paused
+    /// at once. One already coming to rest slows from the speed it is left
+    /// with, when that rests it sooner; otherwise nothing changes, so asking
+    /// again never prolongs a stop.
+    pub fn ease_to_rest(&mut self, at: Nanos, duration: Nanos, length: Nanos) {
+        self.advance(at, length);
+        let speed = self.velocity().abs();
+        if speed == 0.0 || duration <= 0 {
+            self.hold();
+            return;
+        }
+        if let (Some(braking), Clock::From { from, .. }) = (self.braking, self.clock) {
+            let end = i128::from(from) + i128::from(braking.duration);
+            if i128::from(at) + i128::from(duration) >= end {
+                return;
+            }
+        }
+        self.restart_clock(at);
+        self.braking = Some(Braking { duration, speed });
     }
 
     /// Holds the playhead at its window's start.
     pub fn stop(&mut self, at: Nanos, length: Nanos) {
         self.advance(at, length);
+        self.hold();
         self.state = State::Stopped;
-        self.clock = Clock::Idle;
         self.position = self.bounds_of_window(length).0;
         self.afresh();
     }
 
     /// Moves the playhead to `position` at device time `at`; a playing
-    /// player plays on from there.
+    /// player plays on from there, and one coming to rest holds there.
     pub fn seek(&mut self, at: Nanos, position: Nanos, length: Nanos) {
         self.advance(at, length);
+        if self.braking.is_some() {
+            self.hold();
+        }
         self.position = position;
         self.afresh();
         self.restart_clock(at);
     }
 
     /// Sets the speed from device time `at`. A speed of the other sign is a
-    /// new direction: the rules start afresh.
+    /// new direction: the rules start afresh. While the player comes to
+    /// rest, see [`Player::ease_to_rest`].
     pub fn set_speed(&mut self, at: Nanos, speed: f64, length: Nanos) {
         self.advance(at, length);
-        if (speed < 0.0) != (self.speed < 0.0) {
+        let turns = (speed < 0.0) != (self.speed < 0.0);
+        if self.braking.is_some() && (turns || speed == 0.0) {
+            self.hold();
+        }
+        if turns {
             self.afresh();
         }
         self.speed = speed;
-        self.restart_clock(at);
+        if self.braking.is_none() {
+            self.restart_clock(at);
+        }
     }
 
     pub fn set_mode(&mut self, mode: LoopMode) {
@@ -286,6 +368,9 @@ impl Player {
     /// a bounce stops at the next bound.
     pub fn set_reversed(&mut self, at: Nanos, reversed: bool, length: Nanos) {
         self.advance(at, length);
+        if self.braking.is_some() && reversed != self.reversed {
+            self.hold();
+        }
         self.reversed = reversed;
         self.turned = self.turned || reversed;
     }
@@ -319,12 +404,26 @@ impl Player {
         let Clock::From { from, travelled } = self.clock else {
             return;
         };
-        let total = travel(i128::from(now) - i128::from(from), self.speed);
+        let elapsed = i128::from(now) - i128::from(from);
+        let total = match self.braking {
+            Some(braking) => travel(braking.at_speed(elapsed), braking.speed),
+            None => travel(elapsed, self.speed),
+        };
         self.clock = Clock::From {
             from,
             travelled: total,
         };
         self.travel(total - travelled, length);
+        if (self.braking).is_some_and(|braking| elapsed >= i128::from(braking.duration)) {
+            self.hold();
+        }
+    }
+
+    /// Pauses the playhead where it is.
+    fn hold(&mut self) {
+        self.state = State::Paused;
+        self.clock = Clock::Idle;
+        self.braking = None;
     }
 
     /// The rules start afresh: no turn taken, the window not entered, not
@@ -602,6 +701,142 @@ mod tests {
         assert_eq!(at(&mut p, 3_500), 1_000);
         assert_eq!(at(&mut p, 4_500), 0);
         assert!(p.ended());
+    }
+
+    /// Eased to rest over 400 ms from speed 1, a player goes 200 ms further:
+    /// 87.5 after 100 ms, 150 after 200, 187.5 after 300.
+    #[test]
+    fn eased_stop_holds() {
+        for (speed, start, sign) in [(1.0, 0, 1), (-1.0, 5_000, -1)] {
+            let length = 5_000 * MS;
+            let mut p = Player::new();
+            p.set_speed(0, speed, length);
+            p.seek(0, start * MS, length);
+            p.play(0, length);
+            p.ease_to_rest(1_000 * MS, 400 * MS, length);
+            let from = (start + sign * 1_000) * MS;
+            assert_eq!((p.position(), p.velocity()), (from, speed));
+            let (mut last, mut fastest) = (0, 1.0);
+            for ms in 1_000..1_400 {
+                p.advance(ms * MS, length);
+                let gone = sign * (p.position() - from);
+                let velocity = p.velocity() * speed;
+                assert!(gone >= last && velocity <= fastest && velocity > 0.0);
+                assert_eq!(p.state(), State::Playing);
+                (last, fastest) = (gone, velocity);
+                match ms {
+                    1_100 => assert_eq!((gone, velocity), (87_500_000, 0.75)),
+                    1_200 => assert_eq!((gone, velocity), (150 * MS, 0.5)),
+                    1_300 => assert_eq!((gone, velocity), (187_500_000, 0.25)),
+                    _ => {}
+                }
+            }
+            let rest = from + sign * 200 * MS;
+            for ms in [1_400, 1_401, 9_000] {
+                p.advance(ms * MS, length);
+                assert_eq!((p.position(), p.state()), (rest, State::Paused));
+                assert_eq!((p.velocity(), p.speed()), (0.0, speed));
+            }
+            // It plays on at its speed.
+            p.play(9_000 * MS, length);
+            p.advance(9_100 * MS, length);
+            assert_eq!(p.position(), rest + sign * 100 * MS);
+        }
+    }
+
+    #[test]
+    fn an_eased_stop_does_not_depend_on_the_steps_and_follows_the_bounds() {
+        let length = 5_000 * MS;
+        for (mode, rest, reversed) in [
+            (LoopMode::Loop, 100, false),
+            (LoopMode::PingPong, 4_900, true),
+            (LoopMode::Once, 5_000, false),
+        ] {
+            let ease = |steps: i64| {
+                let mut p = playing(mode);
+                p.ease_to_rest(4_900 * MS, 400 * MS, length);
+                for step in 1..=steps {
+                    p.advance(4_900 * MS + 700 * MS * step / steps, length);
+                }
+                p
+            };
+            let p = ease(1);
+            assert_eq!((p.position(), p.reversed()), (rest * MS, reversed));
+            assert_eq!(p.state(), State::Paused);
+            assert_eq!(p.ended(), mode == LoopMode::Once);
+            assert_eq!(p, ease(701), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_player_that_does_not_move_or_is_given_no_time_pauses_at_once() {
+        let length = 5_000 * MS;
+        let mut now = playing(LoopMode::Once);
+        now.ease_to_rest(1_000 * MS, 0, length);
+        let mut waiting = Player::new();
+        waiting.play_at(0, 2_000 * MS, length);
+        waiting.ease_to_rest(1_000 * MS, 400 * MS, length);
+        let mut still = playing(LoopMode::Once);
+        still.set_speed(0, 0.0, length);
+        still.ease_to_rest(1_000 * MS, 400 * MS, length);
+        for (mut p, at) in [(now, 1_000), (waiting, 0), (still, 0)] {
+            assert_eq!((p.state(), p.waiting()), (State::Paused, false));
+            p.advance(9_000 * MS, length);
+            assert_eq!(p.position(), at * MS);
+        }
+    }
+
+    #[test]
+    fn a_second_eased_stop_only_brings_the_rest_forward() {
+        let length = 5_000 * MS;
+        let mut p = playing(LoopMode::Once);
+        p.ease_to_rest(1_000 * MS, 400 * MS, length);
+        let first = p.clone();
+        p.ease_to_rest(1_000 * MS, 400 * MS, length);
+        assert_eq!(p, first);
+        // Half its speed is left at 1.2 s: 50 ms further over 200 ms, and
+        // 25 over 100.
+        p.ease_to_rest(1_200 * MS, 500 * MS, length);
+        p.ease_to_rest(1_200 * MS, 100 * MS, length);
+        assert_eq!(p.velocity(), 0.5);
+        p.advance(1_300 * MS, length);
+        assert_eq!((p.position(), p.state()), (1_175 * MS, State::Paused));
+    }
+
+    #[test]
+    fn commands_during_an_eased_stop_hold_or_play_and_none_resumes_it() {
+        const AT: Nanos = 1_200 * MS;
+        const LEN: Nanos = 5_000 * MS;
+        let length = 5_000 * MS;
+        let after = |command: fn(&mut Player)| {
+            let mut p = playing(LoopMode::Once);
+            p.ease_to_rest(1_000 * MS, 400 * MS, length);
+            p.advance(1_200 * MS, length);
+            command(&mut p);
+            let state = p.state();
+            p.advance(3_200 * MS, length);
+            (state, p.position() / MS)
+        };
+        let held = (State::Paused, 1_150);
+        assert_eq!(after(|p| p.pause(AT, LEN)), held);
+        assert_eq!(after(|p| p.set_speed(AT, 0.0, LEN)), held);
+        assert_eq!(after(|p| p.set_speed(AT, -1.0, LEN)), held);
+        assert_eq!(after(|p| p.set_reversed(AT, true, LEN)), held);
+        assert_eq!(
+            after(|p| p.seek(AT, 3_000 * MS, LEN)),
+            (State::Paused, 3_000)
+        );
+        assert_eq!(after(|p| p.stop(AT, LEN)), (State::Stopped, 0));
+        assert_eq!(after(|p| p.play(AT, LEN)), (State::Playing, 3_150));
+        // Another speed the same way changes no stop under way.
+        assert_eq!(
+            after(|p| p.set_speed(AT, 9.0, LEN)),
+            (State::Playing, 1_200)
+        );
+        assert_eq!(
+            after(|p| p.set_reversed(AT, false, LEN)),
+            (State::Playing, 1_200)
+        );
     }
 
     #[test]
