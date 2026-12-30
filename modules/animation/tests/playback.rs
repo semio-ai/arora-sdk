@@ -832,6 +832,7 @@ fn loss_stops_only_driven_motion() {
     assert_eq!(player(&mut a, autonomous).state, "playing");
     // Contact that returns starts nothing.
     beat(&mut a, "studio", 21, 20, driven);
+    beat(&mut a, "studio", 22, 21, driven);
     a.step(0, Some(lost + SECOND));
     assert!(!a.driver_contact().unwrap().lost);
     a.step(0, Some(lost + SECOND + 100 * MS));
@@ -842,13 +843,13 @@ fn loss_stops_only_driven_motion() {
 }
 
 #[test]
-fn a_play_that_arrives_after_the_loss_comes_to_rest_too() {
+fn a_play_that_arrives_after_the_loss_starts_nothing() {
     let (mut a, driven, _) = driven_and_autonomous();
     let lost = SECOND + TIMEOUT;
     a.step(0, Some(lost));
     a.step(0, Some(lost + SECOND));
     assert_eq!(player(&mut a, driven).state, "paused");
-    a.play(driven);
+    assert_eq!(a.play(driven), u32::MAX);
     a.step(0, Some(lost + SECOND + 10 * MS));
     a.step(0, Some(lost + 2 * SECOND));
     assert_eq!(player(&mut a, driven).state, "paused");
@@ -888,4 +889,49 @@ fn a_module_not_stepped_through_the_loss_does_not_play_on_through_it() {
         (now.time_ns + now.duration_ns - before) % now.duration_ns,
         STOP / 2
     );
+}
+
+/// A burst of what a silent link kept, all of it sent before the driver could
+/// know of the loss: beats that acknowledge no more than it had received, and
+/// commands between them.
+#[test]
+fn what_a_silent_link_kept_moves_nothing_once_it_is_delivered() {
+    type Command = fn(&mut AnimationModule, u32, u32) -> u32;
+    let commands: [(&str, Command); 8] = [
+        ("play", |a, p, _| a.play(p)),
+        ("play_at", |a, p, _| a.play_at(p, 0)),
+        ("seek", |a, p, _| a.seek(p, SECOND / 4)),
+        ("stop", |a, p, _| a.stop(p)),
+        ("set_weight", |a, p, i| a.set_weight(p, i, 0.5)),
+        ("add_instance", |a, p, _| a.add_instance(p, 0)),
+        ("set_start_offset", |a, p, i| {
+            a.set_start_offset(p, i, 100 * MS as i64)
+        }),
+        ("set_rate", |a, p, i| a.set_rate(p, i, 0.5)),
+    ];
+    for (name, command) in commands {
+        let (mut a, driven, _) = driven_and_autonomous();
+        let returned = SECOND + TIMEOUT + 7 * SECOND;
+        for t in (SECOND..returned).step_by(10 * MS as usize) {
+            a.step(0, Some(t));
+        }
+        let instance = player(&mut a, driven).instances[0].instance;
+        let held = player(&mut a, driven);
+        assert_eq!(held.state, "paused");
+        // The driver had received the last answer, and no beat had said so yet.
+        for n in 21..30 {
+            beat(&mut a, "studio", n, 20, driven);
+        }
+        assert_eq!(command(&mut a, driven, instance), u32::MAX, "{name}");
+        beat(&mut a, "studio", 30, 20, driven);
+        for t in 0..20 {
+            a.step(0, Some(returned + t * 10 * MS));
+        }
+        assert!(a.driver_contact().unwrap().lost, "{name}");
+        assert_eq!(player(&mut a, driven), held, "{name}");
+        // An answer given since the loss is one the driver has just received.
+        beat(&mut a, "studio", 31, 30, driven);
+        assert!(!a.driver_contact().unwrap().lost, "{name}");
+        assert_ne!(command(&mut a, driven, instance), u32::MAX, "{name}");
+    }
 }

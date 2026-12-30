@@ -52,6 +52,9 @@ impl AnimationModule {
     }
 
     fn timing(&mut self, player: u32, instance: u32, change: impl FnOnce(&mut Timing)) -> u32 {
+        if self.drivers.holds(player) {
+            return u32::MAX;
+        }
         let Some(i) = self.engine.instance(PlayerId(player), InstId(instance)) else {
             return u32::MAX;
         };
@@ -173,6 +176,9 @@ impl AnimationContract for AnimationModule {
         self.add_instance_with_weight(player, anim, 1.0)
     }
     fn add_instance_with_weight(&mut self, player: u32, anim: u32, weight: f32) -> u32 {
+        if weight != 0.0 && self.drivers.holds(player) {
+            return u32::MAX;
+        }
         self.engine
             .add_instance(
                 PlayerId(player),
@@ -196,19 +202,33 @@ impl AnimationContract for AnimationModule {
         self.engine.unload(AnimId(anim))
     }
     fn play(&mut self, player: u32) -> u32 {
-        result(player, self.engine.play(PlayerId(player)))
+        result(
+            player,
+            !self.drivers.holds(player) && self.engine.play(PlayerId(player)),
+        )
     }
     fn play_at(&mut self, player: u32, time_ns: u64) -> u32 {
-        result(player, self.engine.play_at(PlayerId(player), ns(time_ns)))
+        result(
+            player,
+            !self.drivers.holds(player) && self.engine.play_at(PlayerId(player), ns(time_ns)),
+        )
     }
     fn pause(&mut self, player: u32) -> u32 {
         result(player, self.engine.pause(PlayerId(player)))
     }
     fn stop(&mut self, player: u32) -> u32 {
+        if self.drivers.holds(player) {
+            // Its start is elsewhere.
+            self.engine.pause(PlayerId(player));
+            return u32::MAX;
+        }
         result(player, self.engine.stop(PlayerId(player)))
     }
     fn seek(&mut self, player: u32, time_ns: u64) -> u32 {
-        result(player, self.engine.seek(PlayerId(player), ns(time_ns)))
+        result(
+            player,
+            !self.drivers.holds(player) && self.engine.seek(PlayerId(player), ns(time_ns)),
+        )
     }
     fn set_speed(&mut self, player: u32, speed: f32) -> u32 {
         result(
@@ -230,6 +250,9 @@ impl AnimationContract for AnimationModule {
         )
     }
     fn set_weight(&mut self, player: u32, instance: u32, weight: f32) -> u32 {
+        if weight != 0.0 && self.drivers.holds(player) {
+            return u32::MAX;
+        }
         result(
             instance,
             self.engine

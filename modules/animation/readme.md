@@ -179,9 +179,12 @@ the contact stands, `lost` included.
 
 A module that loses its driver stops by itself. On the step that finds the
 loss, the players the driver stated slow to rest over its `stop_ns`, along
-their animations, and hold. One started while the contact is
-lost, by a command that was on its way, rests by the end of that same stop, or
-does not move once it is over. Contact that returns starts
+their animations, and hold. Contact returns once the driver acknowledges an
+answer given after that step. Until then, a command that would start one of
+those players or take it elsewhere is refused (`play`, `play_at`, `seek`,
+`stop`, an offset, a rate, a weight above 0): a link that was silent may deliver
+what it kept all at once, and nothing sent before the driver heard of the module
+again acknowledges such an answer. Contact that returns starts
 nothing: the players hold until a command plays them. Players no driver states,
 and those of a driver that released the contact, play on.
 
