@@ -23,9 +23,12 @@ pub trait DriverContract {
     /// direction only is a loss on both ends.
     ///
     /// Beat 1 opens the contact, in place of any other driver's: `driver`
-    /// names one contact, so a client opening another takes another name.
-    /// Answers 0, changing nothing, to a later beat of a driver that is not
-    /// the current one, to an empty name, and to a beat or a timeout of 0.
+    /// names one contact, so a client opening another takes another name. A
+    /// later beat opens it too while there is none, so a driver whose first
+    /// beat was lost, or whose module started again, needs no new name.
+    /// Answers 0, changing nothing, to a later beat while another driver is
+    /// the current one, to a driver that released last, to an empty name, and
+    /// to a beat or a timeout of 0.
     #[export(id = "76697a69-6a00-0000-0f00-000000000020")]
     fn heartbeat(
         &mut self,
@@ -60,18 +63,19 @@ pub(crate) struct Contact {
     players: Vec<u32>,
     timeout: i64,
     stop: i64,
-    /// When the driver opened the contact or last acknowledged a new beat;
-    /// none before the module's first step, which dates it.
+    /// When the driver opened the contact or last acknowledged a new beat:
+    /// the first step from then on, whose clock is the first to be sure not
+    /// to come before it, the module's standing still between steps. None
+    /// until that step.
     fresh: Option<i64>,
 }
 
 impl Contact {
-    /// The state of `contact` after a beat received at `now`, and the
-    /// answer to it ([`DriverContract::heartbeat`]).
+    /// Takes a beat into `contact`, and answers it
+    /// ([`DriverContract::heartbeat`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn beat(
         contact: &mut Option<Contact>,
-        now: Option<i64>,
         driver: String,
         beat: u64,
         acknowledged: u64,
@@ -82,7 +86,11 @@ impl Contact {
         if driver.is_empty() || beat == 0 || timeout == 0 {
             return 0;
         }
-        if beat == 1 && contact.as_ref().is_none_or(|c| c.driver != driver) {
+        let opens = match contact {
+            Some(current) => beat == 1 && current.driver != driver,
+            None => true,
+        };
+        if opens {
             *contact = Some(Contact {
                 driver: driver.clone(),
                 beat: 0,
@@ -91,7 +99,7 @@ impl Contact {
                 players: Vec::new(),
                 timeout,
                 stop,
-                fresh: now,
+                fresh: None,
             });
         }
         let Some(contact) = contact.as_mut().filter(|c| c.driver == driver) else {
@@ -107,7 +115,7 @@ impl Contact {
         // An acknowledgement of a beat never sent acknowledges nothing.
         if acknowledged > contact.acknowledged && acknowledged <= contact.sent {
             contact.acknowledged = acknowledged;
-            contact.fresh = now;
+            contact.fresh = None;
         }
         contact.sent += 1;
         contact.sent
@@ -119,7 +127,9 @@ impl Contact {
 
     /// Moves the contact to the module's clock `now`.
     pub(crate) fn step(&mut self, now: i64) {
-        self.fresh.get_or_insert(now);
+        // A clock set back starts the silence again, rather than hide it
+        // until the clock is past where it was.
+        self.fresh = Some(self.fresh.map_or(now, |fresh| fresh.min(now)));
     }
 
     /// The contact at the module's clock `now`; `exists` tells which of the

@@ -567,6 +567,7 @@ fn a_driver_acknowledging_each_beat_keeps_contact_and_silence_loses_it() {
     }
     // No call arrives: the steps alone find the loss.
     let last = 5_000 * MS;
+    a.step(0, Some(last));
     a.step(0, Some(last + TIMEOUT - 1));
     assert!(!a.driver_contact().unwrap().lost);
     a.step(0, Some(last + TIMEOUT));
@@ -635,6 +636,8 @@ fn a_contact_states_the_latest_beats_players_that_exist() {
     send(&mut a, 1, vec![p]);
     a.step(0, Some(3 * SECOND));
     assert_eq!(a.driver_contact().unwrap().silent_ns, 0);
+    a.step(0, Some(4 * SECOND));
+    assert_eq!(a.driver_contact().unwrap().silent_ns, SECOND);
     send(&mut a, 3, vec![p, q]);
     send(&mut a, 2, vec![]);
     assert_eq!(a.driver_contact().unwrap().players, [p, q]);
@@ -647,4 +650,43 @@ fn a_contact_states_the_latest_beats_players_that_exist() {
     ] {
         assert_eq!(refused, 0);
     }
+}
+
+#[test]
+fn a_driver_whose_first_beat_was_lost_or_whose_module_restarted_opens_with_a_later_one() {
+    let (mut a, _, p, _) = setup(clip());
+    // The module never saw beats 1 to 6, nor sent the 40 acknowledged.
+    assert_eq!(beat(&mut a, "studio", 7, 40, p), 1);
+    assert_eq!(beat(&mut a, "studio", 8, 1, p), 2);
+    let contact = a.driver_contact().unwrap();
+    assert_eq!((contact.beat, contact.acknowledged), (8, 1));
+    // A driver that was replaced takes the contact up once the other is gone.
+    beat(&mut a, "other", 1, 0, p);
+    assert_eq!(beat(&mut a, "studio", 9, 2, p), 0);
+    a.release_driver("other".into());
+    assert_eq!(beat(&mut a, "studio", 10, 2, p), 1);
+}
+
+#[test]
+fn acknowledgements_while_the_module_is_not_stepped_are_no_silence() {
+    let (mut a, _, p, _) = setup(clip());
+    a.step(0, Some(10 * SECOND));
+    for n in 1..=40 {
+        beat(&mut a, "studio", n, n - 1, p);
+    }
+    a.step(0, Some(610 * SECOND));
+    assert!(!a.driver_contact().unwrap().lost);
+    a.step(0, Some(610 * SECOND + TIMEOUT));
+    assert!(a.driver_contact().unwrap().lost);
+}
+
+#[test]
+fn a_clock_set_back_does_not_hide_a_silence() {
+    let (mut a, _, p, _) = setup(clip());
+    a.step(0, Some(10 * SECOND));
+    beat(&mut a, "studio", 1, 0, p);
+    a.step(0, Some(10 * SECOND));
+    a.step(0, Some(0));
+    a.step(0, Some(TIMEOUT));
+    assert!(a.driver_contact().unwrap().lost);
 }

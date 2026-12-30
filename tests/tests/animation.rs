@@ -170,6 +170,8 @@ fn wasm_and_host_linked_animation_match_through_calls() {
         ),
         Value::U64(1)
     );
+    // The first step dates the contact, and the second finds it lost.
+    both(ids::step::FUNCTION, vec![(ids::step::DT_NS, Value::U64(0))]);
     both(ids::step::FUNCTION, vec![(ids::step::DT_NS, second)]);
     let Value::Option(Some(contact)) = both(ids::driver_contact::FUNCTION, vec![]) else {
         panic!("a contact")

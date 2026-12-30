@@ -13,6 +13,9 @@ pub struct AnimationModule {
     // Bakes preserve 1.x number widths too; the engine's bake returns scalars.
     narrow: HashMap<u32, Vec<bool>>,
     contact: Option<Contact>,
+    /// The driver that released the contact last: a beat of its own that
+    /// arrives after its release opens none.
+    released: Option<String>,
 }
 
 /// A time the interface carries unsigned, in the engine's signed
@@ -362,9 +365,11 @@ impl DriverContract for AnimationModule {
         timeout_ns: u64,
         stop_ns: u64,
     ) -> u64 {
+        if self.released.as_ref() == Some(&driver) {
+            return 0;
+        }
         Contact::beat(
             &mut self.contact,
-            self.clock,
             driver,
             beat,
             acknowledged,
@@ -377,6 +382,7 @@ impl DriverContract for AnimationModule {
         let released = self.contact.as_ref().is_some_and(|c| c.is_of(&driver));
         if released {
             self.contact = None;
+            self.released = Some(driver);
         }
         released
     }

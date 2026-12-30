@@ -165,11 +165,14 @@ steady interval:
 - Time is the module's clock, so the steps alone find a loss.
 
 Monitoring is opted into. Beat 1 opens the contact of the driver it names, in
-place of any other's, and a driver that was replaced or released is answered
-0 from then on. A client names each contact it opens differently. Each beat
-restates the players the client drives, the timeout, and how long an eased
-stop is to take. `driver_contact` states where the contact stands, `lost`
-included. A loss is stated there; it changes no player.
+place of any other's, and a driver that was replaced is answered 0 while the
+other holds the contact. While no driver holds it, any beat opens it, so a
+lost first beat or a module started again costs a driver nothing; only a
+driver that released it is refused from then on. A client names each contact
+it opens differently. Each beat restates the players the client drives, the
+timeout, and how long an eased stop is to take. `driver_contact` states where
+the contact stands, `lost` included. A loss is stated there; it changes no
+player.
 
 ## Records
 
