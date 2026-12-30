@@ -698,6 +698,28 @@ fn an_acknowledgement_from_before_a_restart_never_becomes_a_new_one() {
 }
 
 #[test]
+fn late_beats_from_before_a_restart_acknowledge_nothing() {
+    // Around the newest of them, beats sent before the module started again
+    // arrive late: one opens the contact, the other follows it.
+    for late in [
+        [(99, 38), (101, 40), (100, 39)],
+        [(101, 40), (100, 39), (99, 38)],
+    ] {
+        let (mut a, _, p, _) = setup(clip());
+        a.step(0, Some(0));
+        for (n, acknowledged) in late {
+            assert_ne!(beat(&mut a, "studio", n, acknowledged, p), 0);
+        }
+        for n in 1..=60 {
+            beat(&mut a, "studio", 101 + n, 40, p);
+            a.step(0, Some(n * 50 * MS));
+        }
+        let contact = a.driver_contact().unwrap();
+        assert_eq!((contact.acknowledged, contact.lost), (0, true));
+    }
+}
+
+#[test]
 fn acknowledgements_while_the_module_is_not_stepped_are_no_silence() {
     let (mut a, _, p, _) = setup(clip());
     a.step(0, Some(10 * SECOND));
