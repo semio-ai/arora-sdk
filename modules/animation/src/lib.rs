@@ -6,12 +6,16 @@
 //! The functions are declared twice, with the same ids: as contracts
 //! ([`AnimationContract`], and [`DriverContract`] for the client that drives
 //! players), whose methods take the state they act on, so a host that runs many devices in one process registers one state per device
+//! ([`AnimationContract`], and [`EaseContract`] for the eased stop), whose
+//! methods take the state they act on, so a host that runs many devices in one
+//! process registers one state per device
 //! (`HostModule::from_exports(animation::ids::MODULE, exports(AnimationModule::new()))`);
 //! and as the module [`animation`], whose free functions act on the guest's
 //! one state and give the guest its entry points and its header. A test
 //! holds the two declarations equal.
 mod convert;
 mod driver;
+mod ease;
 #[cfg(feature = "module-dir")]
 pub mod module_dir;
 mod records;
@@ -20,6 +24,7 @@ mod state;
 use arora_types::module::declared::AroraFunction;
 pub use convert::ConversionError;
 pub use driver::{driver_contract, DriverContract};
+pub use ease::{ease_contract, EaseContract};
 pub use records::*;
 pub use state::AnimationModule;
 
@@ -204,7 +209,8 @@ pub trait AnimationContract {
 pub fn exports(state: AnimationModule) -> Vec<AroraFunction> {
     let state = shared::Shared::new(state);
     let mut functions = animation_contract::exports(state.clone());
-    functions.extend(driver_contract::exports(state));
+    functions.extend(driver_contract::exports(state.clone()));
+    functions.extend(ease_contract::exports(state));
     functions
 }
 
@@ -464,5 +470,12 @@ pub mod animation {
     #[export(id = "76697a69-6a00-0000-0f00-000000000022")]
     pub fn driver_contact() -> Option<DriverContact> {
         guest(DriverContract::driver_contact)
+    }
+    #[export(id = "76697a69-6a00-0000-0f00-000000000023")]
+    pub fn ease_to_rest(
+        #[param(id = "76697a69-6a00-0000-0f23-000000000001")] player: u32,
+        #[param(id = "76697a69-6a00-0000-0f23-000000000002")] duration_ns: u64,
+    ) -> u32 {
+        guest(|a| EaseContract::ease_to_rest(a, player, duration_ns))
     }
 }

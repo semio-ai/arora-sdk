@@ -63,3 +63,7 @@ forward!(DriverContract {
     release_driver(driver: String) -> bool;
     driver_contact() -> Option<DriverContact>;
 });
+
+forward!(EaseContract {
+    ease_to_rest(player: u32, duration_ns: u64) -> u32;
+});

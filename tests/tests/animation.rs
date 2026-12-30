@@ -178,6 +178,30 @@ fn wasm_and_host_linked_animation_match_through_calls() {
     };
     let contact = DriverContact::try_from(*contact).unwrap();
     assert_eq!((contact.players, contact.lost), (vec![0], true));
+
+    // Eased over 200 ms from 125 ms, it rests 100 ms on.
+    assert_eq!(
+        both(
+            ids::ease_to_rest::FUNCTION,
+            vec![
+                (ids::ease_to_rest::PLAYER, player.clone()),
+                (ids::ease_to_rest::DURATION_NS, Value::U64(200_000_000)),
+            ],
+        ),
+        player
+    );
+    both(
+        ids::step::FUNCTION,
+        vec![(ids::step::DT_NS, Value::U64(500_000_000))],
+    );
+    let states = both(ids::player_states::FUNCTION, vec![])
+        .into_elements()
+        .unwrap();
+    let state = PlayerState::try_from(states[0].clone()).unwrap();
+    assert_eq!(
+        (state.time_ns, state.state.as_str()),
+        (225_000_000, "paused")
+    );
 }
 
 /// A device runner given the module directory the guest ships in

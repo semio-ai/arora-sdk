@@ -193,3 +193,80 @@ fn records_are_at_their_versions() {
         assert_eq!(actual, expected, "{record}");
     }
 }
+
+/// A host built against module 3.0.0 compiles unchanged: its implementation
+/// of the 31 functions and its match on a player's three states owe nothing
+/// to the functions added since, and a value of each record it kept reads as
+/// it did.
+#[test]
+fn legacy_consumer() {
+    use arora_animation::player::State;
+    use arora_animation_module::*;
+
+    struct Legacy(AnimationModule);
+    macro_rules! implement {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+            impl AnimationContract for Legacy {
+                $(fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.0.$name($($arg),*)
+                })*
+            }
+        };
+    }
+    implement! {
+        load_animation(clip: AnimationClip) -> u32;
+        create_player(name: Option<String>) -> u32;
+        add_instance(player: u32, anim: u32) -> u32;
+        step(dt_ns: u64, time_ns: Option<u64>) -> Vec<TrackOutput>;
+        play(player: u32) -> u32;
+        pause(player: u32) -> u32;
+        stop(player: u32) -> u32;
+        seek(player: u32, time_ns: u64) -> u32;
+        set_speed(player: u32, speed: f32) -> u32;
+        set_loop(player: u32, mode: String) -> u32;
+        set_weight(player: u32, instance: u32, weight: f32) -> u32;
+        remove_instance(player: u32, instance: u32) -> u32;
+        player_states() -> Vec<PlayerState>;
+        bake(anim: u32, frame_rate: Option<f32>, start_ns: Option<u64>, end_ns: Option<u64>) -> Option<BakedAnimation>;
+        bake_with_derivatives(anim: u32, frame_rate: Option<f32>, start_ns: Option<u64>, end_ns: Option<u64>) -> Option<BakedAnimation>;
+        unload_animation(anim: u32) -> bool;
+        remove_player(player: u32) -> bool;
+        add_instance_with_weight(player: u32, anim: u32, weight: f32) -> u32;
+        reload_animation(anim: u32, clip: AnimationClip) -> bool;
+        set_window(player: u32, start_ns: u64, end_ns: Option<u64>) -> u32;
+        play_at(player: u32, time_ns: u64) -> u32;
+        set_start_offset(player: u32, instance: u32, offset_ns: i64) -> u32;
+        set_time_scale(player: u32, instance: u32, time_scale: f32) -> u32;
+        step_values(dt_ns: u64, time_ns: Option<u64>) -> StepValues;
+        output_keys() -> OutputKeys;
+        load_clip(clip: Clip) -> u32;
+        reload_clip(anim: u32, clip: Clip) -> bool;
+        set_rate(player: u32, instance: u32, rate: f64) -> u32;
+        step_with_velocities(dt_ns: u64, time_ns: Option<u64>) -> StepSamples;
+        set_length(player: u32, length_ns: Option<u64>) -> u32;
+        set_reversed(player: u32, reversed: bool) -> u32;
+    }
+    assert_eq!(
+        animation_contract::exports(Legacy(AnimationModule::new())).len(),
+        31
+    );
+
+    let name = |state: State| match state {
+        State::Playing => "playing",
+        State::Paused => "paused",
+        State::Stopped => "stopped",
+    };
+    assert_eq!(name(arora_animation::Player::new().state()), "paused");
+
+    fn reads<T: TryFrom<Value> + Into<Value>>(kept: &serde_json::Value) {
+        let value: Value = serde_json::from_value(kept.clone()).unwrap();
+        let Ok(record) = T::try_from(value.clone()) else {
+            panic!("{kept} does not read")
+        };
+        assert_eq!(record.into(), value);
+    }
+    let kept: serde_json::Value = serde_json::from_str(include_str!("kept_records.json")).unwrap();
+    reads::<Clip>(&kept["Clip"]);
+    reads::<PlayerState>(&kept["PlayerState"]);
+    reads::<InstanceState>(&kept["InstanceState"]);
+}

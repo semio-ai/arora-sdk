@@ -120,6 +120,13 @@ impl AnimationModule {
     }
 }
 
+impl EaseContract for AnimationModule {
+    fn ease_to_rest(&mut self, player: u32, duration_ns: u64) -> u32 {
+        let eased = self.engine.ease_to_rest(PlayerId(player), ns(duration_ns));
+        result(player, eased)
+    }
+}
+
 impl AnimationContract for AnimationModule {
     fn load_animation(&mut self, clip: AnimationClip) -> u32 {
         let Some((clip, narrow)) = ClipV1::try_from(clip).ok().and_then(|c| c.to_clip().ok())

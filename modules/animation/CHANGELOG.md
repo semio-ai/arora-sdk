@@ -19,6 +19,12 @@ All notable changes to `arora-animation-module`. The format follows
 - `DriverContract`, the contract of these three functions. `exports`
   registers them beside `AnimationContract`'s, which is unchanged, as is
   every function and record of module 3.0.0.
+- `@arora/animation` 3.1.0: `ease_to_rest` slows a player evenly to rest over
+  a duration, along its animation, then holds it. `pause` and `stop` still act
+  at once.
+- `EaseContract`, the contract of this function. `exports` registers it beside
+  `AnimationContract`'s, which is unchanged, as is every function and record of
+  module 3.0.0.
 
 ## [2.0.0] - 2026-10-23
 

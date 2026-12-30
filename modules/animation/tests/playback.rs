@@ -730,3 +730,38 @@ fn a_clock_set_back_does_not_hide_a_silence() {
     a.step(0, Some(TIMEOUT));
     assert!(a.driver_contact().unwrap().lost);
 }
+
+#[test]
+fn an_eased_stop_slows_a_player_then_holds_it_and_pause_still_acts_at_once() {
+    let ease = SECOND / 5;
+    let (mut a, _, p, _) = setup(clip());
+    a.play(p);
+    a.step_values(0, Some(0));
+    a.step_values(ease, Some(ease));
+    assert_eq!(a.ease_to_rest(p, ease), p);
+    // Slowing evenly over 200 ms from speed 1, it goes 75 ms in the first
+    // half and 100 in all.
+    for (now, stands, state) in [
+        (300, 275, "playing"),
+        (400, 300, "paused"),
+        (900, 300, "paused"),
+    ] {
+        a.step_values(0, Some(now * SECOND / 1_000));
+        let player = &a.player_states()[0];
+        assert_eq!(
+            (player.time_ns, player.state.as_str()),
+            (stands * SECOND / 1_000, state)
+        );
+    }
+    a.play(p);
+    a.step_values(0, Some(SECOND));
+    a.ease_to_rest(p, ease);
+    a.pause(p);
+    a.step_values(0, Some(2 * SECOND));
+    let player = &a.player_states()[0];
+    assert_eq!(
+        (player.time_ns, player.state.as_str()),
+        (2 * SECOND / 5, "paused")
+    );
+    assert_eq!(a.ease_to_rest(99, ease), u32::MAX);
+}

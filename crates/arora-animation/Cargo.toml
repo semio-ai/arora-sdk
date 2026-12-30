@@ -1,6 +1,6 @@
 [package]
 name = "arora-animation"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Keyframe animation for Arora: the animation format, exact evaluation with velocities, and players that run unattended on a device clock."
 license = "Apache-2.0"

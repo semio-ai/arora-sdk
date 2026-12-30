@@ -96,7 +96,8 @@ order; `animation::ids` holds the module, function and parameter ids.
   `TrackOutput`s, each with its track id and target. `output_keys` gives the
   target of each position, and the table's revision.
 - **Transport.** `play`, `play_at` (a start at an absolute device time),
-  `pause`, `stop`, `seek`, `set_speed`, `set_loop` (`once`, `loop`, `bounce`,
+  `pause`, `ease_to_rest` (slow evenly to rest over a duration, then hold,
+  where `pause` holds at once), `stop`, `seek`, `set_speed`, `set_loop` (`once`, `loop`, `bounce`,
   `ping_pong`), `set_window`, `set_length` (the timeline a player plays over
   until it enters its window, and the end of a window that states none;
   absent, the latest end of its instances), `set_reversed` (the heading
