@@ -206,7 +206,7 @@ an answer, its players at rest until a command plays them. The client reads
 `driver_contact` first, for the players its first beat is to restate. The module
 refuses while the former name still sends beats, until none came for 300 ms, so
 two clients that hold the same name do not take it from each other while the
-first is there; after two minutes with no new answer acknowledged; and once the
+first is there; after 30 s with no new answer acknowledged; and once the
 driver was replaced or released. A client whose module does not describe the
 function opens a new contact.
 

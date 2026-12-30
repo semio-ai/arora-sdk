@@ -106,7 +106,7 @@ pub trait DriverContract {
     /// `driver` still sends beats, until none arrived for 300 ms, so that a
     /// copy of the name takes nothing from a client that is there; the client
     /// asks again as long as `driver_contact` names `driver`. It refuses once
-    /// `driver` acknowledged no new answer for two minutes. Both are durations
+    /// `driver` acknowledged no new answer for 30 s. Both are durations
     /// of the module's clock, which stands still while it is not stepped. It
     /// refuses a `successor` that is empty, `driver` itself, or a name replaced
     /// or released before. Once handed over, `driver` is a replaced name.
@@ -129,7 +129,7 @@ const ACTIVE: i64 = 300_000_000;
 
 /// How long after the last answer a driver acknowledged, in nanoseconds, its
 /// name still recovers the contact.
-const RECOVERABLE: i64 = 120_000_000_000;
+const RECOVERABLE: i64 = 30_000_000_000;
 
 /// The current driver, and those before it, whose late beats are told from a
 /// new driver's by their names.
