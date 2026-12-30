@@ -8,8 +8,8 @@ animations and players.
 
 | | |
 |---|---|
-| Package | `arora-animation-module` 2.0.0 |
-| Module | `@arora/animation` 3.0.0: named `animation` in the `arora` scope, record path `arora.animation` |
+| Package | `arora-animation-module` 2.1.0 |
+| Module | `@arora/animation` 3.1.0: named `animation` in the `arora` scope, record path `arora.animation` |
 | Module id | `76697a69-6a00-0000-0d00-000000000000` |
 
 ## Playing an animation from a behavior
@@ -75,9 +75,9 @@ A device given the records (the `arora` runner reads `records/`;
 `withRecords`) describes every function from the module's record, the
 record-typed ones (`step_values`, `player_states`) included.
 
-The functions are declared twice, with the same ids: as the contract
-`AnimationContract`, whose methods take the state of one registration, and as
-the module `animation`, whose functions act on the guest's state and give the
+The functions are declared twice, with the same ids: as the contracts
+`AnimationContract` and `DriverContract` (the driver's contact, below), whose
+methods take the state of one registration, and as the module `animation`, whose functions act on the guest's state and give the
 guest its entry points and its header (`animation::header`). A test holds the
 two declarations equal. A call's arguments match by parameter id, in any
 order; `animation::ids` holds the module, function and parameter ids.
@@ -106,6 +106,8 @@ order; `animation::ids` holds the module, function and parameter ids.
   `set_time_scale` (`rate = 1 / time_scale`).
 - **Feedback.** `player_states` reports each player's transport and
   instances as `PlayerState`s.
+- **Driver.** `heartbeat`, `release_driver` and `driver_contact` keep the
+  contact with the remote client that drives players ([below](#a-drivers-contact)).
 - **Baking.** `bake` and `bake_with_derivatives` sample a loaded animation
   over a window of its local time at a frame rate (60 by default), as a
   `BakedAnimation`.
@@ -147,6 +149,28 @@ The revision changes when the output table is rebuilt, on a structural edit;
 transport and weight changes keep it. A behavior reads `output_keys` again
 when the revision a step returns changes.
 
+## A driver's contact
+
+A remote client that drives players over a bridge can lose the device in one
+direction while the other still works, and the bridge may take seconds to say
+so. The two watch each other through `heartbeat`, which the client calls at a
+steady interval:
+
+- The client numbers its beats from 1 and passes the last beat of the
+  module's it received. The module answers with its own beat number.
+- The module dates the contact from the last time the client acknowledged a
+  **new** beat. When the client's calls stop arriving, or its calls arrive but
+  the answers do not, nothing new is acknowledged, and contact is lost after
+  the client's `timeout_ns`. The client applies the same rule to the answers.
+- Time is the module's clock, so the steps alone find a loss.
+
+Monitoring is opted into. Beat 1 opens the contact of the driver it names, in
+place of any other's, and a driver that was replaced or released is answered
+0 from then on. A client names each contact it opens differently. Each beat
+restates the players the client drives, the timeout, and how long an eased
+stop is to take. `driver_contact` states where the contact stands, `lost`
+included. A loss is stated there; it changes no player.
+
 ## Records
 
 Every record derives its schema and value form in Rust. A field holding a
@@ -169,6 +193,7 @@ self-describing value form.
 | `TrackOutput` | 1.1.0 | Track id, `default_key` (its target), value |
 | `PlayerState` | 1.3.0 | Player id, state, position, length, speed, name, instances, loop mode, ended, window, reversed, waiting |
 | `InstanceState` | 1.2.0 | Instance id, animation id, weight, signed start offset, time scale, rate |
+| `DriverContact` | 1.0.0 | Driver, last beat received, last beat acknowledged, players, silence, timeout, stop duration, lost |
 | `BakedAnimation` | 1.1.0 | Frame rate, window in nanoseconds, tracks |
 | `BakedTrack` | 1.1.0 | Target, values, and optional velocities |
 
@@ -205,7 +230,7 @@ cargo test -p arora-integration-tests --test animation
 
 The module's tests cover the conversions, playback, transport, revisions,
 baking, independent host registrations, the two declarations' equality, and
-the ids of the 25 functions `@vizij/animation` declares, with their
-parameters. The integration tests load the built guest and compare its
+the signatures of the 31 functions of module 3.0.0, which `kept_ids.json`
+holds. The integration tests load the built guest and compare its
 answers with a host registration's, and load its module directory on a
 device, which describes every function from the module's record.

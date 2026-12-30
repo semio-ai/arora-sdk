@@ -2,8 +2,8 @@
 //! a device runner given the guest's module directory describes every export.
 use arora_animation_module::{
     animation::{self, ids},
-    exports, AnimationModule, Clip, ClipKeypoint, ClipTrack, ClipTransition, PlayerState,
-    TrackOutput,
+    exports, AnimationModule, Clip, ClipKeypoint, ClipTrack, ClipTransition, DriverContact,
+    PlayerState, TrackOutput,
 };
 use arora_engine::{
     engine::{EngineBuilder, PinnedEngine},
@@ -151,6 +151,31 @@ fn wasm_and_host_linked_animation_match_through_calls() {
         assert_eq!(state.time_ns, now % 1_000_000_000);
         assert_eq!(state.instances[0].rate, 1.0);
     }
+
+    // A driver's contact crosses the boundary both ways: its beat, the
+    // module's answer, and the record of where it stands.
+    use ids::heartbeat as beat;
+    let second = Value::U64(1_000_000_000);
+    assert_eq!(
+        both(
+            beat::FUNCTION,
+            vec![
+                (beat::DRIVER, "studio".into()),
+                (beat::BEAT, Value::U64(1)),
+                (beat::ACKNOWLEDGED, Value::U64(0)),
+                (beat::PLAYERS, Value::ArrayU32(vec![0]),),
+                (beat::TIMEOUT_NS, second.clone()),
+                (beat::STOP_NS, Value::U64(500_000_000)),
+            ],
+        ),
+        Value::U64(1)
+    );
+    both(ids::step::FUNCTION, vec![(ids::step::DT_NS, second)]);
+    let Value::Option(Some(contact)) = both(ids::driver_contact::FUNCTION, vec![]) else {
+        panic!("a contact")
+    };
+    let contact = DriverContact::try_from(*contact).unwrap();
+    assert_eq!((contact.players, contact.lost), (vec![0], true));
 }
 
 /// A device runner given the module directory the guest ships in
@@ -290,7 +315,7 @@ fn vizij_s_published_records_and_the_module_directory_s_load_into_one_registry()
             "animation"
         );
         assert_eq!(
-            registry.module_at(&module, &v("3.0.0")).unwrap().name,
+            registry.module_at(&module, &v("3.1.0")).unwrap().name,
             "animation"
         );
     };
@@ -308,7 +333,7 @@ fn vizij_s_published_records_and_the_module_directory_s_load_into_one_registry()
         &mut registry,
     ))
     .expect("vizij's records load");
-    block_on(registry.add_declared_module::<animation::Module>(v("3.0.0")))
+    block_on(registry.add_declared_module::<animation::Module>(v("3.1.0")))
         .expect("the declared module adds beside them");
     holds_both(&registry);
     std::fs::remove_dir_all(&arora).unwrap();

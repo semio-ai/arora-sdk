@@ -543,3 +543,108 @@ fn weights_blend_widths_and_reload_keeps_transport_and_instance_settings() {
         "remaining instance has weight zero"
     );
 }
+
+const MS: u64 = SECOND / 1000;
+const TIMEOUT: u64 = 1500 * MS;
+const STOP: u64 = 500 * MS;
+
+/// Beat `beat` of `driver` on player `p`, acknowledging `acknowledged`.
+fn beat(a: &mut AnimationModule, driver: &str, beat: u64, acknowledged: u64, p: u32) -> u64 {
+    a.heartbeat(driver.into(), beat, acknowledged, vec![p], TIMEOUT, STOP)
+}
+
+#[test]
+fn a_driver_acknowledging_each_beat_keeps_contact_and_silence_loses_it() {
+    let (mut a, _, p, _) = setup(clip());
+    a.step(0, Some(0));
+    assert_eq!(a.driver_contact(), None);
+    let mut answered = 0;
+    for n in 1..=100 {
+        a.step(0, Some(n * 50 * MS));
+        answered = beat(&mut a, "studio", n, answered, p);
+        assert_eq!(answered, n);
+        assert!(!a.driver_contact().unwrap().lost);
+    }
+    // No call arrives: the steps alone find the loss.
+    let last = 5_000 * MS;
+    a.step(0, Some(last + TIMEOUT - 1));
+    assert!(!a.driver_contact().unwrap().lost);
+    a.step(0, Some(last + TIMEOUT));
+    assert_eq!(
+        a.driver_contact().unwrap(),
+        DriverContact {
+            driver: "studio".into(),
+            beat: 100,
+            acknowledged: 99,
+            players: vec![p],
+            silent_ns: TIMEOUT,
+            timeout_ns: TIMEOUT,
+            stop_ns: STOP,
+            lost: true,
+        }
+    );
+}
+
+#[test]
+fn old_ack_does_not_refresh_contact() {
+    let (mut a, _, p, _) = setup(clip());
+    a.step(0, Some(0));
+    beat(&mut a, "studio", 1, 0, p);
+    beat(&mut a, "studio", 2, 1, p);
+    // The driver's beats arrive, but no answer reaches it any more; an
+    // acknowledgement of a beat not sent yet proves nothing either.
+    for n in 3..=33 {
+        a.step(0, Some((n - 2) * 50 * MS));
+        let acknowledged = if n % 2 == 0 { 1 } else { 1_000 };
+        assert_eq!(beat(&mut a, "studio", n, acknowledged, p), n);
+    }
+    let contact = a.driver_contact().unwrap();
+    assert_eq!((contact.beat, contact.acknowledged), (33, 1));
+    assert!(contact.lost);
+    // One answer that reaches it restores the contact.
+    beat(&mut a, "studio", 34, 33, p);
+    assert!(!a.driver_contact().unwrap().lost);
+}
+
+#[test]
+fn a_new_driver_takes_over_and_the_former_ones_beats_are_ignored() {
+    let (mut a, _, p, _) = setup(clip());
+    a.step(0, Some(0));
+    beat(&mut a, "first", 1, 0, p);
+    // Only a first beat opens a contact.
+    assert_eq!(beat(&mut a, "second", 7, 0, p), 0);
+    assert!(a.driver_contact().unwrap().driver == "first");
+    assert_eq!(beat(&mut a, "second", 1, 0, p), 1);
+    assert_eq!(beat(&mut a, "first", 2, 1, p), 0);
+    assert!(!a.release_driver("first".into()));
+    assert_eq!(a.driver_contact().unwrap().driver, "second");
+    assert!(a.release_driver("second".into()));
+    assert_eq!(a.driver_contact(), None);
+    assert_eq!(beat(&mut a, "second", 2, 1, p), 0);
+    assert_eq!(a.driver_contact(), None);
+}
+
+#[test]
+fn a_contact_states_the_latest_beats_players_that_exist() {
+    let (mut a, _, p, _) = setup(clip());
+    let q = a.create_player(None);
+    // Opened before the first step, which dates the contact.
+    let send = |a: &mut AnimationModule, n, players| {
+        a.heartbeat("studio".into(), n, 0, players, TIMEOUT, STOP)
+    };
+    send(&mut a, 1, vec![p]);
+    a.step(0, Some(3 * SECOND));
+    assert_eq!(a.driver_contact().unwrap().silent_ns, 0);
+    send(&mut a, 3, vec![p, q]);
+    send(&mut a, 2, vec![]);
+    assert_eq!(a.driver_contact().unwrap().players, [p, q]);
+    a.remove_player(p);
+    assert_eq!(a.driver_contact().unwrap().players, [q]);
+    for refused in [
+        a.heartbeat("".into(), 1, 0, vec![q], TIMEOUT, STOP),
+        a.heartbeat("studio".into(), 0, 0, vec![q], TIMEOUT, STOP),
+        a.heartbeat("studio".into(), 4, 0, vec![q], 0, STOP),
+    ] {
+        assert_eq!(refused, 0);
+    }
+}

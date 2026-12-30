@@ -4,6 +4,22 @@ All notable changes to `arora-animation-module`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - unreleased
+
+### Added
+
+- `@arora/animation` 3.1.0: the contact between the module and the remote
+  client that drives its players, on the module's clock. `heartbeat` takes
+  the client's beat, the last beat of the module's it received, the players
+  it drives, a timeout and an eased stop's duration, and answers the
+  module's own beat; contact is lost once the timeout passes with no new
+  beat acknowledged, so a link that fails in one direction is a loss.
+  `release_driver` ends the contact, and `driver_contact` states it as a
+  `DriverContact` 1.0.0. Without a first beat nothing is monitored.
+- `DriverContract`, the contract of these three functions. `exports`
+  registers them beside `AnimationContract`'s, which is unchanged, as is
+  every function and record of module 3.0.0.
+
 ## [2.0.0] - 2026-10-23
 
 ### Changed

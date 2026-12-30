@@ -3,14 +3,15 @@
 //! (`module_dir`, the `module-dir` feature), or host-linked, with a state per
 //! registration.
 //!
-//! The functions are declared twice, with the same ids: as a contract
-//! ([`AnimationContract`]), whose methods take the state they act on, so a
-//! host that runs many devices in one process registers one state per device
+//! The functions are declared twice, with the same ids: as contracts
+//! ([`AnimationContract`], and [`DriverContract`] for the client that drives
+//! players), whose methods take the state they act on, so a host that runs many devices in one process registers one state per device
 //! (`HostModule::from_exports(animation::ids::MODULE, exports(AnimationModule::new()))`);
 //! and as the module [`animation`], whose free functions act on the guest's
 //! one state and give the guest its entry points and its header. A test
 //! holds the two declarations equal.
 mod convert;
+mod driver;
 #[cfg(feature = "module-dir")]
 pub mod module_dir;
 mod records;
@@ -18,6 +19,7 @@ mod shared;
 mod state;
 use arora_types::module::declared::AroraFunction;
 pub use convert::ConversionError;
+pub use driver::{driver_contract, DriverContract};
 pub use records::*;
 pub use state::AnimationModule;
 
@@ -200,7 +202,10 @@ pub trait AnimationContract {
 
 /// Every function, acting on `state` alone: one registration's.
 pub fn exports(state: AnimationModule) -> Vec<AroraFunction> {
-    animation_contract::exports(shared::Shared::new(state))
+    let state = shared::Shared::new(state);
+    let mut functions = animation_contract::exports(state.clone());
+    functions.extend(driver_contract::exports(state));
+    functions
 }
 
 thread_local! {
@@ -223,7 +228,7 @@ arora_module::artifact!(animation);
 #[arora_module::module(
     id = "76697a69-6a00-0000-0d00-000000000000",
     name = "animation",
-    version = "3.0.0",
+    version = "3.1.0",
     scope = arora_types::record::scope::ARORA,
     author = "Semio",
     license = "Apache-2.0",
@@ -436,5 +441,28 @@ pub mod animation {
         #[param(id = "76697a69-6a00-0000-0f1f-000000000002")] reversed: bool,
     ) -> u32 {
         guest(|a| AnimationContract::set_reversed(a, player, reversed))
+    }
+    #[export(id = "76697a69-6a00-0000-0f00-000000000020")]
+    pub fn heartbeat(
+        #[param(id = "76697a69-6a00-0000-0f20-000000000001")] driver: String,
+        #[param(id = "76697a69-6a00-0000-0f20-000000000002")] beat: u64,
+        #[param(id = "76697a69-6a00-0000-0f20-000000000003")] acknowledged: u64,
+        #[param(id = "76697a69-6a00-0000-0f20-000000000004")] players: Vec<u32>,
+        #[param(id = "76697a69-6a00-0000-0f20-000000000005")] timeout_ns: u64,
+        #[param(id = "76697a69-6a00-0000-0f20-000000000006")] stop_ns: u64,
+    ) -> u64 {
+        guest(|a| {
+            DriverContract::heartbeat(a, driver, beat, acknowledged, players, timeout_ns, stop_ns)
+        })
+    }
+    #[export(id = "76697a69-6a00-0000-0f00-000000000021")]
+    pub fn release_driver(
+        #[param(id = "76697a69-6a00-0000-0f21-000000000001")] driver: String,
+    ) -> bool {
+        guest(|a| DriverContract::release_driver(a, driver))
+    }
+    #[export(id = "76697a69-6a00-0000-0f00-000000000022")]
+    pub fn driver_contact() -> Option<DriverContact> {
+        guest(DriverContract::driver_contact)
     }
 }

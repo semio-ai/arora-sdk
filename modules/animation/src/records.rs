@@ -1,7 +1,7 @@
 //! Records carried across the module boundary.
 //!
 //! The records keep the ids of the module `@vizij/animation` 2.0.0, which
-//! this module (`@arora/animation` 3.0.0) continues, so its callers reach this
+//! this module (`@arora/animation`) continues, so its callers reach this
 //! one unchanged. Its records live in the `vizij` scope and these in the
 //! `arora` scope: a record both carry differs by its parent, and a registry
 //! holds one record per id and version. Each record `@vizij/animation`
@@ -155,6 +155,31 @@ pub struct PlayerState {
     pub reversed: bool,
     #[arora(id = "76697a69-6a00-0000-0111-00000000000d")]
     pub waiting: bool,
+}
+/// The contact with the remote client that drives players: its name, the last
+/// beat received from it, the last beat of the module's it acknowledged, the
+/// players it drives that the module holds, how long ago it last acknowledged
+/// a new beat, the timeout and stop durations it asked for, and whether that
+/// silence reached the timeout (`lost`). Durations are of the module's clock.
+#[derive(Debug, Clone, PartialEq, AroraType)]
+#[arora(id = "76697a69-6a00-0000-0000-000000000116")]
+pub struct DriverContact {
+    #[arora(id = "76697a69-6a00-0000-0116-000000000001")]
+    pub driver: String,
+    #[arora(id = "76697a69-6a00-0000-0116-000000000002")]
+    pub beat: u64,
+    #[arora(id = "76697a69-6a00-0000-0116-000000000003")]
+    pub acknowledged: u64,
+    #[arora(id = "76697a69-6a00-0000-0116-000000000004")]
+    pub players: Vec<u32>,
+    #[arora(id = "76697a69-6a00-0000-0116-000000000005")]
+    pub silent_ns: u64,
+    #[arora(id = "76697a69-6a00-0000-0116-000000000006")]
+    pub timeout_ns: u64,
+    #[arora(id = "76697a69-6a00-0000-0116-000000000007")]
+    pub stop_ns: u64,
+    #[arora(id = "76697a69-6a00-0000-0116-000000000008")]
+    pub lost: bool,
 }
 /// One instance on a player: the clip it plays, its weight, and its timing,
 /// clip-local time = (playhead − `start_offset_ns`) × `rate`; `time_scale` is

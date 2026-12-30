@@ -1,4 +1,4 @@
-use crate::{convert::value, *};
+use crate::{convert::value, driver::Contact, *};
 use arora_animation::{
     clip1::ClipV1, engine::Output, AnimId, Engine, InstId, LoopMode, PlayerId, Timing,
 };
@@ -12,6 +12,7 @@ pub struct AnimationModule {
     clock: Option<i64>,
     // Bakes preserve 1.x number widths too; the engine's bake returns scalars.
     narrow: HashMap<u32, Vec<bool>>,
+    contact: Option<Contact>,
 }
 
 /// A time the interface carries unsigned, in the engine's signed
@@ -37,6 +38,9 @@ impl AnimationModule {
         let dt = ns(dt_ns);
         let now = time_ns.map_or_else(|| self.clock.unwrap_or(0).saturating_add(dt), ns);
         self.clock = Some(now);
+        if let Some(contact) = &mut self.contact {
+            contact.step(now);
+        }
         self.engine.step(now, dt)
     }
 
@@ -345,5 +349,40 @@ impl AnimationContract for AnimationModule {
         end_ns: Option<u64>,
     ) -> Option<BakedAnimation> {
         self.baked(anim, frame_rate, start_ns, end_ns, true)
+    }
+}
+
+impl DriverContract for AnimationModule {
+    fn heartbeat(
+        &mut self,
+        driver: String,
+        beat: u64,
+        acknowledged: u64,
+        players: Vec<u32>,
+        timeout_ns: u64,
+        stop_ns: u64,
+    ) -> u64 {
+        Contact::beat(
+            &mut self.contact,
+            self.clock,
+            driver,
+            beat,
+            acknowledged,
+            players,
+            ns(timeout_ns),
+            ns(stop_ns),
+        )
+    }
+    fn release_driver(&mut self, driver: String) -> bool {
+        let released = self.contact.as_ref().is_some_and(|c| c.is_of(&driver));
+        if released {
+            self.contact = None;
+        }
+        released
+    }
+    fn driver_contact(&mut self) -> Option<DriverContact> {
+        let players = self.engine.players();
+        let exists = |player| players.iter().any(|p| p.id.0 == player);
+        Some(self.contact.as_ref()?.state(self.clock, exists))
     }
 }

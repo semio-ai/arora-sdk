@@ -57,3 +57,9 @@ forward!(AnimationContract {
     set_length(player: u32, length_ns: Option<u64>) -> u32;
     set_reversed(player: u32, reversed: bool) -> u32;
 });
+
+forward!(DriverContract {
+    heartbeat(driver: String, beat: u64, acknowledged: u64, players: Vec<u32>, timeout_ns: u64, stop_ns: u64) -> u64;
+    release_driver(driver: String) -> bool;
+    driver_contact() -> Option<DriverContact>;
+});
