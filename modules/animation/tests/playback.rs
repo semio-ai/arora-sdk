@@ -670,12 +670,28 @@ fn a_driver_whose_first_beat_was_lost_or_whose_module_restarted_opens_with_a_lat
     assert_eq!(beat(&mut a, "studio", 8, 7, p), 8);
     let contact = a.driver_contact().unwrap();
     assert_eq!((contact.beat, contact.acknowledged), (8, 7));
-    // A driver that was replaced takes the contact up once the other is gone.
-    beat(&mut a, "other", 1, 0, p);
-    assert_eq!(beat(&mut a, "studio", 9, 8, p), 0);
-    a.release_driver("other".into());
-    assert_eq!(beat(&mut a, "studio", 10, 8, p), 10);
-    assert_eq!(a.driver_contact().unwrap().acknowledged, 0);
+}
+
+/// The player may be a client's that sends no beats by then, whom the timeout
+/// of a contact it knows nothing of would stop.
+#[test]
+fn a_late_beat_of_a_replaced_driver_opens_no_contact_once_the_other_released() {
+    let (mut a, _, p, _) = setup(clip());
+    a.step(0, Some(0));
+    beat(&mut a, "first", 1, 0, p);
+    beat(&mut a, "second", 1, 0, p);
+    assert!(a.release_driver("second".into()));
+    for late in [1, 2] {
+        assert_eq!(beat(&mut a, "first", late, 1, p), 0);
+        assert_eq!(a.driver_contact(), None);
+    }
+    a.set_loop(p, "loop".into());
+    a.play(p);
+    for t in 1..=40 {
+        a.step(0, Some(t * TIMEOUT / 10));
+        assert_eq!(a.driver_contact(), None);
+        assert_eq!(a.player_states()[0].state, "playing");
+    }
 }
 
 #[test]
