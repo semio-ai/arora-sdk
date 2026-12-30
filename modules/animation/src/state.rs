@@ -441,4 +441,7 @@ impl DriverContract for AnimationModule {
     fn stops_on_loss(&mut self) -> bool {
         true
     }
+    fn recover_driver(&mut self, driver: String, successor: String) -> bool {
+        self.drivers.recover(driver, successor, self.clock)
+    }
 }
