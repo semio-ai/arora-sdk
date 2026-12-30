@@ -678,6 +678,26 @@ fn a_driver_whose_first_beat_was_lost_or_whose_module_restarted_opens_with_a_lat
 }
 
 #[test]
+fn an_acknowledgement_from_before_a_restart_never_becomes_a_new_one() {
+    let (mut a, _, p, _) = setup(clip());
+    a.step(0, Some(0));
+    // No answer reaches the driver since the module started again, and the
+    // module's own beats go past the 40 it still acknowledges.
+    for n in 1..=60 {
+        assert_eq!(beat(&mut a, "studio", 100 + n, 40, p), n);
+        a.step(0, Some(n * 50 * MS));
+    }
+    let contact = a.driver_contact().unwrap();
+    assert_eq!((contact.acknowledged, contact.lost), (0, true));
+    // The first answer that reaches it restores the contact, and a beat of
+    // that number acknowledged later counts.
+    beat(&mut a, "studio", 161, 39, p);
+    assert!(!a.driver_contact().unwrap().lost);
+    beat(&mut a, "studio", 162, 40, p);
+    assert_eq!(a.driver_contact().unwrap().acknowledged, 40);
+}
+
+#[test]
 fn acknowledgements_while_the_module_is_not_stepped_are_no_silence() {
     let (mut a, _, p, _) = setup(clip());
     a.step(0, Some(10 * SECOND));

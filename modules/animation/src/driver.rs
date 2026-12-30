@@ -138,6 +138,10 @@ pub(crate) struct Contact {
     beat: u64,
     /// The greatest beat of the module's the driver acknowledged.
     acknowledged: u64,
+    /// What the opening beat acknowledged, until the driver acknowledges
+    /// another: a beat of an earlier contact, sent by the module before it
+    /// started again, whose number this contact's own beats come to in time.
+    carried: Option<u64>,
     /// How many beats the module answered.
     sent: u64,
     players: Vec<u32>,
@@ -156,6 +160,7 @@ impl Contact {
             driver,
             beat: 0,
             acknowledged: 0,
+            carried: None,
             sent: 0,
             players: Vec::new(),
             timeout,
@@ -179,8 +184,14 @@ impl Contact {
             self.timeout = timeout;
             self.stop = stop;
         }
-        // An acknowledgement of a beat never sent acknowledges nothing.
-        if acknowledged > self.acknowledged && acknowledged <= self.sent {
+        if self.sent == 0 {
+            self.carried = Some(acknowledged);
+        } else if self.carried != Some(acknowledged) {
+            self.carried = None;
+        }
+        // An acknowledgement of a beat this contact never sent acknowledges
+        // nothing.
+        if self.carried.is_none() && acknowledged > self.acknowledged && acknowledged <= self.sent {
             self.acknowledged = acknowledged;
             self.fresh = None;
         }
