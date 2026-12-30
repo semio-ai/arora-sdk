@@ -76,6 +76,13 @@ impl AnimationModule {
         id
     }
 
+    /// Whether the loss of its driver slows `player` to rest now: another path
+    /// would take it elsewhere.
+    fn slows(&self, player: u32) -> bool {
+        self.drivers.holds(player)
+            && (self.engine.players().iter()).any(|p| p.id.0 == player && p.state == State::Playing)
+    }
+
     /// Whether a player that plays `anim` is held by the loss of its driver.
     fn holds_one_of(&self, anim: u32) -> bool {
         self.engine.players().iter().any(|player| {
@@ -249,14 +256,18 @@ impl AnimationContract for AnimationModule {
     fn set_loop(&mut self, player: u32, mode: String) -> u32 {
         result(
             player,
-            LoopMode::named(&mode).is_some_and(|m| self.engine.set_mode(PlayerId(player), m)),
+            !self.slows(player)
+                && LoopMode::named(&mode)
+                    .is_some_and(|m| self.engine.set_mode(PlayerId(player), m)),
         )
     }
     fn set_window(&mut self, player: u32, start_ns: u64, end_ns: Option<u64>) -> u32 {
         result(
             player,
-            self.engine
-                .set_window(PlayerId(player), ns(start_ns), end_ns.map(ns)),
+            !self.slows(player)
+                && self
+                    .engine
+                    .set_window(PlayerId(player), ns(start_ns), end_ns.map(ns)),
         )
     }
     fn set_weight(&mut self, player: u32, instance: u32, weight: f32) -> u32 {

@@ -28,9 +28,11 @@ pub trait DriverContract {
     /// start one of the driver's players or take it elsewhere is refused:
     /// `play`, `play_at`, `seek`, `stop`, `set_start_offset`, `set_rate`,
     /// `set_time_scale`, `set_length`, an instance added or weighed above 0,
-    /// and `reload_clip` and `reload_animation` of what one of them plays.
+    /// and `reload_clip` and `reload_animation` of what one of them plays; so
+    /// are `set_loop` and `set_window` until the player rests, which would lead
+    /// its stop elsewhere.
     /// Those are the players stated when the loss was found and in every beat
-    /// since. A link that was silent may deliver at once all that it kept, and
+    /// received since, whatever its number. A link that was silent may deliver at once all that it kept, and
     /// nothing sent before the driver heard of the module again acknowledges
     /// such an answer, so no command from before the loss moves a player after
     /// it. A refused `stop` still has the player rest where it is. A driver
@@ -38,7 +40,7 @@ pub trait DriverContract {
     ///
     /// A module that was not stepped for `timeout_ns` finds the loss on its
     /// next step, whatever beats it received meanwhile, and its players hold
-    /// where the last one left them. What reached it before that step was not
+    /// where the last one left them, one that was slowing to rest included. What reached it before that step was not
     /// refused: a play among it starts nothing, but a command that places a
     /// player, as `seek` or `stop` does, is applied.
     ///
@@ -253,18 +255,26 @@ impl Contact {
                 }
             }
             self.beat = beat;
-            if let Some(loss) = &mut self.lost {
-                for player in &players {
-                    if !loss.players.contains(player) {
-                        loss.players.push(*player);
-                    }
-                }
-            }
+            self.hold_during_loss(&players);
             self.players = players;
             self.timeout = timeout;
             self.stop = stop;
+        } else {
+            // It drove these when it was sent, and what it then sent them may
+            // follow.
+            self.hold_during_loss(&players);
         }
         self.beat
+    }
+
+    /// Adds `players` to those a loss holds, while there is one.
+    fn hold_during_loss(&mut self, players: &[u32]) {
+        let Some(loss) = &mut self.lost else { return };
+        for player in players {
+            if !loss.players.contains(player) {
+                loss.players.push(*player);
+            }
+        }
     }
 
     /// The loss as it stands at `now`, if the contact is lost then.
@@ -278,12 +288,16 @@ impl Contact {
         self.stepped = true;
         if self.lost.is_none() && (unstepped || self.silent(now) >= self.timeout) {
             self.lost = Some(Loss {
-                // What the players drive has stood still since that step: it
-                // rests there, rather than go on by the way of an eased stop.
-                rests: last.saturating_add(if unstepped { 0 } else { self.stop }),
+                rests: last.saturating_add(self.stop),
                 beat: self.beat,
                 players: self.players.clone(),
             });
+        }
+        if let (Some(loss), true) = (&mut self.lost, unstepped) {
+            // What the players drive has stood still since that step: it
+            // rests there, rather than go on by the way of an eased stop, one
+            // under way included.
+            loss.rests = loss.rests.min(last);
         }
         self.lost.as_ref()
     }
