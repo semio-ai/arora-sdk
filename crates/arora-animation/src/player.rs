@@ -289,21 +289,21 @@ impl Player {
     /// `play` starts it again, and `play_at` holds it until its instant;
     /// `pause`, `stop`, `seek`, a speed of 0 or of the other sign and a change
     /// of heading end the stop at once, and hold it; another speed is kept for
-    /// the next play. A loop mode that stops it at a bound rests it there.
+    /// the next play. A loop mode that stops it at a bound rests it there, and
+    /// so do bounds of no width once it reaches them.
     ///
     /// A player that does not move, one within bounds of no width included,
-    /// and a `duration` of 0 or less, are paused at once; so is a player whose clock is set back, before the stop or
-    /// during it: slowing resumes only once the clock has caught up, which
-    /// would move it long after it was told to stop. One already coming to rest slows from the speed it is left
-    /// with, when that rests it sooner; otherwise nothing changes, so asking
-    /// again never prolongs a stop.
+    /// and a `duration` of 0 or less, are paused at once; so is a player whose
+    /// clock is set back, before the stop or during it: slowing resumes only
+    /// once the clock has caught up, which would move it long after it was
+    /// told to stop. One already coming to rest slows from the speed it is
+    /// left with, when that rests it sooner; otherwise nothing changes, so
+    /// asking again never prolongs a stop.
     pub fn ease_to_rest(&mut self, at: Nanos, duration: Nanos, length: Nanos) {
         self.advance(at, length);
         let speed = self.velocity().abs();
         let set_back = self.now.is_some_and(|last| at < last);
-        let (lo, hi) = self.bounds_of_window(length);
-        let held = lo == hi && self.position == lo;
-        if speed == 0.0 || held || duration <= 0 || set_back {
+        if speed == 0.0 || self.confined(length) || duration <= 0 || set_back {
             self.hold();
             return;
         }
@@ -388,6 +388,13 @@ impl Player {
         (start.min(end), start.max(end))
     }
 
+    /// Whether bounds of no width hold the playhead: it stands still whatever
+    /// its speed.
+    fn confined(&self, length: Nanos) -> bool {
+        let (lo, hi) = self.bounds_of_window(length);
+        lo == hi && self.position == lo
+    }
+
     /// Moves the playhead with the clock to device time `now`, under the
     /// bounds of a player `length` long. A time before the last one the
     /// player was moved to moves nothing, and ends an eased stop.
@@ -424,7 +431,9 @@ impl Player {
             travelled: total,
         };
         self.travel(total - travelled, length);
-        let rests = |braking: Braking| self.ended || elapsed >= i128::from(braking.duration);
+        let confined = self.confined(length);
+        let rests =
+            |braking: Braking| self.ended || confined || elapsed >= i128::from(braking.duration);
         if self.braking.is_some_and(rests) {
             self.hold();
         }
@@ -845,6 +854,18 @@ mod tests {
         p.advance(5_100 * MS, 5_000 * MS);
         assert_eq!((p.position(), p.state()), (5_000 * MS, State::Paused));
         assert!(p.ended());
+    }
+
+    #[test]
+    fn a_player_coming_to_rest_rests_in_a_window_of_no_width_it_reaches() {
+        let length = 5_000 * MS;
+        let mut p = playing(LoopMode::Loop);
+        p.set_window(0, 100 * MS, Some(100 * MS), length);
+        p.ease_to_rest(0, 400 * MS, length);
+        p.advance(100 * MS, length);
+        assert_eq!(p.state(), State::Playing);
+        p.advance(200 * MS, length);
+        assert_eq!((p.position(), p.state()), (100 * MS, State::Paused));
     }
 
     #[test]
