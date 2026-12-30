@@ -1,39 +1,55 @@
 //! Pins the old literal ABI and holds the host and guest declarations equal.
-use arora_animation_module::{animation, animation_contract, exports, AnimationModule};
+use arora_animation_module::{animation, exports, AnimationModule};
 use arora_engine::{engine::EngineBuilder, module::HostModule};
 use arora_types::{
     call::{Call, CallBridge},
-    record::module::frozen::ExportKind,
+    record::module::frozen::{Export, ExportKind},
     value::{StructureField, Value},
     Uuid,
 };
+use serde_json::json;
+use std::collections::HashMap;
 
+/// `kept_ids.json` holds the functions of module 3.0.0, which every client of
+/// it calls: each one's id, name, parameters in order, types and return. A
+/// function added since is not in it, and none of it changes.
 #[test]
 fn declarations_match_and_all_kept_function_and_parameter_ids_are_pinned() {
-    let descriptions = animation_contract::descriptions();
-    assert_eq!(descriptions.len(), 31);
-    assert_eq!(animation::record(Uuid::nil()).exports, descriptions);
+    let host: HashMap<Uuid, Export> = exports(AnimationModule::new())
+        .into_iter()
+        .map(|f| {
+            let kind = ExportKind::Function(f.signature);
+            let name = f.name.to_string();
+            (f.id, Export { name, kind })
+        })
+        .collect();
+    assert_eq!(animation::record(Uuid::nil()).exports, host);
     assert_eq!(
         animation::ids::MODULE.to_string(),
         "76697a69-6a00-0000-0d00-000000000000"
     );
-    let expected: serde_json::Value = serde_json::from_str(include_str!("kept_ids.json")).unwrap();
-    assert_eq!(expected.as_array().unwrap().len(), 25);
-    for function in expected.as_array().unwrap() {
+    let kept: serde_json::Value = serde_json::from_str(include_str!("kept_ids.json")).unwrap();
+    let kept = kept.as_array().unwrap();
+    assert_eq!(kept.len(), 31);
+    for function in kept {
         let id: Uuid = function["id"].as_str().unwrap().parse().unwrap();
-        let actual = &descriptions[&id];
-        assert_eq!(actual.name, function["name"].as_str().unwrap());
+        let actual = &host[&id];
         let ExportKind::Function(signature) = &actual.kind;
-        let parameters = function["parameters"].as_array().unwrap();
-        assert_eq!(signature.parameters.len(), parameters.len());
-        for (i, parameter) in parameters.iter().enumerate() {
-            let id: Uuid = parameter["id"].as_str().unwrap().parse().unwrap();
-            assert_eq!(signature.parameter_ordering[i], id);
-            assert_eq!(
-                signature.parameters[&id].name,
-                parameter["name"].as_str().unwrap()
-            );
-        }
+        let parameters: Vec<_> = signature
+            .parameter_ordering
+            .iter()
+            .map(|id| {
+                let p = &signature.parameters[id];
+                json!({"id": id, "name": p.name, "type": p.ty, "mutable": p.mutable})
+            })
+            .collect();
+        let actual = json!({
+            "id": id,
+            "name": actual.name,
+            "parameters": parameters,
+            "returns": signature.return_ty,
+        });
+        assert_eq!(&actual, function);
     }
 }
 
@@ -60,7 +76,10 @@ fn host_dispatch_matches_arguments_by_id_and_registrations_own_their_state() {
         let mut engine = EngineBuilder::new().build();
         let module =
             HostModule::from_exports(animation::ids::MODULE, exports(AnimationModule::new()));
-        assert_eq!(module.descriptions().len(), 31);
+        assert_eq!(
+            module.descriptions().len(),
+            animation::record(Uuid::nil()).exports.len()
+        );
         engine.register_module(module.id(), Box::new(module));
         engine
     };
