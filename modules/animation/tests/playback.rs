@@ -765,3 +765,92 @@ fn an_eased_stop_slows_a_player_then_holds_it_and_pause_still_acts_at_once() {
     );
     assert_eq!(a.ease_to_rest(99, ease), u32::MAX);
 }
+
+/// Two looping players, the first of them driven, both playing from 0 with
+/// contact held up to 1 s.
+fn driven_and_autonomous() -> (AnimationModule, u32, u32) {
+    let (mut a, anim, driven, _) = setup(clip());
+    let autonomous = a.create_player(None);
+    a.add_instance(autonomous, anim);
+    a.step(0, Some(0));
+    for p in [driven, autonomous] {
+        a.set_loop(p, "loop".into());
+        a.play(p);
+    }
+    let mut answered = 0;
+    for n in 1..=20 {
+        answered = beat(&mut a, "studio", n, answered, driven);
+        a.step(0, Some(n * 50 * MS));
+    }
+    (a, driven, autonomous)
+}
+
+fn player(a: &mut AnimationModule, p: u32) -> PlayerState {
+    let states = a.player_states();
+    states.into_iter().find(|s| s.player == p).unwrap()
+}
+
+#[test]
+fn loss_stops_only_driven_motion() {
+    let (mut a, driven, autonomous) = driven_and_autonomous();
+    // The last answer acknowledged was dated by the step at 1 s.
+    let lost = SECOND + TIMEOUT;
+    a.step(0, Some(lost - 10 * MS));
+    assert_eq!(player(&mut a, driven).state, "playing");
+    let mut before = player(&mut a, driven).time_ns;
+    let mut travelled = 0;
+    for t in 0..=60 {
+        a.step(0, Some(lost + t * 10 * MS));
+        let now = player(&mut a, driven);
+        travelled += (now.time_ns + now.duration_ns - before) % now.duration_ns;
+        before = now.time_ns;
+    }
+    // It slows evenly over the stop, half the way a steady pass would go.
+    assert!(
+        travelled.abs_diff(STOP / 2 + 5 * MS) <= 6 * MS,
+        "{travelled}"
+    );
+    let held = player(&mut a, driven);
+    assert_eq!(held.state, "paused");
+    assert_eq!(player(&mut a, autonomous).state, "playing");
+    // Contact that returns starts nothing.
+    beat(&mut a, "studio", 21, 20, driven);
+    a.step(0, Some(lost + SECOND));
+    assert!(!a.driver_contact().unwrap().lost);
+    a.step(0, Some(lost + SECOND + 100 * MS));
+    assert_eq!(player(&mut a, driven), held);
+    a.play(driven);
+    a.step(0, Some(lost + SECOND + 200 * MS));
+    assert_eq!(player(&mut a, driven).state, "playing");
+}
+
+#[test]
+fn a_play_that_arrives_after_the_loss_comes_to_rest_too() {
+    let (mut a, driven, _) = driven_and_autonomous();
+    let lost = SECOND + TIMEOUT;
+    a.step(0, Some(lost));
+    a.step(0, Some(lost + SECOND));
+    assert_eq!(player(&mut a, driven).state, "paused");
+    a.play(driven);
+    a.step(0, Some(lost + SECOND + 10 * MS));
+    a.step(0, Some(lost + 2 * SECOND));
+    assert_eq!(player(&mut a, driven).state, "paused");
+    // Once the driver has released, the player is nobody's.
+    assert!(a.release_driver("studio".into()));
+    a.play(driven);
+    a.step(0, Some(lost + 5 * SECOND));
+    assert_eq!(player(&mut a, driven).state, "playing");
+}
+
+#[test]
+fn a_module_not_stepped_through_the_loss_does_not_play_on_through_it() {
+    let (mut a, driven, _) = driven_and_autonomous();
+    let before = player(&mut a, driven).time_ns;
+    a.step(0, Some(4 * SECOND));
+    let now = player(&mut a, driven);
+    assert_eq!(now.state, "paused");
+    assert_eq!(
+        (now.time_ns + now.duration_ns - before) % now.duration_ns,
+        STOP / 2
+    );
+}

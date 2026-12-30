@@ -12,10 +12,17 @@ use std::collections::VecDeque;
 #[arora_module::contract(name = "driver")]
 pub trait DriverContract {
     /// The driver's beat number `beat`, counted from 1: it drives `players`,
-    /// and the last answer it received is `acknowledged` (0: none). Contact is lost once `timeout_ns` of the module's clock pass
-    /// without `acknowledged` advancing, and `stop_ns` is how long an eased
-    /// stop on that loss is to take. The players and the durations of the
-    /// latest beat hold.
+    /// and the last answer it received is `acknowledged` (0: none). Contact
+    /// is lost once `timeout_ns` of the module's clock pass without
+    /// `acknowledged` advancing. The players and the durations of the latest
+    /// beat hold.
+    ///
+    /// On the step that finds the loss, the driver's players that play slow
+    /// to rest over `stop_ns` and hold, as
+    /// [`ease_to_rest`](crate::EaseContract::ease_to_rest) does. Until the
+    /// contact returns, or another driver's replaces it, so does any of them
+    /// started meanwhile. They stay at rest once it returns: only a new
+    /// command starts them. A player no driver states is left alone.
     ///
     /// Answers the greatest beat received from the driver, which the driver
     /// acknowledges in its next beats: a beat whose answer never arrives does
@@ -123,11 +130,14 @@ impl Drivers {
         current
     }
 
-    /// Moves the contact to the module's clock `now`.
-    pub(crate) fn step(&mut self, now: i64) {
-        if let Some(contact) = &mut self.contact {
-            contact.step(now);
-        }
+    /// Moves the contact to the module's clock `now`, and tells whether it is
+    /// lost then: the players to slow to rest, and over how long.
+    pub(crate) fn step(&mut self, now: i64) -> Option<(&[u32], i64)> {
+        let contact = self.contact.as_mut()?;
+        contact.step(now);
+        contact
+            .lost(now)
+            .then_some((contact.players.as_slice(), contact.stop))
     }
 }
 
@@ -195,13 +205,20 @@ impl Contact {
         self.fresh = Some(self.fresh.map_or(now, |fresh| fresh.min(now)));
     }
 
+    /// How long ago, at the module's clock `now`, the driver last
+    /// acknowledged a new answer.
+    fn silent(&self, now: i64) -> i64 {
+        self.fresh
+            .map_or(0, |fresh| now.saturating_sub(fresh).max(0))
+    }
+
+    fn lost(&self, now: i64) -> bool {
+        self.silent(now) >= self.timeout
+    }
+
     /// The contact at the module's clock `now`; `exists` tells which of the
     /// driver's players the module still holds.
     pub(crate) fn state(&self, now: Option<i64>, exists: impl Fn(u32) -> bool) -> DriverContact {
-        let silent = match (now, self.fresh) {
-            (Some(now), Some(fresh)) => now.saturating_sub(fresh).max(0),
-            _ => 0,
-        };
         DriverContact {
             driver: self.driver.clone(),
             beat: self.beat,
@@ -212,10 +229,10 @@ impl Contact {
                 .copied()
                 .filter(|&p| exists(p))
                 .collect(),
-            silent_ns: silent as u64,
+            silent_ns: now.map_or(0, |now| self.silent(now)) as u64,
             timeout_ns: self.timeout as u64,
             stop_ns: self.stop as u64,
-            lost: silent >= self.timeout,
+            lost: now.is_some_and(|now| self.lost(now)),
         }
     }
 }

@@ -179,7 +179,26 @@ fn wasm_and_host_linked_animation_match_through_calls() {
     let contact = DriverContact::try_from(*contact).unwrap();
     assert_eq!((contact.players, contact.lost), (vec![0], true));
 
-    // Eased over 200 ms from 125 ms, it rests 100 ms on.
+    // The loss brought the driver's player to rest over 500 ms from 125 ms.
+    let rests_at = |states: Value, time_ns: u64| {
+        let states = states.into_elements().unwrap();
+        let state = PlayerState::try_from(states[0].clone()).unwrap();
+        assert_eq!((state.time_ns, state.state.as_str()), (time_ns, "paused"));
+    };
+    rests_at(both(ids::player_states::FUNCTION, vec![]), 375_000_000);
+
+    // Released, it plays again, and an eased stop of 200 ms rests it 100 ms on.
+    assert_eq!(
+        both(
+            ids::release_driver::FUNCTION,
+            vec![(ids::release_driver::DRIVER, "studio".into())],
+        ),
+        Value::Boolean(true)
+    );
+    both(
+        ids::play::FUNCTION,
+        vec![(ids::play::PLAYER, player.clone())],
+    );
     assert_eq!(
         both(
             ids::ease_to_rest::FUNCTION,
@@ -194,14 +213,7 @@ fn wasm_and_host_linked_animation_match_through_calls() {
         ids::step::FUNCTION,
         vec![(ids::step::DT_NS, Value::U64(500_000_000))],
     );
-    let states = both(ids::player_states::FUNCTION, vec![])
-        .into_elements()
-        .unwrap();
-    let state = PlayerState::try_from(states[0].clone()).unwrap();
-    assert_eq!(
-        (state.time_ns, state.state.as_str()),
-        (225_000_000, "paused")
-    );
+    rests_at(both(ids::player_states::FUNCTION, vec![]), 475_000_000);
 }
 
 /// A device runner given the module directory the guest ships in

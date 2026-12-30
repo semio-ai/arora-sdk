@@ -16,6 +16,9 @@ All notable changes to `arora-animation-module`. The format follows
   acknowledged, so a link that fails in one direction is a loss.
   `release_driver` ends the contact, and `driver_contact` states it as a
   `DriverContact` 1.0.0. Without a first beat nothing is monitored.
+- A module that loses its driver slows the driver's players to rest over the
+  duration the driver asked for, and holds them, also once contact returns.
+  Players that no driver states play on.
 - `DriverContract`, the contract of these three functions. `exports`
   registers them beside `AnimationContract`'s, which is unchanged, as is
   every function and record of module 3.0.0.

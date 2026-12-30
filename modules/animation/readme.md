@@ -173,8 +173,14 @@ lost first beat or a module started again costs a driver nothing; only a
 driver that released it is refused from then on. A client names each contact
 it opens differently. Each beat restates the players the client drives, the
 timeout, and how long an eased stop is to take. `driver_contact` states where
-the contact stands, `lost` included. A loss is stated there; it changes no
-player.
+the contact stands, `lost` included.
+
+A module that loses its driver stops by itself. On the step that finds the
+loss, the players the driver stated slow to rest over its `stop_ns`, along
+their animations, and hold. One started while the contact is lost, by a command
+that was on its way, is brought to rest too. Contact that returns starts
+nothing: the players hold until a command plays them. Players no driver states,
+and those of a driver that released the contact, play on.
 
 ## Records
 

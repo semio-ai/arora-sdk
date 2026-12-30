@@ -1,6 +1,7 @@
 use crate::{convert::value, driver::Drivers, *};
 use arora_animation::{
-    clip1::ClipV1, engine::Output, AnimId, Engine, InstId, LoopMode, PlayerId, Timing,
+    clip1::ClipV1, engine::Output, player::State, AnimId, Engine, InstId, LoopMode, PlayerId,
+    Timing,
 };
 use arora_types::value::Value;
 use std::collections::HashMap;
@@ -38,7 +39,15 @@ impl AnimationModule {
         let dt = ns(dt_ns);
         let now = time_ns.map_or_else(|| self.clock.unwrap_or(0).saturating_add(dt), ns);
         self.clock = Some(now);
-        self.drivers.step(now);
+        if let Some((players, stop)) = self.drivers.step(now) {
+            // Told before the engine moves, so a module that was not stepped
+            // for a while does not play on through the time it missed.
+            for player in self.engine.players() {
+                if player.state == State::Playing && players.contains(&player.id.0) {
+                    self.engine.ease_to_rest(player.id, stop);
+                }
+            }
+        }
         self.engine.step(now, dt)
     }
 
