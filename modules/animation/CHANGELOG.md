@@ -23,7 +23,12 @@ All notable changes to `arora-animation-module`. The format follows
   delivers late moves nothing.
   Players that no driver states play on. `stops_on_loss` states that it does,
   for a client to read before it relies on it.
-- `DriverContract`, the contract of these four functions. `exports`
+- `recover_driver` hands a contact to another name of the same client, which
+  started again, as a page that reloads does: nothing that plays or rests
+  changes, and a lost contact stays lost until the new name acknowledges an
+  answer. The module takes the current driver's name only, once its beats
+  stopped for 300 ms and for 30 s after the last answer it acknowledged.
+- `DriverContract`, the contract of these five functions. `exports`
   registers them beside `AnimationContract`'s, which is unchanged, as is
   every function and record of module 3.0.0.
 - `@arora/animation` 3.1.0: `ease_to_rest` slows a player evenly to rest over

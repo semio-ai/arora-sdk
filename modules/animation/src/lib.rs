@@ -481,4 +481,11 @@ pub mod animation {
     pub fn stops_on_loss() -> bool {
         guest(DriverContract::stops_on_loss)
     }
+    #[export(id = "76697a69-6a00-0000-0f00-000000000025")]
+    pub fn recover_driver(
+        #[param(id = "76697a69-6a00-0000-0f25-000000000001")] driver: String,
+        #[param(id = "76697a69-6a00-0000-0f25-000000000002")] successor: String,
+    ) -> bool {
+        guest(|a| DriverContract::recover_driver(a, driver, successor))
+    }
 }

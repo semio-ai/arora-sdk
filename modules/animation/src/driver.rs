@@ -59,9 +59,9 @@ pub trait DriverContract {
     /// later beat opens it too while there is none, so a driver whose first
     /// beat was lost, or whose module started again, needs no new name.
     /// Answers 0, changing nothing, to a later beat while another driver is
-    /// the current one, to a beat 1 of the current driver, to a driver that
-    /// was replaced or that released, also once nobody holds the contact, to
-    /// an empty name, and to a beat or a timeout of 0. The last 64 names
+    /// the current one, to a second beat 1 of the current driver, to a driver
+    /// that was replaced or that released, also once nobody holds the contact,
+    /// to an empty name, and to a beat or a timeout of 0. The last 64 names
     /// replaced or released are remembered.
     #[export(id = "76697a69-6a00-0000-0f00-000000000020")]
     fn heartbeat(
@@ -89,11 +89,47 @@ pub trait DriverContract {
     /// function is to be taken for one that plays on.
     #[export(id = "76697a69-6a00-0000-0f00-000000000024")]
     fn stops_on_loss(&mut self) -> bool;
+    /// Hands the contact of `driver` to `successor`, the name under which the
+    /// same client goes on after it started again, as a page that reloads
+    /// does. `false`, changing nothing, when the module does not take it.
+    ///
+    /// Nothing that plays or rests changes. The successor takes over the
+    /// players, the timeout and the stop of the last beat, and the silence so
+    /// far: contact is lost when it would have been without the call, unless
+    /// the successor acknowledges an answer before. A contact already lost
+    /// stays lost, its players held, until then. The successor numbers its
+    /// beats from 1, and its first one restates the players, so it reads them
+    /// from [`driver_contact`](DriverContract::driver_contact) first.
+    ///
+    /// The module takes it from the current driver alone: one that was
+    /// replaced or that released is no longer remembered. It refuses while
+    /// `driver` still sends beats, until none arrived for 300 ms, so that a
+    /// copy of the name takes nothing from a client that is there; the client
+    /// asks again as long as `driver_contact` names `driver`. It refuses once
+    /// `driver` acknowledged no new answer for 30 s. Both are durations
+    /// of the module's clock, which stands still while it is not stepped. It
+    /// refuses a `successor` that is empty, `driver` itself, or a name replaced
+    /// or released before. Once handed over, `driver` is a replaced name.
+    #[export(id = "76697a69-6a00-0000-0f00-000000000025")]
+    fn recover_driver(
+        &mut self,
+        #[param(id = "76697a69-6a00-0000-0f25-000000000001")] driver: String,
+        #[param(id = "76697a69-6a00-0000-0f25-000000000002")] successor: String,
+    ) -> bool;
 }
 
 /// How many former drivers are remembered: a beat that arrives
 /// later than this many contacts is no longer told from a new driver's.
 const REMEMBERED: usize = 64;
+
+/// How long a driver's beats must have stopped, in nanoseconds, before another
+/// client that knows its name takes the contact over: past the jitter of beats
+/// sent every few tens of milliseconds.
+const ACTIVE: i64 = 300_000_000;
+
+/// How long after the last answer a driver acknowledged, in nanoseconds, its
+/// name still recovers the contact.
+const RECOVERABLE: i64 = 30_000_000_000;
 
 /// The current driver, and those before it, whose late beats are told from a
 /// new driver's by their names.
@@ -128,7 +164,7 @@ impl Drivers {
             // A beat 1 of the current driver is a late one, or a client's that
             // started again under a name it is to change.
             Some(current) if current.driver == driver => {
-                if beat == 1 {
+                if beat == 1 && current.beat > 0 {
                     return 0;
                 }
             }
@@ -152,6 +188,24 @@ impl Drivers {
             self.leave(driver);
         }
         current
+    }
+
+    /// Hands the contact over at the module's clock `now`
+    /// ([`DriverContract::recover_driver`]).
+    pub(crate) fn recover(&mut self, driver: String, successor: String, now: Option<i64>) -> bool {
+        let Some(now) = now else { return false };
+        if successor.is_empty() || successor == driver || self.former.contains(&successor) {
+            return false;
+        }
+        let Some(contact) = self
+            .contact
+            .take_if(|c| c.driver == driver && c.recoverable(now))
+        else {
+            return false;
+        };
+        self.leave(driver);
+        self.contact = Some(contact.handed_to(successor));
+        true
     }
 
     /// Ends the contact of `driver`, whose beats are refused from then on.
@@ -199,6 +253,9 @@ pub(crate) struct Contact {
     /// to come before it, the module's standing still between steps. None
     /// until that step.
     fresh: Option<i64>,
+    /// When the last beat arrived, whatever it acknowledged, dated as `fresh`
+    /// is.
+    heard: Option<i64>,
     /// Whether a step came since the contact opened, so that the next one tells
     /// how long the module was not stepped during it.
     stepped: bool,
@@ -229,8 +286,32 @@ impl Contact {
             timeout,
             stop,
             fresh: None,
+            heard: None,
             stepped: false,
             lost: None,
+        }
+    }
+
+    /// Whether the driver fell silent, at the module's clock `now`, and not for
+    /// too long: a client that knows its name is then taken for the same one,
+    /// started again.
+    fn recoverable(&self, now: i64) -> bool {
+        self.heard
+            .is_some_and(|heard| now.saturating_sub(heard) >= ACTIVE)
+            && self.silent(now) < RECOVERABLE
+    }
+
+    /// The same contact under the name `driver`, whose beats start again at 1.
+    fn handed_to(self, driver: String) -> Contact {
+        Contact {
+            driver,
+            opened: 1,
+            beat: 0,
+            acknowledged: 0,
+            heard: None,
+            // Every answer to the new name is given after the loss.
+            lost: self.lost.map(|loss| Loss { beat: 0, ..loss }),
+            ..self
         }
     }
 
@@ -242,6 +323,7 @@ impl Contact {
         timeout: i64,
         stop: i64,
     ) -> u64 {
+        self.heard = None;
         // Beats may arrive out of order: an older one states older players, and
         // acknowledges nothing the newest does not.
         if beat > self.beat {
@@ -282,6 +364,7 @@ impl Contact {
         // A clock set back starts the silence again, rather than hide it
         // until the clock is past where it was.
         self.fresh = Some(self.fresh.map_or(now, |fresh| fresh.min(now)));
+        self.heard = Some(self.heard.map_or(now, |heard| heard.min(now)));
         // The beats received while the module was not stepped may all have been
         // kept by a silent link: they do not tell when they were sent.
         let unstepped = self.stepped && now.saturating_sub(last) >= self.timeout;

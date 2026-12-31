@@ -63,6 +63,7 @@ forward!(DriverContract {
     release_driver(driver: String) -> bool;
     driver_contact() -> Option<DriverContact>;
     stops_on_loss() -> bool;
+    recover_driver(driver: String, successor: String) -> bool;
 });
 
 forward!(EaseContract {
