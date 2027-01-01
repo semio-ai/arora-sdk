@@ -289,16 +289,44 @@ fn publish_clock(store: &dyn DataStore, clock: &ClockValues) -> Result<(), Runti
 /// a later reading of the same key wins. Returns the keys read, so phase 5 can
 /// keep the hardware's own reports from being written back to it
 /// ([`split_outbound`]); the values are moved into the store, not copied.
+///
+/// Each `owed` key a written reading names takes how that reading ends it, and
+/// only once it is written: a reading a failing step never reached leaves the
+/// key as the store holds it.
 fn apply_sensors(
     store: &dyn DataStore,
     sensors: Vec<StateChange>,
+    owed: &mut hashbrown::HashMap<Key, bool>,
 ) -> Result<ReadKeys, RuntimeError> {
     let mut read = ReadKeys::new();
-    for change in sensors {
+    for mut change in sensors {
         read.extend(change.set.keys().chain(&change.unset).cloned());
+        // An unset wins over a set of the same key, and the store then
+        // notifies exactly that: a set to nothing beside it would be
+        // notified instead when the key held a value.
+        if !change.unset.is_empty() {
+            let unset = &change.unset;
+            change.set.retain(|key, _| !unset.contains(key));
+        }
+        let keys: Vec<(Key, bool)> = if owed.is_empty() {
+            Vec::new()
+        } else {
+            change
+                .set
+                .keys()
+                .map(|key| (key.clone(), false))
+                .chain(change.unset.iter().map(|key| (key.clone(), true)))
+                .collect()
+        };
         store
             .write(change)
             .map_err(|e| RuntimeError::Store(e.to_string()))?;
+        // Each owed key the written change names now ends as it says.
+        for (key, unset) in keys {
+            if let Some(ends) = owed.get_mut(&key) {
+                *ends = unset;
+            }
+        }
     }
     Ok(read)
 }
@@ -393,22 +421,6 @@ fn take_superseded(
 /// its unsets, so an unset wins over a set of the same key.
 fn ended_on_unset(change: &StateChange, key: &Key) -> bool {
     change.unset.contains(key)
-}
-
-/// Restate, for each owed key a later reading names, how the last of those
-/// readings ends it: a step that failed after a burst keeps the burst's
-/// debt, and the readings of the step that recovers it end the key anew.
-fn refresh_owed(owed: &mut hashbrown::HashMap<Key, bool>, sensors: &[StateChange]) {
-    if owed.is_empty() {
-        return;
-    }
-    for change in sensors {
-        for key in change.set.keys().chain(&change.unset) {
-            if let Some(unset) = owed.get_mut(key) {
-                *unset = ended_on_unset(change, key);
-            }
-        }
-    }
 }
 
 /// Owe the bridges the final state of each burst key that neither of the
@@ -1157,12 +1169,11 @@ impl Arora {
             || self.pending.events.iter().any(|(endpoint, event)| {
                 matches!(event, Inbound::DataRequested(true)) && endpoint.is_some_and(applies)
             });
-        refresh_owed(&mut self.owed, &sensors);
         if asked {
             let taken = take_superseded(&*self.store, &mut sensors, &mut self.superseded);
             self.owed.extend(taken);
         }
-        let read = match apply_sensors(&*self.store, sensors) {
+        let read = match apply_sensors(&*self.store, sensors, &mut self.owed) {
             Ok(read) => read,
             Err(e) => {
                 self.unsent = before;
@@ -3107,6 +3118,42 @@ exports:
         let last = changes.last().expect("a change");
         assert!(last.unset.contains(&key), "the unset the step read");
         assert!(!last.set.contains_key(&key));
+    }
+
+    /// A change that both sets a key to nothing and unsets it, on a key that
+    /// held a value, is the unset for the remote too: the store is given the
+    /// unset alone, and notifies it.
+    #[test]
+    fn a_set_and_an_unset_of_a_held_key_is_sent_as_the_unset() {
+        let (mut arora, mut sent) = audio_device();
+        let key = Key::from("audio/frame");
+        arora.pending.sensors.push(audio(Some(7)));
+        arora.step(FRAME).expect("step");
+        while sent.try_recv().is_ok() {}
+        arora.pending.sensors.extend([
+            audio(Some(1)),
+            StateChange {
+                set: [(key.clone(), None)].into(),
+                unset: [key.clone()].into(),
+            },
+        ]);
+        arora.step(FRAME).expect("step");
+        let changes: Vec<StateChange> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        let last = changes.last().expect("a change");
+        assert!(last.unset.contains(&key));
+        assert!(!last.set.contains_key(&key));
+    }
+
+    /// An owed key takes, from each reading written, how that reading ends it.
+    #[test]
+    fn an_owed_key_is_restated_by_the_readings_written() {
+        let store = SimpleDataStore::new();
+        let key = Key::from("audio/frame");
+        let mut owed = hashbrown::HashMap::from([(key.clone(), false)]);
+        apply_sensors(&store, vec![audio(None)], &mut owed).expect("applied");
+        assert!(owed[&key], "ended unset");
+        apply_sensors(&store, vec![audio(Some(1))], &mut owed).expect("applied");
+        assert!(!owed[&key], "ended on a value");
     }
 
     /// A bridge that does not apply delivery classes asking for data has no
