@@ -474,7 +474,13 @@ fn decoded(value: &Value) -> usize {
             Value::KeyValue(kv) => kv
                 .fields
                 .values()
-                .map(|f| STRING + f.name.len() + 16 + f.value.as_deref().map_or(0, decoded))
+                // The entry's key and the field's own name, and the field.
+                .map(|f| {
+                    STRING
+                        + 2 * f.name.len()
+                        + std::mem::size_of::<arora_types::keyvalue::KeyValueField>()
+                        + f.value.as_deref().map_or(0, decoded)
+                })
                 .sum(),
             _ => 0,
         }
