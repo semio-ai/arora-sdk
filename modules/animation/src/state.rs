@@ -40,7 +40,8 @@ impl AnimationModule {
         let dt = ns(dt_ns);
         let now = time_ns.map_or_else(|| self.clock.unwrap_or(0).saturating_add(dt), ns);
         let last = self.clock.replace(now).unwrap_or(now);
-        if let Some((players, stop)) = self.drivers.step(last, now) {
+        let loss = self.drivers.step(last, now);
+        if let Some((players, stop)) = loss {
             // Told before the engine moves, so a module that was not stepped
             // for a while does not play on through the time it missed.
             for player in self.engine.players() {
@@ -49,13 +50,13 @@ impl AnimationModule {
                 }
             }
         }
-        // The device adds exactly dt to its clock every tick. A gap here
-        // means the stepping graph itself missed ticks, and a tick longer
-        // than the follower integrates was late: the servo stood still.
+        // A gap means the graph missed ticks. A late device tick can also
+        // outlast the follower's integration window without a clock gap.
+        let stop_ns = loss.map(|(_, stop)| stop);
         self.motion.begin_tick(
             self.drivers.contact(),
-            last,
-            now - last != dt || dt > crate::follow::MAX_DT_NS,
+            stop_ns,
+            now - last != dt || dt_ns > follow::MAX_STEP_NS,
         );
         self.engine.step(now, dt)
     }

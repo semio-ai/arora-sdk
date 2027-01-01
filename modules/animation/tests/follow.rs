@@ -172,14 +172,17 @@ fn a_stalled_arm_requires_a_fresh_destination_even_with_live_heartbeats() {
 
 #[test]
 fn a_graph_restart_or_clock_stall_never_extrapolates_old_velocity() {
-    for elapsed in [3 * DT, 1_200_000_000] {
+    for (elapsed, dt) in [
+        (3 * DT, DT),
+        (5 * DT, 5 * DT),
+        (1_200_000_000, 1_200_000_000),
+    ] {
         let mut m = begin();
         assert_eq!(send(&mut m, 1, 1, Some(1.)), 1);
         let mut at = 0.;
         for _ in 0..20 {
             at = step(&mut m, at).unwrap();
         }
-        let dt = if elapsed < 1_000_000_000 { DT } else { elapsed };
         m.step_values(dt, Some(21 * DT + elapsed));
         assert_eq!(
             m.follow_joint("pan".into(), at, dt).values,
@@ -358,48 +361,50 @@ fn braking_after_a_loss_finishes_within_the_contact_stop() {
 }
 
 #[test]
-fn a_goal_closer_than_one_tick_of_acceleration_is_approached_within_the_profile() {
+fn a_short_low_acceleration_move_respects_both_edges_of_its_last_tick() {
     let mut m = begin();
+    let goal = 0.000009;
     assert_eq!(
         m.follow_pose(
             "page".into(),
             1,
             1,
             vec!["pan".into()],
-            vec![0.000009, 1., 0.01]
+            vec![goal, 1., 0.01]
         ),
         1
     );
     let mut at = 0.;
-    let mut speed: f64 = 0.;
-    for tick in 1..400 {
-        if tick % 25 == 0 {
-            beat(&mut m, 1 + tick / 25);
-        }
-        if let Some(next) = step(&mut m, at) {
-            let v = (next - at) / 0.01;
-            assert!((v - speed).abs() <= 0.01 * 0.01 + 1e-9, "{speed} -> {v}");
-            at = next;
-            speed = v;
-        }
+    let mut speed = 0.;
+    for _ in 0..90 {
+        let next = step(&mut m, at).unwrap_or(at);
+        let v = (next - at) / 0.01;
+        assert!((v - speed).abs() <= 0.000100001, "speed {speed} -> {v}");
+        at = next;
+        speed = v;
     }
-    assert_eq!(at, 0.000009);
+    assert_eq!(at, goal);
+    assert_eq!(speed, 0.);
 }
 
 #[test]
-fn a_joint_parked_beyond_the_tolerance_of_its_goal_settles_instead_of_stalling() {
+fn a_parked_command_with_unresolved_feedback_is_unconfirmed() {
     let mut m = begin();
-    assert_eq!(send(&mut m, 1, 1, Some(0.3)), 1);
-    let mut at = 0.;
-    for tick in 1..400 {
-        if tick % 25 == 0 {
-            beat(&mut m, 1 + tick / 25);
+    let goal = 0.3;
+    assert_eq!(send(&mut m, 1, 1, Some(goal)), 1);
+    let mut measured = 0.;
+    let mut commanded = 0.;
+    for tick in 1..=150 {
+        if tick % 20 == 0 {
+            beat(&mut m, 1 + tick / 20);
         }
-        // A deadband keeps the reading 1 mm short of the goal.
-        let measured = if at == 0.3 { 0.299 } else { at };
-        at = step(&mut m, measured).unwrap_or(at);
+        if let Some(next) = step(&mut m, measured) {
+            commanded = next;
+            measured = next.min(goal - 0.001);
+        }
     }
-    assert_eq!(send(&mut m, 1, 1, Some(0.3)), 2);
+    assert_eq!(commanded, measured);
+    assert_eq!(send(&mut m, 8, 1, Some(goal)), 0);
 }
 
 #[test]
@@ -461,4 +466,88 @@ fn a_lagging_servo_slows_the_command_instead_of_stopping_it() {
         assert!(flat < 4, "stopped at tick {tick}");
         command = next;
     }
+}
+
+#[test]
+fn lagged_sampled_feedback_cannot_reverse_a_stop_or_a_loss() {
+    // The graph steps at 100 Hz and the sensor updates at 25 Hz.
+    for (stop_ns, explicit) in [(300_000_000, false), (0, false), (300_000_000, true)] {
+        let mut m = AnimationModule::new();
+        m.heartbeat("page".into(), 1, 0, vec![], 1_000_000_000, stop_ns);
+        step(&mut m, 0.);
+        assert_eq!(send(&mut m, 1, 1, Some(5.)), 1);
+        let mut history = vec![0.; 4];
+        let mut measured = 0.;
+        let braking = if explicit { 60 } else { 100 };
+        for tick in 1..braking + 41 {
+            if tick % 4 == 1 {
+                measured = history[history.len() - 4];
+            }
+            if tick == braking && explicit {
+                assert_eq!(send(&mut m, 1, 2, None), 1);
+            }
+            let at = *history.last().unwrap();
+            let next = step(&mut m, measured).unwrap_or(at);
+            assert!(next >= at, "reverse at {tick}: {at} -> {next}");
+            if !explicit && tick >= braking + stop_ns / DT {
+                assert_eq!(next, at, "moved after loss deadline");
+            }
+            history.push(next);
+        }
+        assert!(*history.last().unwrap() > 0.1);
+        assert_eq!(step(&mut m, *history.last().unwrap()), None);
+    }
+}
+
+#[test]
+fn a_servo_ten_ticks_behind_gets_smooth_bounded_commands() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(3.)), 1);
+    let mut history = vec![0.; 11];
+    let mut speed = 0.;
+    for tick in 1..=150 {
+        if tick % 25 == 0 {
+            beat(&mut m, 1 + tick / 25);
+        }
+        let measured = history[history.len() - 11];
+        let next = step(&mut m, measured).unwrap();
+        let v = (next - history.last().unwrap()) / 0.01;
+        assert!(next - measured <= 1.5 * 0.06);
+        assert!(
+            (v - speed).abs() <= 0.04001,
+            "tick {tick}: {v} from {speed}"
+        );
+        speed = v;
+        history.push(next);
+    }
+    assert!(*history.last().unwrap() > 0.3);
+}
+
+#[test]
+fn backward_feedback_beyond_the_allowed_lead_cancels_the_pose() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(1.)), 1);
+    let at = step(&mut m, 0.).unwrap();
+    let moved = at - 0.2;
+    assert_eq!(step(&mut m, moved), Some(moved));
+    assert_eq!(step(&mut m, moved), None);
+    assert_eq!(send(&mut m, 1, 1, Some(1.)), 0);
+    assert_eq!(send(&mut m, 1, 2, Some(1.)), 0);
+}
+
+#[test]
+fn stop_before_the_stall_window_does_not_leave_a_target_on_a_blocked_arm() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(1.)), 1);
+    for _ in 0..8 {
+        assert!(step(&mut m, 0.).unwrap() > 0.);
+    }
+    assert_eq!(send(&mut m, 1, 2, None), 1);
+    let mut last = None;
+    for _ in 0..30 {
+        last = step(&mut m, 0.).or(last);
+    }
+    assert_eq!(last, Some(0.));
+    assert_eq!(step(&mut m, 0.), None);
+    assert_eq!(send(&mut m, 1, 2, None), 0);
 }
