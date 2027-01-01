@@ -58,7 +58,11 @@ All notable changes to `arora`. The format follows
   as readings, a burst ending on the value the key held still ends there,
   and a burst in the step a remote asks for data reaches it. The store
   still holds the newest; keys of the other classes are coalesced per step
-  as before.
+  as before. Only a bridge that applies delivery classes
+  (`Bridge::applies_deliveries`) is sent the burst; the others get one change
+  per step. A step that fails keeps the burst's final state owed, and it is
+  read from the store when the step succeeds, so a value is copied only when
+  owed.
 
 ## [18.0.1] - 2026-11-18
 

@@ -17,7 +17,9 @@ use std::collections::{HashMap, HashSet};
 
 use arora_bridge::BridgeOp;
 use arora_buffers::froto_value::{deserialize, serialize_to_writer};
-use arora_buffers::{well_formed_within, BufferWriter, TYPE_STRING, TYPE_VALUE};
+use arora_buffers::{
+    value_end, well_formed_within, BufferWriter, BUFFER_SIZE_SIZE, TYPE_STRING, TYPE_VALUE,
+};
 use arora_types::call::{Call, CallResult};
 use arora_types::data::{Key, StateChange};
 use arora_types::value::{StructureField, Value};
@@ -112,7 +114,10 @@ pub enum Message {
 }
 
 /// Encode a request. Fails on [`BridgeOp::ListMethods`], which
-/// [`BridgeOp::DescribeMethods`] supersedes.
+/// [`BridgeOp::DescribeMethods`] supersedes, and on a request the device
+/// would not accept (longer than [`MAX_MESSAGE_LEN`], or decoding to more
+/// than [`MAX_DECODED_LEN`]): it would close the connection on it, with every
+/// other request in flight.
 pub fn encode_request(request: &Request) -> Result<Box<[u8]>, String> {
     let mut w = BufferWriter::new();
     match request {
@@ -174,7 +179,24 @@ pub fn encode_request(request: &Request) -> Result<Box<[u8]>, String> {
             }
         },
     }
-    Ok(w.finalize())
+    let bytes = w.finalize();
+    accepted(&bytes)?;
+    Ok(bytes)
+}
+
+/// Whether a peer accepts `bytes`, a whole message: it is no longer than
+/// [`MAX_MESSAGE_LEN`] and would decode to no more than [`MAX_DECODED_LEN`].
+/// A peer closes the connection on a message that fails either, so none is
+/// written.
+fn accepted(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_MESSAGE_LEN {
+        return Err(format!(
+            "the message takes {} bytes, more than the {MAX_MESSAGE_LEN} a message may",
+            bytes.len()
+        ));
+    }
+    well_formed_within(bytes, MAX_DECODED_LEN)
+        .map_err(|_| format!("the message would take more than {MAX_DECODED_LEN} bytes decoded"))
 }
 
 /// Encode a message.
@@ -215,8 +237,19 @@ pub(crate) fn encode_dropped(
     w.finalize()
 }
 
-/// Encode the answer to request `id`.
+/// Encode the answer to request `id`. A result a client would not accept
+/// (see [`accepted`]) is answered by an error saying why, since the client
+/// closes the connection on such a message, with every other request in
+/// flight.
 pub(crate) fn encode_answer(id: u32, result: &Result<CallResult, String>) -> Box<[u8]> {
+    let bytes = encode_result(id, result);
+    match accepted(&bytes) {
+        Ok(()) => bytes,
+        Err(reason) => encode_result(id, &Err(reason)),
+    }
+}
+
+fn encode_result(id: u32, result: &Result<CallResult, String>) -> Box<[u8]> {
     let mut w = BufferWriter::new();
     match result {
         Ok(result) => {
@@ -502,7 +535,13 @@ fn decoded(value: &Value) -> usize {
             Value::KeyValue(kv) => kv
                 .fields
                 .values()
-                .map(|f| STRING + f.name.len() + 16 + f.value.as_deref().map_or(0, decoded))
+                // The entry's key and the field's own name, and the field.
+                .map(|f| {
+                    STRING
+                        + 2 * f.name.len()
+                        + std::mem::size_of::<arora_types::keyvalue::KeyValueField>()
+                        + f.value.as_deref().map_or(0, decoded)
+                })
                 .sum(),
             _ => 0,
         }
@@ -511,9 +550,21 @@ fn decoded(value: &Value) -> usize {
 type Items = std::vec::IntoIter<Value>;
 
 /// Check `bytes` and open the array it holds: its kind and the elements after
-/// it.
+/// it. `bytes` is exactly one buffer: the value ends where the size prefix
+/// ends and the prefix counts every byte, so nothing trails it unchecked.
 fn open(bytes: &[u8]) -> Result<(u8, Items), String> {
     well_formed_within(bytes, MAX_DECODED_LEN).map_err(|e| format!("not an Arora Buffer: {e}"))?;
+    let end =
+        value_end(bytes, BUFFER_SIZE_SIZE).map_err(|e| format!("not an Arora Buffer: {e}"))?;
+    if end != bytes.len()
+        || u32::from_le_bytes(bytes[..BUFFER_SIZE_SIZE].try_into().expect("4 bytes")) as usize
+            != end
+    {
+        return Err(format!(
+            "not an Arora Buffer: its value ends at byte {end} of {}, not at its size prefix",
+            bytes.len()
+        ));
+    }
     let Value::ArrayValue(items) = deserialize(bytes) else {
         return Err("a message is an array of values".into());
     };
@@ -846,6 +897,38 @@ mod tests {
         assert!(decode_request(&bytes).unwrap_err().contains("too many"));
     }
 
+    /// Bytes after the value, counted by an enlarged size prefix or not, are
+    /// refused, so a valid request followed by junk is never executed.
+    #[test]
+    fn bytes_after_the_value_are_refused() {
+        let request = Request::Op {
+            id: 7,
+            op: BridgeOp::Get(vec![Key::from("a/b")]),
+        };
+        let bytes = encode_request(&request).unwrap();
+        assert!(decode_request(&bytes).is_ok());
+
+        // Junk after the buffer, its prefix unchanged.
+        let mut trailing = bytes.to_vec();
+        trailing.push(0xff);
+        assert!(decode_request(&trailing).is_err());
+
+        // Junk the enlarged prefix counts.
+        let mut counted = trailing.clone();
+        let len = counted.len() as u32;
+        counted[..BUFFER_SIZE_SIZE].copy_from_slice(&len.to_le_bytes());
+        let error = decode_request(&counted).unwrap_err();
+        assert!(error.contains("size prefix"), "{error}");
+
+        // The same for a message.
+        let bytes = encode_message(&Message::Changed(change()));
+        let mut counted = bytes.to_vec();
+        counted.push(0xff);
+        let len = counted.len() as u32;
+        counted[..BUFFER_SIZE_SIZE].copy_from_slice(&len.to_le_bytes());
+        assert!(decode_message(&counted).is_err());
+    }
+
     /// A message small on the wire that would expand past
     /// [`MAX_DECODED_LEN`] once decoded is refused before it is decoded.
     #[test]
@@ -910,6 +993,61 @@ mod tests {
                 &error[..200.min(error.len())]
             );
         }
+    }
+
+    /// A result too large for one message is answered by an error, and a
+    /// request too large is not encoded, so neither closes a connection.
+    #[test]
+    fn a_message_over_the_limit_is_never_encoded() {
+        let large = Value::ArrayU8(vec![0; MAX_MESSAGE_LEN]);
+        let answer = encode_answer(
+            7,
+            &Ok(CallResult {
+                ret: large.clone(),
+                mutated: vec![],
+            }),
+        );
+        assert!(answer.len() < 200, "{} bytes", answer.len());
+        match decode_message(&answer).unwrap() {
+            Message::Answer { id: 7, result } => {
+                assert!(result.unwrap_err().contains("bytes"));
+            }
+            other => panic!("not the error answer: {other:?}"),
+        }
+        let mut change = StateChange::new();
+        change.set.insert(Key::from("big"), Some(large));
+        let error = encode_request(&Request::Op {
+            id: 1,
+            op: BridgeOp::Update(change),
+        })
+        .unwrap_err();
+        assert!(error.contains("a message may"), "{error}");
+
+        // Small on the wire, too large decoded: a byte an element on the
+        // wire, a whole `Value` each decoded.
+        let units = Value::ArrayValue(vec![Value::Unit; MAX_DECODED_LEN / 16]);
+        let answer = encode_answer(
+            8,
+            &Ok(CallResult {
+                ret: units.clone(),
+                mutated: vec![],
+            }),
+        );
+        assert!(answer.len() < 200, "{} bytes", answer.len());
+        match decode_message(&answer).unwrap() {
+            Message::Answer { id: 8, result } => {
+                assert!(result.unwrap_err().contains("decoded"));
+            }
+            other => panic!("not the error answer: {other:?}"),
+        }
+        let mut change = StateChange::new();
+        change.set.insert(Key::from("units"), Some(units));
+        let error = encode_request(&Request::Op {
+            id: 2,
+            op: BridgeOp::Update(change),
+        })
+        .unwrap_err();
+        assert!(error.contains("decoded"), "{error}");
     }
 
     /// Every truncation and every single-byte corruption of valid messages is

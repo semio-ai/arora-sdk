@@ -642,7 +642,7 @@ impl Pushes {
         // The droppable keys' waiting values, as the queue now holds them.
         self.waiting.clear();
         for (number, change, _, _) in &self.queue {
-            for key in change.set.keys().chain(&change.unset) {
+            for key in keys_of(change) {
                 if matches!(self.classes.get(key), Some(Delivery::Droppable { .. })) {
                     self.waiting
                         .entry(key.clone())
@@ -689,10 +689,7 @@ impl Pushes {
             let wire = size(&change, queued);
             // Each droppable key's values beyond its bound: the oldest
             // waiting is dropped, and counted.
-            let droppable: Vec<(Key, u32)> = change
-                .set
-                .keys()
-                .chain(&change.unset)
+            let droppable: Vec<(Key, u32)> = keys_of(&change)
                 .filter(|key| queued(key))
                 .filter_map(|key| match self.classes.get(key) {
                     Some(Delivery::Droppable { max_queued }) => Some((key.clone(), *max_queued)),
@@ -701,47 +698,58 @@ impl Pushes {
                 .collect();
             self.queue.push_back((number, change, wire, held));
             self.queued += held;
+            // The keys dropped from each queued change, so that a change
+            // losing several is filtered once.
+            let mut evicted: BTreeMap<u64, Vec<Key>> = BTreeMap::new();
             for (key, max_queued) in droppable {
                 let waiting = self.waiting.entry(key.clone()).or_default();
                 waiting.push_back(number);
-                let mut over = Vec::new();
                 // The value just queued always waits: a bound of 0 keeps it,
                 // as 1 does, or no client would ever be sent the key.
                 while waiting.len() > (max_queued as usize).max(1) {
-                    over.extend(waiting.pop_front());
+                    if let Some(oldest) = waiting.pop_front() {
+                        evicted.entry(oldest).or_default().push(key.clone());
+                    }
                 }
-                for oldest in over {
-                    self.drop_value(oldest, &key);
-                }
+            }
+            for (oldest, keys) in evicted {
+                self.drop_values(oldest, &keys);
             }
         }
         // One change larger than the cap alone still goes through.
         self.queue.len() > 1 && self.queued > UnixBridge::BACKLOG_BYTES
     }
 
-    /// Drop `key`'s value from the queued change numbered `number`, and
-    /// count it.
-    fn drop_value(&mut self, number: u64, key: &Key) {
+    /// Drop the values of `keys` from the queued change numbered `number`, and
+    /// count each.
+    fn drop_values(&mut self, number: u64, keys: &[Key]) {
         // The queue is in the order of the changes' numbers: found by
         // bisection, whatever the backlog beside the key.
         let Ok(at) = self.queue.binary_search_by_key(&number, |(n, _, _, _)| *n) else {
             return;
         };
         let change = &self.queue[at].1;
-        if !(change.set.contains_key(key) || change.unset.contains(key)) {
+        let dropped: HashSet<&Key> = keys
+            .iter()
+            .filter(|key| change.set.contains_key(*key) || change.unset.contains(*key))
+            .collect();
+        if dropped.is_empty() {
             return;
         }
+        let dropped: HashSet<Key> = dropped.into_iter().cloned().collect();
         let (number, change, _, held) = self.queue.remove(at).expect("found");
         self.queued -= held;
         let classes = &self.classes;
         let queued = |k: &Key| Self::queued_under(&self.prefixes, &self.latest, classes, k);
-        if let Some(rest) = only(change, |k| k != key && queued(k)) {
+        if let Some(rest) = only(change, |k| !dropped.contains(k) && queued(k)) {
             let held = wire::decoded_size(&rest, queued);
             let wire = size(&rest, queued);
             self.queued += held;
             self.queue.insert(at, (number, rest, wire, held));
         }
-        *self.dropped.entry(key.path.clone()).or_default() += 1;
+        for key in dropped {
+            *self.dropped.entry(key.path).or_default() += 1;
+        }
         self.report = true;
     }
 
@@ -899,6 +907,17 @@ impl Pushes {
     }
 }
 
+/// The keys `change` names, each once: a key both set and unset in it is one
+/// value waiting, not two.
+fn keys_of(change: &StateChange) -> impl Iterator<Item = &Key> {
+    change.set.keys().chain(
+        change
+            .unset
+            .iter()
+            .filter(|key| !change.set.contains_key(*key)),
+    )
+}
+
 /// `change` with only the keys `keep` holds, or none when it holds none:
 /// `change` itself when it holds no other, so a change is copied only when
 /// it has keys to leave out.
@@ -1041,6 +1060,10 @@ impl Bridge for UnixBridge {
     /// those it states latest; it tells its client what it dropped.
     fn deliveries(&mut self, deliveries: Deliveries) {
         *self.shared.deliveries.write().expect("never poisoned") = deliveries;
+    }
+
+    fn applies_deliveries(&self) -> bool {
+        true
     }
 
     /// Hand the change to the connections, which encode and write what each
@@ -1193,6 +1216,27 @@ mod tests {
             assert!(!pushes.queue(step(i, 16), &deliveries));
         }
         assert_eq!(kinds, ["dropped", "changed", "dropped"]);
+    }
+
+    /// A key a change both sets and unsets is one value waiting: with a bound
+    /// of 1 it is not dropped for itself.
+    #[test]
+    fn a_key_set_and_unset_by_one_change_waits_once() {
+        let (changes, _) = broadcast::channel(BROADCAST);
+        let mut pushes = Pushes::default();
+        pushes.subscribe(vec!["".into()], vec![], &changes);
+        let deliveries = camera(Delivery::Droppable { max_queued: 1 });
+        let key = Key::from("camera/frame");
+        let mut change = StateChange::new();
+        change.set.insert(key.clone(), None);
+        change.unset.insert(key.clone());
+        assert!(!pushes.queue(Arc::new(change), &deliveries));
+        assert_eq!(pushes.waiting[&key].len(), 1);
+        assert!(!pushes.report, "nothing was dropped");
+        // A subscription change rebuilds the waiting values the same way.
+        pushes.subscribe(vec!["camera".into()], vec![], &changes);
+        assert_eq!(pushes.waiting[&key].len(), 1);
+        assert!(!pushes.report, "nothing was dropped");
     }
 
     /// The drop counts are the connection's: a client that unsubscribes and
