@@ -36,6 +36,21 @@ type Pending = oneshot::Sender<Result<CallResult, String>>;
 pub struct UnixClient {
     requests: mpsc::UnboundedSender<(Box<[u8]>, u32, Pending)>,
     next_id: AtomicU32,
+    dropped: tokio::sync::watch::Receiver<Dropped>,
+}
+
+/// What the device dropped of the changes it pushes this connection: the
+/// values of keys their publisher states droppable
+/// ([`Delivery::Droppable`](arora_types::data::Delivery)), dropped when the
+/// connection fell behind, counted by key since it opened. A recording logs
+/// it to tell its gaps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// When the device last reported: nanoseconds since the Unix epoch, by
+    /// its wall clock; 0 before any drop.
+    pub unix_ns: u64,
+    /// By key path, the values dropped since the connection opened.
+    pub counts: std::collections::BTreeMap<String, u64>,
 }
 
 /// The changes a [`UnixClient`] subscribed to, in the order the device made
@@ -88,17 +103,32 @@ impl UnixClient {
         let (requests, outgoing) = mpsc::unbounded();
         let (changes, incoming) = tokio::sync::mpsc::unbounded_channel();
         let held = Arc::new(AtomicUsize::new(0));
-        tokio::spawn(run(read, write, outgoing, changes, held.clone()));
+        let (dropped_tx, dropped) = tokio::sync::watch::channel(Dropped::default());
+        tokio::spawn(run(
+            read,
+            write,
+            outgoing,
+            changes,
+            held.clone(),
+            dropped_tx,
+        ));
         (
             Self {
                 requests,
                 next_id: AtomicU32::new(0),
+                dropped,
             },
             Changes {
                 changes: incoming,
                 held,
             },
         )
+    }
+
+    /// What the device dropped of this connection's changes, its latest
+    /// report: changed each time the device drops more.
+    pub fn dropped(&self) -> tokio::sync::watch::Receiver<Dropped> {
+        self.dropped.clone()
     }
 
     /// Send `op` to the device and resolve on its answer: the result, or the
@@ -175,6 +205,7 @@ async fn run(
     mut outgoing: mpsc::UnboundedReceiver<(Box<[u8]>, u32, Pending)>,
     changes: tokio::sync::mpsc::UnboundedSender<(StateChange, usize)>,
     held: Arc<AtomicUsize>,
+    dropped: tokio::sync::watch::Sender<Dropped>,
 ) {
     let mut incoming = FramedRead::new(read, crate::codec());
     let mut pending: HashMap<u32, Pending> = HashMap::new();
@@ -226,7 +257,7 @@ async fn run(
                                 std::mem::size_of::<StateChange>()
                                     + wire::decoded_size(change, |_| true)
                             }
-                            Message::Answer { .. } => 0,
+                            Message::Answer { .. } | Message::Dropped { .. } => 0,
                         };
                         (m, size)
                     }),
@@ -238,6 +269,12 @@ async fn run(
                         if let Some(reply) = pending.remove(&id) {
                             let _ = reply.send(result);
                         }
+                    }
+                    Ok((Message::Dropped { unix_ns, counts }, _)) => {
+                        let _ = dropped.send(Dropped {
+                            unix_ns,
+                            counts: counts.into_iter().collect(),
+                        });
                     }
                     // Nobody reads the changes any more: drop them uncounted.
                     Ok((Message::Changed(_), _)) if changes.is_closed() => {}

@@ -1,6 +1,6 @@
 [package]
 name = "arora-bridge"
-version = "6.4.0"
+version = "6.5.0"
 edition = "2021"
 description = "The Arora Bridge trait: an endpoint through which remote clients read and write a device's keys and call its functions."
 license = "Apache-2.0"
@@ -12,7 +12,7 @@ keywords = ["arora", "robotics", "bridge"]
 categories = ["api-bindings"]
 
 [dependencies]
-arora-types = { path = "../arora-types", version = "3.2" }
+arora-types = { path = "../arora-types", version = "3.12" }
 # The interpreter module's ABI and `Status` id, for `client`'s runs; none of
 # its types are in this crate's API.
 arora-behavior = { path = "../arora-behavior", version = "10" }

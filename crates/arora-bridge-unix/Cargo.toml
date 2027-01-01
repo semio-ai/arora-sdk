@@ -1,15 +1,15 @@
 [package]
 name = "arora-bridge-unix"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A bridge for Arora over a Unix socket file, in Arora Buffers: an arora-bridge implementation and its client, for local and ssh-forwarded clients."
 license = "Apache-2.0"
 repository = "https://github.com/semio-ai/arora-sdk"
 
 [dependencies]
-arora-types = { path = "../arora-types", version = "3.10" }
+arora-types = { path = "../arora-types", version = "3.12" }
 # 6.3: `CallFuture` and `Caller`, which the client implements.
-arora-bridge = { path = "../arora-bridge", version = "6.4" }
+arora-bridge = { path = "../arora-bridge", version = "6.5" }
 # 3.4: `well_formed_within`, checked before decoding what a peer sent.
 arora-buffers = { path = "../arora-buffers", version = "3.4" }
 async-trait = "0.1"

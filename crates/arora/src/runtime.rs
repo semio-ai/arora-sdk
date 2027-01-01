@@ -21,7 +21,7 @@ use arora_behavior::{
 use arora_behavior::{interpreter_module, FunctionIndex, RunPolicy, TaskHandle};
 use arora_bridge::{Bridge, BridgeCommand, BridgeOp, Inbound, MethodSignature};
 use arora_types::call::{Call, CallBridge, CallError, CallResult};
-use arora_types::data::{DataStore, Key, KeyMeta, StateChange, Subscription};
+use arora_types::data::{DataStore, Delivery, Key, KeyMeta, StateChange, Subscription};
 use arora_types::value::Value;
 use futures::{FutureExt, Stream, StreamExt};
 use tokio::sync::watch;
@@ -289,18 +289,166 @@ fn publish_clock(store: &dyn DataStore, clock: &ClockValues) -> Result<(), Runti
 /// a later reading of the same key wins. Returns the keys read, so phase 5 can
 /// keep the hardware's own reports from being written back to it
 /// ([`split_outbound`]); the values are moved into the store, not copied.
+///
+/// Each `owed` key a written reading names takes how that reading ends it, and
+/// only once it is written: a reading a failing step never reached leaves the
+/// key as it was, and the store's.
 fn apply_sensors(
     store: &dyn DataStore,
     sensors: Vec<StateChange>,
+    owed: &mut hashbrown::HashMap<Key, Option<bool>>,
 ) -> Result<ReadKeys, RuntimeError> {
     let mut read = ReadKeys::new();
-    for change in sensors {
+    for mut change in sensors {
         read.extend(change.set.keys().chain(&change.unset).cloned());
+        // An unset wins over a set of the same key, and the store then
+        // notifies exactly that: a set to nothing beside it would be
+        // notified instead when the key held a value.
+        if !change.unset.is_empty() {
+            let unset = &change.unset;
+            change.set.retain(|key, _| !unset.contains(key));
+        }
+        let keys: Vec<(Key, bool)> = if owed.is_empty() {
+            Vec::new()
+        } else {
+            change
+                .set
+                .keys()
+                .map(|key| (key.clone(), false))
+                .chain(change.unset.iter().map(|key| (key.clone(), true)))
+                .collect()
+        };
         store
             .write(change)
             .map_err(|e| RuntimeError::Store(e.to_string()))?;
+        // Each owed key the written change names now ends as it says.
+        for (key, unset) in keys {
+            if let Some(ends) = owed.get_mut(&key) {
+                *ends = Some(unset);
+            }
+        }
     }
     Ok(read)
+}
+
+/// Phase 2a — take out of the HAL's readings the values (and unsets) of
+/// droppable keys ([`Delivery::Droppable`]) that a later reading of the same
+/// step replaces, and append them to `superseded`, oldest first: the `n`th
+/// change there holds each key's `n`th replaced reading. The store never
+/// held them (a later reading of the step wins anyway), but a remote is owed
+/// every value of a droppable key it can keep up with: the bridges are sent
+/// them ahead of the step's change, so a burst reaches each bridge's queue
+/// and is dropped, and counted, there rather than merged away here.
+///
+/// Returns the keys it took readings of: the store does not feed a write of
+/// the value a key holds, so a burst ending on it would end, for a remote, on
+/// the reading before ([`owe_last`] settles it from the store).
+///
+/// A step with a single reading has nothing replaced and costs nothing; the
+/// delivery of a key read more than once is asked of the store once.
+fn take_superseded(
+    store: &dyn DataStore,
+    sensors: &mut [StateChange],
+    superseded: &mut Vec<StateChange>,
+) -> Vec<Key> {
+    if sensors.len() < 2 {
+        return Vec::new();
+    }
+    // Each key's last reading.
+    let mut last: hashbrown::HashMap<Key, usize> = hashbrown::HashMap::new();
+    for (at, change) in sensors.iter().enumerate() {
+        for key in change.set.keys().chain(&change.unset) {
+            last.insert(key.clone(), at);
+        }
+    }
+    let mut droppable: hashbrown::HashMap<Key, bool> = hashbrown::HashMap::new();
+    let mut rank: hashbrown::HashMap<Key, usize> = hashbrown::HashMap::new();
+    let first = superseded.len();
+    let mut slot_of = |key: &Key, superseded: &mut Vec<StateChange>| {
+        let n = rank.entry(key.clone()).or_insert(0);
+        let slot = first + *n;
+        *n += 1;
+        if superseded.len() <= slot {
+            superseded.resize_with(slot + 1, StateChange::new);
+        }
+        slot
+    };
+    for (at, change) in sensors.iter_mut().enumerate() {
+        let mut replaced = |key: &Key| {
+            last.get(key).is_some_and(|&l| l > at)
+                && *droppable.entry(key.clone()).or_insert_with(|| {
+                    matches!(
+                        store
+                            .meta(std::slice::from_ref(key))
+                            .pop()
+                            .flatten()
+                            .and_then(|meta| meta.delivery),
+                        Some(Delivery::Droppable { .. })
+                    )
+                })
+        };
+        let sets: Vec<Key> = change.set.keys().filter(|k| replaced(k)).cloned().collect();
+        let unsets: Vec<Key> = change
+            .unset
+            .iter()
+            .filter(|k| replaced(k))
+            .cloned()
+            .collect();
+        for key in sets {
+            if let Some(value) = change.set.remove(&key) {
+                let slot = slot_of(&key, superseded);
+                superseded[slot].set.insert(key, value);
+            }
+        }
+        for key in unsets {
+            if change.unset.remove(&key) {
+                let slot = slot_of(&key, superseded);
+                superseded[slot].unset.insert(key);
+            }
+        }
+    }
+    rank.into_keys().collect()
+}
+
+/// Owe the bridges the final state of each burst key that neither of the
+/// step's changes says anything of: the burst ended on the value the key held,
+/// which the store did not feed. An emptied key is sent as the written reading
+/// ended it, a value set to nothing or an unset, since the store reads both as
+/// `None`; with no reading written, as an unset.
+/// The state is read from the store, so a value is copied only when it is owed, and a step that failed after taking
+/// a burst resolves its keys against the store as the later step finds it. A
+/// key a change holds keeps what the change says of it, a later writer's
+/// value included.
+fn owe_last(
+    store: &dyn DataStore,
+    out: &StateChange,
+    reported: &mut StateChange,
+    owed: hashbrown::HashMap<Key, Option<bool>>,
+) {
+    let said = |change: &StateChange, key: &Key| {
+        change.set.contains_key(key) || change.unset.contains(key)
+    };
+    let (lacking, unset): (Vec<Key>, Vec<Option<bool>>) = owed
+        .into_iter()
+        .filter(|(key, _)| !said(out, key) && !said(reported, key))
+        .unzip();
+    if lacking.is_empty() {
+        return;
+    }
+    let values = store.read(&lacking);
+    for ((key, value), unset) in lacking.into_iter().zip(values).zip(unset) {
+        match value {
+            Some(value) => {
+                reported.set.insert(key, Some(value));
+            }
+            None if unset.unwrap_or(true) => {
+                reported.unset.insert(key);
+            }
+            None => {
+                reported.set.insert(key, None);
+            }
+        }
+    }
 }
 
 /// Phase 3 — apply the bridge events, in arrival order, **after** the sensors:
@@ -919,12 +1067,24 @@ type ReadKeys = hashbrown::HashSet<Key>;
 fn write_bridges(
     bridges: &mut [Box<dyn Bridge>],
     asked: &[bool],
+    superseded: Vec<StateChange>,
     mut out: StateChange,
     reported: StateChange,
 ) {
     let asked = |endpoint: usize| asked.get(endpoint).copied().unwrap_or(false);
     if !(0..bridges.len()).any(asked) {
         return;
+    }
+    // A burst's readings go only to a bridge that applies delivery classes:
+    // each takes a slot of the bridge's own queue, and one that does not
+    // drop would lose other keys' changes to the overflow.
+    for earlier in superseded {
+        let earlier = Arc::new(earlier);
+        for (endpoint, bridge) in bridges.iter_mut().enumerate() {
+            if asked(endpoint) && bridge.applies_deliveries() {
+                bridge.try_send_shared(&earlier);
+            }
+        }
     }
     merge(&mut out, reported);
     let out = Arc::new(out);
@@ -978,7 +1138,32 @@ impl Arora {
         //    drained for the next one: no change is lost to a failed step.
         let mut before = std::mem::take(&mut self.unsent);
         merge(&mut before, flush(&self.store_changes));
-        let read = match apply_sensors(&*self.store, std::mem::take(&mut self.pending.sensors)) {
+        let mut sensors = std::mem::take(&mut self.pending.sensors);
+        //    A remote asking for data now (its request among this step's
+        //    events, applied after the readings) is sent this step's change,
+        //    bursts included.
+        //    Only a bridge that applies delivery classes is sent a burst's
+        //    readings, so only one asking for data has them taken out.
+        let applies = |endpoint: usize| {
+            self.bridges
+                .get(endpoint)
+                .is_some_and(|bridge| bridge.applies_deliveries())
+        };
+        let asked = self
+            .data_requested
+            .iter()
+            .enumerate()
+            .any(|(endpoint, &asked)| asked && applies(endpoint))
+            || self.pending.events.iter().any(|(endpoint, event)| {
+                matches!(event, Inbound::DataRequested(true)) && endpoint.is_some_and(applies)
+            });
+        if asked {
+            let taken = take_superseded(&*self.store, &mut sensors, &mut self.superseded);
+            for key in taken {
+                self.owed.entry(key).or_insert(None);
+            }
+        }
+        let read = match apply_sensors(&*self.store, sensors, &mut self.owed) {
             Ok(read) => read,
             Err(e) => {
                 self.unsent = before;
@@ -1016,14 +1201,26 @@ impl Arora {
         // 5. flush — everything this frame changed: the HAL's readings still
         //    frame-final, and the rest.
         let after = flush(&self.store_changes);
-        let (out, reported) = split_outbound(before, during, &read, after);
+        let (out, mut reported) = split_outbound(before, during, &read, after);
+        owe_last(
+            &*self.store,
+            &out,
+            &mut reported,
+            std::mem::take(&mut self.owed),
+        );
         // 6. writings — the hardware first (its own readings left out), then
         //    every remote.
         if !out.is_empty() {
             self.hal.try_send(&out);
         }
-        if !(out.is_empty() && reported.is_empty()) {
-            write_bridges(&mut self.bridges, &self.data_requested, out, reported);
+        if !(out.is_empty() && reported.is_empty() && self.superseded.is_empty()) {
+            write_bridges(
+                &mut self.bridges,
+                &self.data_requested,
+                std::mem::take(&mut self.superseded),
+                out,
+                reported,
+            );
         }
         Ok(())
     }
@@ -1219,6 +1416,72 @@ mod tests {
     use async_trait::async_trait;
     use futures::channel::{mpsc, oneshot};
     use futures::stream;
+
+    /// A bridge keeping the deliveries the device hands it.
+    struct Delivering(Arc<std::sync::Mutex<Option<arora_bridge::Deliveries>>>);
+
+    #[async_trait]
+    impl Bridge for Delivering {
+        fn take_inbound(&mut self) -> InboundStream {
+            Box::pin(stream::pending())
+        }
+
+        fn try_send(&mut self, _change: &StateChange) {}
+
+        fn deliveries(&mut self, deliveries: arora_bridge::Deliveries) {
+            *self.0.lock().unwrap() = Some(deliveries);
+        }
+
+        async fn get_device_info(&self) -> BridgeResult<Option<DeviceInfo>> {
+            Ok(None)
+        }
+
+        async fn update_device_info(
+            &self,
+            info: Option<DeviceInfo>,
+        ) -> BridgeResult<Option<DeviceInfo>> {
+            Ok(info)
+        }
+    }
+
+    /// A device hands its bridges how each key is delivered, as the key's
+    /// meta states it: its own, else its deepest prefix's, else reliably;
+    /// meta stated after the build counts too.
+    #[test]
+    fn bridges_are_handed_the_keys_deliveries() {
+        use arora_types::data::{Delivery, KeyMeta};
+        let store = SimpleDataStore::new();
+        store
+            .set_prefix_meta(HashMap::from([(
+                "camera".to_string(),
+                KeyMeta::new().delivered(Delivery::Droppable { max_queued: 2 }),
+            )]))
+            .unwrap();
+        let held = Arc::new(std::sync::Mutex::new(None));
+        let _arora = Arora::builder()
+            .with_data_store(Box::new(store.clone()))
+            .with_bridge(Box::new(Delivering(held.clone())))
+            .build()
+            .expect("arora builds");
+        let deliveries = held.lock().unwrap().clone().expect("handed at build");
+        assert_eq!(
+            deliveries.of(&Key::from("camera/frame")),
+            Delivery::Droppable { max_queued: 2 }
+        );
+        assert_eq!(deliveries.of(&Key::from("dcm/stamp")), Delivery::Reliable);
+        // A key's own meta wins over its prefix's, whatever it says.
+        store
+            .set_meta(HashMap::from([(Key::from("camera/info"), KeyMeta::new())]))
+            .unwrap();
+        assert_eq!(deliveries.of(&Key::from("camera/info")), Delivery::Reliable);
+        store
+            .set_meta(HashMap::from([(
+                Key::from("pose"),
+                KeyMeta::new().delivered(Delivery::Latest),
+            )]))
+            .unwrap();
+        assert_eq!(deliveries.of(&Key::from("pose")), Delivery::Latest);
+    }
     use std::rc::Rc;
     use std::sync::Arc;
 
@@ -2535,6 +2798,8 @@ exports:
         /// Whether this remote asks for the device's data, as a real one does
         /// when a client attaches.
         requests_data: bool,
+        /// Whether it applies delivery classes, as the Unix bridge does.
+        applies_deliveries: bool,
     }
 
     #[async_trait]
@@ -2550,6 +2815,9 @@ exports:
         }
         fn try_send(&mut self, change: &StateChange) {
             let _ = self.sent.unbounded_send(change.clone());
+        }
+        fn applies_deliveries(&self) -> bool {
+            self.applies_deliveries
         }
         async fn get_device_info(&self) -> BridgeResult<Option<DeviceInfo>> {
             Ok(None)
@@ -2572,6 +2840,7 @@ exports:
             Box::new(RecordingBridge {
                 sent: sent_tx,
                 requests_data: false,
+                applies_deliveries: false,
             }),
             Box::new(SimpleDataStore::new()),
             Box::new(WriteKey {
@@ -2598,10 +2867,12 @@ exports:
             .with_bridge(Box::new(RecordingBridge {
                 sent: asking_tx,
                 requests_data: true,
+                applies_deliveries: false,
             }))
             .with_bridge(Box::new(RecordingBridge {
                 sent: silent_tx,
                 requests_data: false,
+                applies_deliveries: false,
             }))
             .with_behavior_interpreter(Box::new(WriteKey {
                 key: "greeting",
@@ -2622,6 +2893,411 @@ exports:
         );
     }
 
+    /// A burst of readings of a droppable key within one step reaches the
+    /// bridges value by value, oldest first, where its delivery class drops
+    /// and counts what a slow client cannot keep; a key of another class is
+    /// coalesced to its newest reading, as before, and the store holds the
+    /// newest of each.
+    #[test]
+    fn a_burst_of_a_droppable_key_reaches_the_bridges_whole() {
+        let store = SimpleDataStore::new();
+        store
+            .set_prefix_meta(HashMap::from([(
+                "audio".to_string(),
+                KeyMeta::new().delivered(Delivery::Droppable { max_queued: 24 }),
+            )]))
+            .expect("meta");
+        let (sent_tx, mut sent_rx) = mpsc::unbounded();
+        let mut arora = Arora::builder()
+            .with_hal(Box::new(FakeHal::new()))
+            .with_bridge(Box::new(RecordingBridge {
+                sent: sent_tx,
+                requests_data: true,
+                applies_deliveries: true,
+            }))
+            .with_data_store(Box::new(store.clone()))
+            .build()
+            .expect("builds");
+        // The remote asks for data.
+        arora.step(FRAME).expect("step");
+        while sent_rx.try_recv().is_ok() {}
+        for n in 1..=3u32 {
+            let mut reading = StateChange::set("audio/frame", Value::U32(n));
+            reading
+                .set
+                .insert(Key::from("joint"), Some(Value::U32(10 * n)));
+            arora.pending.sensors.push(reading);
+        }
+        arora.step(FRAME).expect("step");
+        let mut audio = Vec::new();
+        let mut joint = Vec::new();
+        while let Ok(change) = sent_rx.try_recv() {
+            if let Some(Some(value)) = change.set.get(&Key::from("audio/frame")) {
+                audio.push(value.clone());
+            }
+            if let Some(Some(value)) = change.set.get(&Key::from("joint")) {
+                joint.push(value.clone());
+            }
+        }
+        assert_eq!(audio, [Value::U32(1), Value::U32(2), Value::U32(3)]);
+        assert_eq!(joint, [Value::U32(30)]);
+        assert_eq!(
+            store.read(&[Key::from("audio/frame"), Key::from("joint")]),
+            vec![Some(Value::U32(3)), Some(Value::U32(30))]
+        );
+    }
+
+    /// A device whose `audio` keys are droppable, with a remote that asks for
+    /// data, and the channel of what it is sent.
+    fn audio_device() -> (Arora, mpsc::UnboundedReceiver<StateChange>) {
+        let store = SimpleDataStore::new();
+        store
+            .set_prefix_meta(HashMap::from([(
+                "audio".to_string(),
+                KeyMeta::new().delivered(Delivery::Droppable { max_queued: 24 }),
+            )]))
+            .expect("meta");
+        let (sent_tx, sent_rx) = mpsc::unbounded();
+        let arora = Arora::builder()
+            .with_hal(Box::new(FakeHal::new()))
+            .with_bridge(Box::new(RecordingBridge {
+                sent: sent_tx,
+                requests_data: true,
+                applies_deliveries: true,
+            }))
+            .with_data_store(Box::new(store))
+            .build()
+            .expect("builds");
+        (arora, sent_rx)
+    }
+
+    /// What the remote was sent of `audio/frame`, in order: a value, or an
+    /// unset (`None`).
+    fn audio_sent(sent: &mut mpsc::UnboundedReceiver<StateChange>) -> Vec<Option<Value>> {
+        let key = Key::from("audio/frame");
+        std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|change| match change.set.get(&key) {
+                Some(value) => Some(value.clone()),
+                None => change.unset.contains(&key).then_some(None),
+            })
+            .collect()
+    }
+
+    fn audio(value: Option<u32>) -> StateChange {
+        match value {
+            Some(n) => StateChange::set("audio/frame", Value::U32(n)),
+            None => StateChange {
+                unset: [Key::from("audio/frame")].into(),
+                ..StateChange::new()
+            },
+        }
+    }
+
+    /// A burst ending on the value the key already holds ends there for the
+    /// remote too, though the store feeds no write of it.
+    #[test]
+    fn a_burst_ending_on_the_value_held_ends_there() {
+        let (mut arora, mut sent) = audio_device();
+        arora.pending.sensors.push(audio(Some(2)));
+        arora.step(FRAME).expect("step");
+        assert_eq!(audio_sent(&mut sent), [Some(Value::U32(2))]);
+        arora
+            .pending
+            .sensors
+            .extend([audio(Some(1)), audio(Some(2))]);
+        arora.step(FRAME).expect("step");
+        assert_eq!(
+            audio_sent(&mut sent),
+            [Some(Value::U32(1)), Some(Value::U32(2))]
+        );
+    }
+
+    /// An unset in a burst is a reading like a value: the remote is sent it
+    /// in its place.
+    #[test]
+    fn a_burst_keeps_its_unsets() {
+        let (mut arora, mut sent) = audio_device();
+        arora.pending.sensors.push(audio(Some(5)));
+        arora.step(FRAME).expect("step");
+        audio_sent(&mut sent);
+        arora
+            .pending
+            .sensors
+            .extend([audio(None), audio(Some(1)), audio(Some(2))]);
+        arora.step(FRAME).expect("step");
+        assert_eq!(
+            audio_sent(&mut sent),
+            [None, Some(Value::U32(1)), Some(Value::U32(2))]
+        );
+    }
+
+    /// A remote holding a key set to nothing is sent it set to nothing again,
+    /// not unset, when a burst ends there: the store reads both as `None`.
+    #[test]
+    fn a_burst_ending_on_a_key_set_to_nothing_sets_it_to_nothing() {
+        let (mut arora, mut sent) = audio_device();
+        let key = Key::from("audio/frame");
+        for step in [Some(Value::U32(1)), None] {
+            arora.pending.sensors.push(StateChange {
+                set: [(key.clone(), step)].into(),
+                ..StateChange::new()
+            });
+            arora.step(FRAME).expect("step");
+        }
+        while sent.try_recv().is_ok() {}
+        arora.pending.sensors.extend([
+            StateChange::set("audio/frame", Value::U32(1)),
+            StateChange {
+                set: [(key.clone(), None)].into(),
+                ..StateChange::new()
+            },
+        ]);
+        arora.step(FRAME).expect("step");
+        let changes: Vec<StateChange> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        let last = changes.last().expect("a change");
+        assert_eq!(last.set.get(&key), Some(&None));
+        assert!(!last.unset.contains(&key), "set to nothing, not unset");
+    }
+
+    /// A change that sets and unsets a key leaves it unset, as the store
+    /// applies it: a burst ending on one is sent as the unset.
+    #[test]
+    fn a_burst_ending_on_a_set_and_an_unset_of_a_key_unsets_it() {
+        let (mut arora, mut sent) = audio_device();
+        let key = Key::from("audio/frame");
+        for step in [Some(Value::U32(1)), None] {
+            arora.pending.sensors.push(StateChange {
+                set: [(key.clone(), step)].into(),
+                ..StateChange::new()
+            });
+            arora.step(FRAME).expect("step");
+        }
+        while sent.try_recv().is_ok() {}
+        arora.pending.sensors.extend([
+            audio(Some(1)),
+            StateChange {
+                set: [(key.clone(), None)].into(),
+                unset: [key.clone()].into(),
+            },
+        ]);
+        arora.step(FRAME).expect("step");
+        let changes: Vec<StateChange> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        let last = changes.last().expect("a change");
+        assert!(last.unset.contains(&key));
+        assert!(!last.set.contains_key(&key));
+    }
+
+    /// A burst a failed step left owed ends as the step that recovers it
+    /// reads the key, even with a single reading and no burst of its own.
+    #[test]
+    fn a_recovering_step_restates_how_an_owed_key_ends() {
+        let (mut arora, mut sent) = audio_device();
+        let key = Key::from("audio/frame");
+        arora.pending.sensors.push(StateChange {
+            set: [(key.clone(), None)].into(),
+            ..StateChange::new()
+        });
+        arora.step(FRAME).expect("step");
+        while sent.try_recv().is_ok() {}
+        // What a step failing after a burst ending on a key set to nothing
+        // leaves behind.
+        arora.owed.insert(key.clone(), Some(false));
+        arora.pending.sensors.push(audio(None));
+        arora.step(FRAME).expect("step");
+        let changes: Vec<StateChange> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        let last = changes.last().expect("a change");
+        assert!(last.unset.contains(&key), "the unset the step read");
+        assert!(!last.set.contains_key(&key));
+    }
+
+    /// A change that both sets a key to nothing and unsets it, on a key that
+    /// held a value, is the unset for the remote too: the store is given the
+    /// unset alone, and notifies it.
+    #[test]
+    fn a_set_and_an_unset_of_a_held_key_is_sent_as_the_unset() {
+        let (mut arora, mut sent) = audio_device();
+        let key = Key::from("audio/frame");
+        arora.pending.sensors.push(audio(Some(7)));
+        arora.step(FRAME).expect("step");
+        while sent.try_recv().is_ok() {}
+        arora.pending.sensors.extend([
+            audio(Some(1)),
+            StateChange {
+                set: [(key.clone(), None)].into(),
+                unset: [key.clone()].into(),
+            },
+        ]);
+        arora.step(FRAME).expect("step");
+        let changes: Vec<StateChange> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        let last = changes.last().expect("a change");
+        assert!(last.unset.contains(&key));
+        assert!(!last.set.contains_key(&key));
+    }
+
+    /// An owed key takes, from each reading written, how that reading ends it.
+    #[test]
+    fn an_owed_key_is_restated_by_the_readings_written() {
+        let store = SimpleDataStore::new();
+        let key = Key::from("audio/frame");
+        let mut owed = hashbrown::HashMap::from([(key.clone(), None)]);
+        apply_sensors(&store, vec![audio(None)], &mut owed).expect("applied");
+        assert_eq!(owed[&key], Some(true), "ended unset");
+        apply_sensors(&store, vec![audio(Some(1))], &mut owed).expect("applied");
+        assert_eq!(owed[&key], Some(false), "ended on a value");
+    }
+
+    /// A store that refuses the writes naming one key.
+    #[derive(Clone)]
+    struct RefusesKey(SimpleDataStore, Key);
+
+    impl DataStore for RefusesKey {
+        fn read(&self, keys: &[Key]) -> Vec<Option<Value>> {
+            self.0.read(keys)
+        }
+        fn write(&self, changes: StateChange) -> Result<(), arora_types::data::DataError> {
+            if changes.set.contains_key(&self.1) || changes.unset.contains(&self.1) {
+                return Err(arora_types::data::DataError::Other("refused".into()));
+            }
+            self.0.write(changes)
+        }
+        fn snapshot(&self) -> arora_types::data::State {
+            self.0.snapshot()
+        }
+        fn slot(&self, key: &Key) -> Box<dyn arora_types::data::Slot> {
+            self.0.slot(key)
+        }
+        fn subscribe(&self) -> arora_types::data::Subscription {
+            self.0.subscribe()
+        }
+        fn meta(&self, keys: &[Key]) -> Vec<Option<KeyMeta>> {
+            self.0.meta(keys)
+        }
+        fn clone_box(&self) -> Box<dyn DataStore> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// A burst whose last reading a refused write keeps from the store leaves
+    /// its keys unsettled: a marker is neither taken from the reading never
+    /// written nor lost from a reading written before.
+    #[test]
+    fn a_refused_write_leaves_the_owed_markers_as_they_were() {
+        let inner = SimpleDataStore::new();
+        inner
+            .set_prefix_meta(HashMap::from([(
+                "audio".to_string(),
+                KeyMeta::new().delivered(Delivery::Droppable { max_queued: 24 }),
+            )]))
+            .expect("meta");
+        let refused = Key::from("audio/refused");
+        let store = RefusesKey(inner, refused.clone());
+        let key = Key::from("audio/frame");
+        let burst = || {
+            vec![
+                audio(Some(1)),
+                StateChange::set(refused.clone(), Value::U32(0)),
+                audio(None),
+            ]
+        };
+        for (before, after) in [(None, None), (Some(false), Some(false))] {
+            let mut sensors = burst();
+            let mut superseded = Vec::new();
+            let mut owed = hashbrown::HashMap::new();
+            if let Some(flag) = before {
+                owed.insert(key.clone(), Some(flag));
+            }
+            for taken in take_superseded(&store, &mut sensors, &mut superseded) {
+                owed.entry(taken).or_insert(None);
+            }
+            apply_sensors(&store, sensors, &mut owed).expect_err("the write is refused");
+            assert_eq!(owed[&key], after);
+        }
+    }
+
+    /// A bridge that does not apply delivery classes asking for data has no
+    /// burst taken out of the readings.
+    #[test]
+    fn no_burst_is_taken_for_a_bridge_without_delivery_classes() {
+        let store = SimpleDataStore::new();
+        store
+            .set_prefix_meta(HashMap::from([(
+                "audio".to_string(),
+                KeyMeta::new().delivered(Delivery::Droppable { max_queued: 24 }),
+            )]))
+            .expect("meta");
+        let (sent_tx, _sent) = mpsc::unbounded();
+        let mut arora = Arora::builder()
+            .with_hal(Box::new(FakeHal::new()))
+            .with_bridge(Box::new(RecordingBridge {
+                sent: sent_tx,
+                requests_data: true,
+                applies_deliveries: false,
+            }))
+            .with_data_store(Box::new(store))
+            .build()
+            .expect("builds");
+        arora.step(FRAME).expect("step");
+        arora
+            .pending
+            .sensors
+            .extend([audio(Some(1)), audio(Some(2)), audio(Some(3))]);
+        arora.step(FRAME).expect("step");
+        assert!(arora.superseded.is_empty());
+    }
+
+    /// A bridge that does not apply delivery classes is sent a droppable
+    /// key's burst as the one change of the step, as it is without them: the
+    /// readings would take a slot each of a queue that cannot drop them.
+    #[test]
+    fn a_bridge_without_delivery_classes_is_sent_one_change_per_step() {
+        let store = SimpleDataStore::new();
+        store
+            .set_prefix_meta(HashMap::from([(
+                "audio".to_string(),
+                KeyMeta::new().delivered(Delivery::Droppable { max_queued: 24 }),
+            )]))
+            .expect("meta");
+        let (sent_tx, mut sent) = mpsc::unbounded();
+        let mut arora = Arora::builder()
+            .with_hal(Box::new(FakeHal::new()))
+            .with_bridge(Box::new(RecordingBridge {
+                sent: sent_tx,
+                requests_data: true,
+                applies_deliveries: false,
+            }))
+            .with_data_store(Box::new(store))
+            .build()
+            .expect("builds");
+        arora.step(FRAME).expect("step");
+        audio_sent(&mut sent);
+        arora
+            .pending
+            .sensors
+            .extend([audio(Some(1)), audio(Some(2)), audio(Some(3))]);
+        arora.step(FRAME).expect("step");
+        assert_eq!(audio_sent(&mut sent), [Some(Value::U32(3))]);
+    }
+
+    /// A burst in the very step a remote asks for data reaches it whole: its
+    /// request is among that step's events, applied after the readings.
+    #[test]
+    fn a_burst_in_the_step_a_remote_asks_reaches_it() {
+        let (mut arora, mut sent) = audio_device();
+        arora
+            .pending
+            .sensors
+            .extend([audio(Some(1)), audio(Some(2)), audio(Some(3))]);
+        arora.step(FRAME).expect("step");
+        assert_eq!(
+            audio_sent(&mut sent),
+            [
+                Some(Value::U32(1)),
+                Some(Value::U32(2)),
+                Some(Value::U32(3))
+            ]
+        );
+    }
+
     /// Two devices over one shared store, each on its own namespace: what a
     /// device flushes to its remote is its own state under device-relative
     /// names, and never its neighbour's.
@@ -2634,6 +3310,7 @@ exports:
             Box::new(RecordingBridge {
                 sent: a_tx,
                 requests_data: true,
+                applies_deliveries: false,
             }),
             Box::new(NamespacedStore::new(Arc::new(shared.clone()), "robotA")),
             Box::new(WriteKey {
@@ -2645,6 +3322,7 @@ exports:
             Box::new(RecordingBridge {
                 sent: b_tx,
                 requests_data: true,
+                applies_deliveries: false,
             }),
             Box::new(NamespacedStore::new(Arc::new(shared.clone()), "robotB")),
             Box::new(WriteKey {
@@ -2687,6 +3365,7 @@ exports:
             Box::new(RecordingBridge {
                 sent: sent_tx,
                 requests_data: true,
+                applies_deliveries: false,
             }),
             Box::new(WriteKey {
                 key: "greeting",
