@@ -1,7 +1,7 @@
 # Arora 18.1 playback release checklist
 
-The earlier simulated playback runs used `arora` 18.0.0. Keep those results
-as compatibility evidence. Verification of the published 18.1 combination
+Simulated playback results with `arora` 18.0.0 are compatibility evidence.
+Verification of the published 18.1 combination
 is pending. The transport and performance changes planned for 18.2 have
 their own acceptance and release.
 
