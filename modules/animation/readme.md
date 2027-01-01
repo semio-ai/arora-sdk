@@ -237,9 +237,12 @@ remaining stop time. It slows as the lead approaches 60 ms of travel at
 the speed cap. A greater lead, a missing joint, a skipped graph tick or a
 tick over 40 ms cancels the pose.
 
-The graph supplies no encoder resolution. A command with feedback unchanged
-for 250 ms and an error of at least 0.0001 joint units is unconfirmed,
-even at the goal. The module cancels the pose and holds measured positions.
+The graph supplies no encoder resolution or unit tag. Distances scale with
+the supplied speed cap, so equivalent angular or linear profiles use the
+same physical tolerances. A command remains unconfirmed if the error
+exceeds 100 microseconds of travel at that cap. After 250 ms of unchanged
+feedback (at most 0.1 microseconds of travel between readings) with that
+error, the module cancels the pose and holds measured positions.
 Use fresh heartbeat feedback and a new pose after interruption. This relies
 on a running graph and reliable readings. It cannot detect a controller's
 protective stop, check for collisions or serve as an emergency stop.
