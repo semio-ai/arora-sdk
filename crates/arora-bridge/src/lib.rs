@@ -341,6 +341,16 @@ pub trait Bridge: Send + Sync {
         let _ = deliveries;
     }
 
+    /// Whether the bridge applies the [`Deliveries`] it is handed: it queues
+    /// per client and drops or replaces what a slow one cannot take. The
+    /// runtime sends every reading of a droppable key, in one step, only to
+    /// such a bridge, which drops and counts the surplus itself; any other
+    /// is sent one change per step, as it would be without delivery classes.
+    /// The default is `false`.
+    fn applies_deliveries(&self) -> bool {
+        false
+    }
+
     /// The device's current info, if registered.
     async fn get_device_info(&self) -> BridgeResult<Option<DeviceInfo>>;
 

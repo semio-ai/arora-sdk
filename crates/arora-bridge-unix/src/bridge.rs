@@ -1043,6 +1043,10 @@ impl Bridge for UnixBridge {
         *self.shared.deliveries.write().expect("never poisoned") = deliveries;
     }
 
+    fn applies_deliveries(&self) -> bool {
+        true
+    }
+
     /// Hand the change to the connections, which encode and write what each
     /// subscribed to on their own tasks: the step copies it once and writes
     /// nothing. The runtime sends only while a connection subscribes to
