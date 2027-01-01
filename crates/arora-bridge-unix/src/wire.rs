@@ -438,6 +438,7 @@ pub fn decode_message(bytes: &[u8]) -> Result<Message, String> {
 /// About how much memory the keys of `change` that `counted` holds take
 /// once decoded: what [`MAX_DECODED_LEN`] limits, and what a queue of
 /// changes holds.
+#[cfg(unix)]
 pub(crate) fn decoded_size(change: &StateChange, counted: impl Fn(&Key) -> bool) -> usize {
     let set = change
         .set
@@ -454,13 +455,17 @@ pub(crate) fn decoded_size(change: &StateChange, counted: impl Fn(&Key) -> bool)
 
 /// About how much memory `key` takes decoded in a change, set to `value`,
 /// or unset (`None`).
+#[cfg(unix)]
 pub(crate) fn decoded_key(key: &Key, value: Option<&Option<Value>>) -> usize {
     STRING + key.path.len() + value.map_or(0, |value| VALUE + value.as_ref().map_or(0, decoded))
 }
 
+#[cfg(unix)]
 const VALUE: usize = std::mem::size_of::<Value>();
+#[cfg(unix)]
 const STRING: usize = std::mem::size_of::<String>();
 
+#[cfg(unix)]
 fn decoded(value: &Value) -> usize {
     VALUE
         + match value {
@@ -865,6 +870,7 @@ mod tests {
 
     /// A change counts what it takes decoded, far more than its bytes for an
     /// array of units.
+    #[cfg(unix)]
     #[test]
     fn a_change_counts_what_it_takes_decoded() {
         let mut change = StateChange::new();

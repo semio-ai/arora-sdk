@@ -15,7 +15,9 @@ All notable changes to `arora-bridge-unix`. The format follows
   dropped beyond it.
 - The `dropped` message (kind 67): by key, the values a connection dropped
   since it opened, and the device's wall-clock time, sent before the next
-  `changed`; `UnixClient::dropped` keeps the latest (`Dropped`).
+  `changed`, never twice in a row while a `changed` waits; the counts carry
+  on across subscriptions. `UnixClient::dropped` keeps the latest
+  (`Dropped`, exported). A `max_queued` of 0 is read as 1, and logged.
 
 ## [0.1.0] - 2026-11-17
 
@@ -44,3 +46,5 @@ All notable changes to `arora-bridge-unix`. The format follows
   sshd too old to forward one (OpenSSH before 6.7). Python 2.6+ or 3. Each
   way has its own buffer, so a slow side never stops the other way.
 - `wire`: the messages' encoding, for clients in other languages.
+- The bridge and its client exist on Unix only; on another platform the
+  crate holds `wire` alone, so a workspace build there still builds.
