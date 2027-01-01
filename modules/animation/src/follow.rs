@@ -4,6 +4,15 @@ use crate::{driver::Contact, AnimationModule, StepValues};
 use arora_types::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Beyond 40 ms a servo may already stand at the last command.
+pub(crate) const MAX_STEP_NS: u64 = 40_000_000;
+/// At most 60 ms of travel at the profile speed may separate command and reading.
+const LEAD_SECONDS: f64 = 0.06;
+/// A normal cancellation brakes from the cap in at most this many seconds.
+const BRAKE_SECONDS: f64 = 0.375;
+/// The profile has no per-device measurement resolution.
+const SETTLE_ERROR: f64 = 0.0001;
+
 #[derive(Default)]
 pub(crate) struct Motion {
     driver: String,
@@ -16,12 +25,6 @@ pub(crate) struct Motion {
     blocked_through: u64,
     joints: BTreeMap<String, Joint>,
 }
-/// Longest a reading may repeat, in seconds, before it says the joint stands
-/// still: longer than the update period of a slow sensor.
-const STILL: f64 = 0.25;
-/// Longest tick, in nanoseconds, the follower integrates.
-pub(crate) const MAX_DT_NS: i64 = 40_000_000;
-
 #[derive(Default)]
 struct Joint {
     goal: f64,
@@ -31,32 +34,28 @@ struct Joint {
     speed: f64,
     measured: Option<f64>,
     still: f64,
-    // Seconds the feedback has kept moving away from a command past its lead.
-    away: f64,
-    // The last command sent.
-    sent: Option<f64>,
-    // Seconds left to be at rest, while the contact's stop runs.
-    budget: Option<f64>,
-    stopping: bool,
+    /// Seconds left to brake. A zero deadline holds the last command.
+    braking: Option<f64>,
 }
 
 impl Motion {
     /// Keep a destination only while its graph steps and samples the input.
-    pub(crate) fn begin_tick(&mut self, contact: Option<&Contact>, last: i64, skipped: bool) {
+    pub(crate) fn begin_tick(
+        &mut self,
+        contact: Option<&Contact>,
+        stop_ns: Option<i64>,
+        skipped: bool,
+    ) {
         if contact.is_some_and(|c| c.name() != self.driver) {
             // The successor owns its own targets. Never write over them.
             self.joints.clear();
         } else if !self.joints.is_empty() {
             let before = self.joints.len();
             self.joints.retain(|key, _| self.observed.contains(key));
-            if skipped || self.joints.len() != before || contact.is_none_or(|c| c.at_rest(last)) {
+            if skipped || self.joints.len() != before || contact.is_none() {
                 self.hold(contact);
-            } else if !contact.is_some_and(|c| c.driving(&self.driver)) {
-                self.interrupt();
-                let left = contact.and_then(|c| c.rest_in(last));
-                for joint in self.joints.values_mut() {
-                    joint.budget = left.map(|ns| ns as f64 * 1e-9);
-                }
+            } else if let Some(remaining) = stop_ns {
+                self.interrupt(remaining.max(0) as f64 * 1e-9);
                 self.failed = true;
             }
         }
@@ -70,50 +69,56 @@ impl Motion {
         self.blocked_through = contact.map_or(0, Contact::latest_beat);
         for joint in self.joints.values_mut() {
             *joint = Joint {
-                stopping: true,
+                braking: Some(0.),
                 ..Joint::default()
             };
         }
     }
 
-    fn interrupt(&mut self) {
+    /// A repeated interruption may shorten, but never extend, the brake.
+    fn interrupt(&mut self, seconds: f64) {
         for joint in self.joints.values_mut() {
-            joint.stopping = true;
+            joint.braking = Some(joint.braking.unwrap_or(BRAKE_SECONDS).min(seconds));
         }
     }
 }
 impl Joint {
-    // Keep a bounded lead even if the actuator cannot follow: past the
-    // allowance the command slows at the profile's acceleration and is held
-    // within the allowance of the feedback. On interruption discard that lead
-    // if the actuator has fallen behind.
+    /// Return the command and whether the joint needs no more commands.
     fn step(&mut self, measured: f64, dt: f64) -> (f64, bool) {
         let at = *self.at.get_or_insert(measured);
-        let lead = self.limit * 0.06;
-        let error = at - measured;
-        // A moving servo normally trails its command by several ticks.
-        // Snapping back to that reading on Stop would reverse it. Only
-        // discard the lead when feedback stands still for longer than a slow
-        // sensor's update period or the actuator exceeds our allowance.
-        let previous = self.measured.replace(measured);
-        let moved = previous.map_or(0., |last| measured - last);
-        if moved.abs() < 1e-7 {
+        if self
+            .measured
+            .replace(measured)
+            .is_some_and(|last| (measured - last).abs() < 1e-7)
+        {
             self.still += dt;
         } else {
             self.still = 0.;
         }
-        if self.stopping && (self.still >= STILL || error.abs() >= lead || self.speed == 0.) {
-            return (measured, true);
+        if let Some(left) = self.braking {
+            // A repeated sample is normal for a slower feedback stream.
+            // Brake from the last command, then watch the final reading so a
+            // jammed actuator cannot retain a target to pursue when freed.
+            if self.speed == 0. || left == 0. {
+                self.speed = 0.;
+                return (at, (measured - at).abs() < SETTLE_ERROR);
+            }
+            let over =
+                left.min(self.speed.abs() / self.acceleration.max(self.limit / BRAKE_SECONDS));
+            let elapsed = dt.min(over);
+            let next = if elapsed >= over {
+                0.
+            } else {
+                self.speed * (1. - elapsed / over)
+            };
+            let pos = at + (self.speed + next) * elapsed * 0.5;
+            self.braking = Some(over - elapsed);
+            self.at = Some(pos);
+            self.speed = next;
+            return (pos, next == 0. && (measured - pos).abs() < SETTLE_ERROR);
         }
         if dt == 0. {
             return (at, false);
-        }
-        let over = !self.stopping && error.abs() >= lead;
-        // Feedback that keeps leaving the command is not lagging.
-        if !over || moved * error.signum() > 1e-7 {
-            self.away = 0.;
-        } else if moved * error.signum() < -1e-7 {
-            self.away += dt;
         }
         let left = self.goal - at;
         // Reserve the stopping distance *after* this tick. Near the goal
@@ -122,62 +127,37 @@ impl Joint {
         let accel = self.acceleration;
         let half = 0.5 * dt;
         let rate = 12.0;
-        let remaining = left.abs() - direction * self.speed * half;
+        // Apply the same braking curve to the available lead as to the
+        // goal, so a slow actuator limits speed without repeated hard stops.
+        let room = self.limit * LEAD_SECONDS - direction * (at - measured);
+        let remaining = left.abs().min(room) - direction * self.speed * half;
         let close = rate * remaining / (1.0 + rate * half);
-        let desired = if self.stopping || over {
-            0.
-        } else if close <= accel / rate {
+        let desired = if close <= accel / rate {
             close.clamp(0., self.limit) * direction
         } else {
             let distance = remaining - accel / (2.0 * rate * rate);
             let safe = accel * ((half * half + 2.0 * distance / accel).sqrt() - half);
             safe.min(self.limit) * direction
         };
-        let rate = if self.stopping {
-            // Be at rest when the contact's stop ends, not after it.
-            let by = self
-                .budget
-                .map_or(0., |left| self.speed.abs() / left.max(dt));
-            accel.max(self.limit / 0.375).max(by)
-        } else {
-            accel
-        };
-        let next = desired.clamp(self.speed - rate * dt, self.speed + rate * dt);
-        let mut pos = at + (self.speed + next) * dt * 0.5;
-        self.speed = next;
-        // Snap only when the profile lets one tick reach the goal at rest.
-        if !self.stopping
-            && left.abs() <= (self.limit * dt).min(1e-5).min(0.5 * accel * dt * dt)
-            && self.speed.abs() <= accel * dt
-            && next.abs() < 0.001
+        let change = accel * dt;
+        let next = desired.clamp(self.speed - change, self.speed + change);
+        let mut pos = at + (self.speed + next) * half;
+        // The last tick's mean velocity must be reachable from both the
+        // incoming velocity and rest within half a tick of acceleration.
+        let mean = left / dt;
+        if left.abs() <= 1e-5
+            && mean.abs() <= self.limit.min(change / 2.)
+            && (mean - self.speed).abs() <= change / 2.
         {
             pos = self.goal;
             self.speed = 0.;
+        } else {
+            self.speed = next;
         }
         self.at = Some(pos);
-        let mut command = pos;
-        if over {
-            command = pos.clamp(measured - lead, measured + lead);
-            // A servo that is only lagging is never sent backward by the
-            // clamp; feedback that leaves the command is.
-            if let Some(sent) = self.sent {
-                if (command - sent) * error.signum() < 0. && moved * error.signum() > -1e-7 {
-                    command = sent;
-                }
-            }
-        }
-        self.sent = Some(command);
         (
-            command,
-            if self.stopping {
-                next == 0.
-            } else {
-                // Feedback resolution or a deadband can park the servo beyond
-                // the tolerance for good: the command at its goal is settled.
-                pos == self.goal
-                    && self.speed == 0.
-                    && ((measured - pos).abs() < 0.0001 || self.still >= STILL)
-            },
+            pos,
+            pos == self.goal && self.speed == 0. && (measured - pos).abs() < SETTLE_ERROR,
         )
     }
 }
@@ -225,13 +205,13 @@ impl FollowContract for AnimationModule {
             }
             motion.sequence = sequence;
             motion.failed = false;
-            motion.interrupt();
+            motion.interrupt(BRAKE_SECONDS);
             for (key, p) in inputs.into_iter().zip(profile.chunks_exact(3)) {
                 let j = motion.joints.entry(key).or_default();
                 j.goal = p[0];
                 j.limit = p[1];
                 j.acceleration = p[2];
-                j.stopping = false;
+                j.braking = None;
             }
         }
         if motion.joints.is_empty() {
@@ -244,15 +224,14 @@ impl FollowContract for AnimationModule {
         let mut value = Value::Unit;
         if let Some(j) = self.motion.joints.get_mut(&input) {
             if measured.is_finite() {
-                let (pos, done) = j.step(measured, dt_ns.min(MAX_DT_NS as u64) as f64 * 1e-9);
+                let (pos, done) = j.step(measured, dt_ns.min(MAX_STEP_NS) as f64 * 1e-9);
+                let lead = (pos - measured).abs();
                 // A quarter second of unchanged feedback with a command
                 // still outstanding is a stall, even below the lead limit.
-                if !pos.is_finite()
-                    || (!j.stopping
-                        && !done
-                        && j.still >= STILL
-                        && (pos - measured).abs() >= 0.0001)
-                    || (!j.stopping && j.away >= 0.1)
+                if dt_ns > MAX_STEP_NS
+                    || !pos.is_finite()
+                    || lead > j.limit * LEAD_SECONDS
+                    || (j.still >= 0.25 && lead >= SETTLE_ERROR)
                 {
                     self.motion.hold(self.drivers.contact());
                     self.motion.joints.remove(&input);
@@ -281,6 +260,20 @@ impl FollowContract for AnimationModule {
 /// only reads status (0 refused, 1 moving, 2 settled).
 #[arora_module::contract(name = "follow")]
 pub trait FollowContract {
+    /// Replace the current destination, or poll it by repeating its sequence
+    /// without changing the inputs. A new sequence must be positive and greater
+    /// than every accepted sequence for this driver. Empty inputs and profile
+    /// brake all joints. Omitted joints brake when a pose replaces another.
+    ///
+    /// Supply at most 256 distinct, nonempty input names sampled by the latest
+    /// graph tick. For each, in order, supply three finite numbers in the
+    /// joint's units: goal, positive speed cap and positive acceleration.
+    ///
+    /// Returns 0 for invalid inputs, an old or failed sequence, or a driver
+    /// without live contact. Echo an answer from this contact after any loss.
+    /// After a feedback failure or clock gap, motion also needs an answer
+    /// newer than the failure. Returns 1 while commands remain and 2 when
+    /// complete. Verify physical rest from feedback before releasing control.
     #[export(id = "76697a69-6a00-0000-0f00-000000000026")]
     fn follow_pose(
         &mut self,
@@ -290,6 +283,12 @@ pub trait FollowContract {
         #[param(id = "76697a69-6a00-0000-0f26-000000000004")] inputs: Vec<String>,
         #[param(id = "76697a69-6a00-0000-0f26-000000000005")] profile: Vec<f64>,
     ) -> u32;
+    /// Call once per bound joint after stepping the module, with the joint's
+    /// current reading and this tick's duration in nanoseconds. A finite
+    /// sample makes the input available to the next pose. The single returned
+    /// array entry is an F64 command, or Unit when inactive or the reading is
+    /// nonfinite. A graph gap, a tick over 40 ms or unreliable feedback
+    /// cancels the pose. Hold the measured position when a reading is available.
     #[export(id = "76697a69-6a00-0000-0f00-000000000027")]
     fn follow_joint(
         &mut self,

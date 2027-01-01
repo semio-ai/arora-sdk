@@ -291,19 +291,6 @@ impl Contact {
         self.name() == driver && self.lost.is_none()
     }
 
-    /// Whether the clock has already consumed all braking time on loss.
-    pub(crate) fn at_rest(&self, last: i64) -> bool {
-        self.lost.as_ref().is_some_and(|loss| loss.rests <= last)
-    }
-
-    /// Nanoseconds from `last` until the players of a lost driver must be at
-    /// rest; None while the driver is in contact.
-    pub(crate) fn rest_in(&self, last: i64) -> Option<i64> {
-        self.lost
-            .as_ref()
-            .map(|loss| loss.rests.saturating_sub(last))
-    }
-
     /// Watermark for rejecting destinations in flight when feedback fails.
     pub(crate) fn latest_beat(&self) -> u64 {
         self.beat
