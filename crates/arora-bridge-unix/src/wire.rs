@@ -17,7 +17,9 @@ use std::collections::{HashMap, HashSet};
 
 use arora_bridge::BridgeOp;
 use arora_buffers::froto_value::{deserialize, serialize_to_writer};
-use arora_buffers::{well_formed_within, BufferWriter, TYPE_STRING, TYPE_VALUE};
+use arora_buffers::{
+    value_end, well_formed_within, BufferWriter, BUFFER_SIZE_SIZE, TYPE_STRING, TYPE_VALUE,
+};
 use arora_types::call::{Call, CallResult};
 use arora_types::data::{Key, StateChange};
 use arora_types::value::{StructureField, Value};
@@ -548,9 +550,21 @@ fn decoded(value: &Value) -> usize {
 type Items = std::vec::IntoIter<Value>;
 
 /// Check `bytes` and open the array it holds: its kind and the elements after
-/// it.
+/// it. `bytes` is exactly one buffer: the value ends where the size prefix
+/// ends and the prefix counts every byte, so nothing trails it unchecked.
 fn open(bytes: &[u8]) -> Result<(u8, Items), String> {
     well_formed_within(bytes, MAX_DECODED_LEN).map_err(|e| format!("not an Arora Buffer: {e}"))?;
+    let end =
+        value_end(bytes, BUFFER_SIZE_SIZE).map_err(|e| format!("not an Arora Buffer: {e}"))?;
+    if end != bytes.len()
+        || u32::from_le_bytes(bytes[..BUFFER_SIZE_SIZE].try_into().expect("4 bytes")) as usize
+            != end
+    {
+        return Err(format!(
+            "not an Arora Buffer: its value ends at byte {end} of {}, not at its size prefix",
+            bytes.len()
+        ));
+    }
     let Value::ArrayValue(items) = deserialize(bytes) else {
         return Err("a message is an array of values".into());
     };
@@ -881,6 +895,38 @@ mod tests {
         ]);
         let bytes = arora_buffers::froto_value::serialize(&extra);
         assert!(decode_request(&bytes).unwrap_err().contains("too many"));
+    }
+
+    /// Bytes after the value, counted by an enlarged size prefix or not, are
+    /// refused, so a valid request followed by junk is never executed.
+    #[test]
+    fn bytes_after_the_value_are_refused() {
+        let request = Request::Op {
+            id: 7,
+            op: BridgeOp::Get(vec![Key::from("a/b")]),
+        };
+        let bytes = encode_request(&request).unwrap();
+        assert!(decode_request(&bytes).is_ok());
+
+        // Junk after the buffer, its prefix unchanged.
+        let mut trailing = bytes.to_vec();
+        trailing.push(0xff);
+        assert!(decode_request(&trailing).is_err());
+
+        // Junk the enlarged prefix counts.
+        let mut counted = trailing.clone();
+        let len = counted.len() as u32;
+        counted[..BUFFER_SIZE_SIZE].copy_from_slice(&len.to_le_bytes());
+        let error = decode_request(&counted).unwrap_err();
+        assert!(error.contains("size prefix"), "{error}");
+
+        // The same for a message.
+        let bytes = encode_message(&Message::Changed(change()));
+        let mut counted = bytes.to_vec();
+        counted.push(0xff);
+        let len = counted.len() as u32;
+        counted[..BUFFER_SIZE_SIZE].copy_from_slice(&len.to_le_bytes());
+        assert!(decode_message(&counted).is_err());
     }
 
     /// A message small on the wire that would expand past
