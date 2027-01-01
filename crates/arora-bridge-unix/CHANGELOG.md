@@ -15,7 +15,9 @@ All notable changes to `arora-bridge-unix`. The format follows
   dropped beyond it.
 - The `dropped` message (kind 67): by key, the values a connection dropped
   since it opened, and the device's wall-clock time, sent before the next
-  `changed`; `UnixClient::dropped` keeps the latest (`Dropped`).
+  `changed`, never twice in a row while a `changed` waits; the counts carry
+  on across subscriptions. `UnixClient::dropped` keeps the latest
+  (`Dropped`, exported). A `max_queued` of 0 is read as 1, and logged.
 
 ## [0.1.0] - 2026-11-17
 

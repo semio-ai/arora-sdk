@@ -132,7 +132,7 @@ pub mod wire;
 #[cfg(unix)]
 pub use bridge::UnixBridge;
 #[cfg(unix)]
-pub use client::{Changes, UnixClient};
+pub use client::{Changes, Dropped, UnixClient};
 
 /// The stream's framing: each frame is one whole Arora Buffer, its length
 /// prefix included, as [`wire`] decodes it.

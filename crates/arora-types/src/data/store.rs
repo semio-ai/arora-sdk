@@ -243,7 +243,8 @@ pub enum Delivery {
   /// Queued, at most `max_queued` changes of the key per client: beyond it,
   /// the oldest not sent yet is dropped, and counted.
   Droppable {
-    /// The changes of the key a client may wait on.
+    /// The changes of the key a client may wait on. The newest always
+    /// waits until it is written, so 0 is read as 1.
     max_queued: u32,
   },
 }

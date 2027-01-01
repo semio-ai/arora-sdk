@@ -559,6 +559,10 @@ struct Pushes {
     dropped: BTreeMap<String, u64>,
     /// Whether a value was dropped since the last report.
     report: bool,
+    /// Whether the last message written was a report: the next one is then
+    /// a change, if one waits, so drops that go on cannot starve the
+    /// changes behind them.
+    reported: bool,
 }
 
 impl Pushes {
@@ -594,7 +598,13 @@ impl Pushes {
         changes: &broadcast::Sender<Arc<StateChange>>,
     ) {
         if prefixes.is_empty() {
+            // The drop counts are the connection's, not the subscription's:
+            // they carry on, and a report still due is still sent.
+            let dropped = std::mem::take(&mut self.dropped);
+            let report = self.report;
             *self = Self::default();
+            self.dropped = dropped;
+            self.report = report;
             return;
         }
         if self.changes.is_none() {
@@ -650,7 +660,14 @@ impl Pushes {
         self.received += 1;
         for key in change.set.keys().chain(&change.unset) {
             if !self.classes.contains_key(key) && Self::covered(&self.prefixes, key) {
-                self.classes.insert(key.clone(), deliveries.of(key));
+                let class = deliveries.of(key);
+                if class == (Delivery::Droppable { max_queued: 0 }) {
+                    log::warn!(
+                        "{}: Droppable {{ max_queued: 0 }} keeps its newest value waiting, as 1 does",
+                        key.path
+                    );
+                }
+                self.classes.insert(key.clone(), class);
             }
         }
         let classes = &self.classes;
@@ -688,6 +705,8 @@ impl Pushes {
                 let waiting = self.waiting.entry(key.clone()).or_default();
                 waiting.push_back(number);
                 let mut over = Vec::new();
+                // The value just queued always waits: a bound of 0 keeps it,
+                // as 1 does, or no client would ever be sent the key.
                 while waiting.len() > (max_queued as usize).max(1) {
                     over.extend(waiting.pop_front());
                 }
@@ -703,11 +722,15 @@ impl Pushes {
     /// Drop `key`'s value from the queued change numbered `number`, and
     /// count it.
     fn drop_value(&mut self, number: u64, key: &Key) {
-        let Some(at) = self.queue.iter().position(|(n, change, _, _)| {
-            *n == number && (change.set.contains_key(key) || change.unset.contains(key))
-        }) else {
+        // The queue is in the order of the changes' numbers: found by
+        // bisection, whatever the backlog beside the key.
+        let Ok(at) = self.queue.binary_search_by_key(&number, |(n, _, _, _)| *n) else {
             return;
         };
+        let change = &self.queue[at].1;
+        if !(change.set.contains_key(key) || change.unset.contains(key)) {
+            return;
+        }
         let (number, change, _, held) = self.queue.remove(at).expect("found");
         self.queued -= held;
         let classes = &self.classes;
@@ -727,14 +750,11 @@ impl Pushes {
     /// as fit in about [`BATCH`] bytes, or none when nothing waits.
     fn next_message(&mut self) -> Option<Box<[u8]>> {
         // The values dropped, first: what the client is about to be sent
-        // lacks them.
-        if self.report {
-            self.report = false;
-            let unix_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos() as u64);
-            return Some(wire::encode_dropped(unix_ns, &self.dropped));
+        // lacks them. Not twice in a row while a change waits, though.
+        if self.report && !self.reported {
+            return Some(self.take_report());
         }
+        self.reported = false;
         loop {
             // A key a new subscription queues rather than pushes newest only:
             // a queued value of it is newer than the one kept from before,
@@ -749,7 +769,7 @@ impl Pushes {
             });
             let oldest = self.queue.pop_front();
             if oldest.is_none() && self.newest.is_empty() {
-                return None;
+                return self.report.then(|| self.take_report());
             }
             let classes = &self.classes;
             let queued = |key: &Key| Self::queued_under(&self.prefixes, &self.latest, classes, key);
@@ -864,6 +884,18 @@ impl Pushes {
                 return Some(wire::encode_changed(&set, &unset));
             }
         }
+    }
+}
+
+impl Pushes {
+    /// The drop report due, written now.
+    fn take_report(&mut self) -> Box<[u8]> {
+        self.report = false;
+        self.reported = true;
+        let unix_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64);
+        wire::encode_dropped(unix_ns, &self.dropped)
     }
 }
 
@@ -1136,6 +1168,59 @@ mod tests {
             }
             other => panic!("a drop report, not {other:?}"),
         }
+    }
+
+    /// Drops that go on while a report is written do not starve the changes
+    /// behind it: after a report, a waiting change goes first.
+    #[test]
+    fn a_report_is_followed_by_a_change() {
+        let (changes, _) = broadcast::channel(BROADCAST);
+        let mut pushes = Pushes::default();
+        pushes.subscribe(vec!["".into()], vec![], &changes);
+        let deliveries = camera(Delivery::Droppable { max_queued: 1 });
+        for i in 0..3 {
+            assert!(!pushes.queue(step(i, 16), &deliveries));
+        }
+        let kind = |bytes: Box<[u8]>| match decode_message(&bytes).unwrap() {
+            Message::Dropped { .. } => "dropped",
+            Message::Changed(_) => "changed",
+            other => panic!("a push, not {other:?}"),
+        };
+        let mut kinds = Vec::new();
+        for i in 3..6 {
+            kinds.push(kind(pushes.next_message().expect("a push")));
+            // Another frame, and another drop, while that was written.
+            assert!(!pushes.queue(step(i, 16), &deliveries));
+        }
+        assert_eq!(kinds, ["dropped", "changed", "dropped"]);
+    }
+
+    /// The drop counts are the connection's: a client that unsubscribes and
+    /// subscribes again reads them carrying on, not from zero.
+    #[test]
+    fn drop_counts_outlive_a_subscription() {
+        let (changes, _) = broadcast::channel(BROADCAST);
+        let mut pushes = Pushes::default();
+        let deliveries = camera(Delivery::Droppable { max_queued: 1 });
+        let mut counts = Vec::new();
+        for _ in 0..2 {
+            pushes.subscribe(vec!["".into()], vec![], &changes);
+            for i in 0..3 {
+                assert!(!pushes.queue(step(i, 16), &deliveries));
+            }
+            match decode_message(&pushes.next_message().unwrap()).unwrap() {
+                Message::Dropped { counts: now, .. } => counts.push(now),
+                other => panic!("a drop report, not {other:?}"),
+            }
+            pushes.subscribe(vec![], vec![], &changes);
+        }
+        assert_eq!(
+            counts,
+            [
+                vec![("camera/frame".to_string(), 2)],
+                vec![("camera/frame".to_string(), 4)]
+            ]
+        );
     }
 
     /// A droppable key a client reads in time loses nothing and is reported
