@@ -15,7 +15,9 @@ All notable changes to `arora`. The format follows
 - The HAL's readings of a `Droppable` key that a later reading of the same
   step replaces are no longer merged away: the bridges are sent them, oldest
   first, ahead of the step's change, so a burst reaches each bridge's queue,
-  where what a slow client cannot keep is dropped and counted. The store
+  where what a slow client cannot keep is dropped and counted. Unsets count
+  as readings, a burst ending on the value the key held still ends there,
+  and a burst in the step a remote asks for data reaches it. The store
   still holds the newest; keys of the other classes are coalesced per step
   as before.
 
