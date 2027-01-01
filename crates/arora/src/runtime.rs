@@ -312,9 +312,11 @@ fn apply_sensors(
 /// them ahead of the step's change, so a burst reaches each bridge's queue
 /// and is dropped, and counted, there rather than merged away here.
 ///
-/// Returns the keys it took readings of: the store does not feed a write of
-/// the value a key holds, so a burst ending on it would end, for a remote, on
-/// the reading before ([`owe_last`] settles it from the store).
+/// Returns the keys it took readings of, each with whether the burst ended on
+/// an unset rather than a value: the store does not feed a write of the value
+/// a key holds, so a burst ending on it would end, for a remote, on the
+/// reading before ([`owe_last`] settles it from the store, which cannot tell
+/// a key set to nothing from an unset one).
 ///
 /// A step with a single reading has nothing replaced and costs nothing; the
 /// delivery of a key read more than once is asked of the store once.
@@ -322,9 +324,9 @@ fn take_superseded(
     store: &dyn DataStore,
     sensors: &mut [StateChange],
     superseded: &mut Vec<StateChange>,
-) -> Vec<Key> {
+) -> hashbrown::HashMap<Key, bool> {
     if sensors.len() < 2 {
-        return Vec::new();
+        return hashbrown::HashMap::new();
     }
     // Each key's last reading.
     let mut last: hashbrown::HashMap<Key, usize> = hashbrown::HashMap::new();
@@ -379,13 +381,21 @@ fn take_superseded(
             }
         }
     }
-    rank.into_keys().collect()
+    rank.into_keys()
+        .map(|key| {
+            let unset = last.get(&key).is_some_and(|&at| {
+                sensors[at].unset.contains(&key) && !sensors[at].set.contains_key(&key)
+            });
+            (key, unset)
+        })
+        .collect()
 }
 
 /// Owe the bridges the final state of each burst key that neither of the
 /// step's changes says anything of: the burst ended on the value the key held,
-/// which the store did not feed. The state is read from the store, so a
-/// value is copied only when it is owed, and a step that failed after taking
+/// which the store did not feed. An emptied key is sent as the burst ended it,
+/// a value set to nothing or an unset, since the store reads both as `None`.
+/// The state is read from the store, so a value is copied only when it is owed, and a step that failed after taking
 /// a burst resolves its keys against the store as the later step finds it. A
 /// key a change holds keeps what the change says of it, a later writer's
 /// value included.
@@ -393,26 +403,29 @@ fn owe_last(
     store: &dyn DataStore,
     out: &StateChange,
     reported: &mut StateChange,
-    owed: hashbrown::HashSet<Key>,
+    owed: hashbrown::HashMap<Key, bool>,
 ) {
     let said = |change: &StateChange, key: &Key| {
         change.set.contains_key(key) || change.unset.contains(key)
     };
-    let lacking: Vec<Key> = owed
+    let (lacking, unset): (Vec<Key>, Vec<bool>) = owed
         .into_iter()
-        .filter(|key| !said(out, key) && !said(reported, key))
-        .collect();
+        .filter(|(key, _)| !said(out, key) && !said(reported, key))
+        .unzip();
     if lacking.is_empty() {
         return;
     }
     let values = store.read(&lacking);
-    for (key, value) in lacking.into_iter().zip(values) {
+    for ((key, value), unset) in lacking.into_iter().zip(values).zip(unset) {
         match value {
             Some(value) => {
                 reported.set.insert(key, Some(value));
             }
-            None => {
+            None if unset => {
                 reported.unset.insert(key);
+            }
+            None => {
+                reported.set.insert(key, None);
             }
         }
     }
@@ -2985,6 +2998,34 @@ exports:
             audio_sent(&mut sent),
             [None, Some(Value::U32(1)), Some(Value::U32(2))]
         );
+    }
+
+    /// A remote holding a key set to nothing is sent it set to nothing again,
+    /// not unset, when a burst ends there: the store reads both as `None`.
+    #[test]
+    fn a_burst_ending_on_a_key_set_to_nothing_sets_it_to_nothing() {
+        let (mut arora, mut sent) = audio_device();
+        let key = Key::from("audio/frame");
+        for step in [Some(Value::U32(1)), None] {
+            arora.pending.sensors.push(StateChange {
+                set: [(key.clone(), step)].into(),
+                ..StateChange::new()
+            });
+            arora.step(FRAME).expect("step");
+        }
+        while sent.try_recv().is_ok() {}
+        arora.pending.sensors.extend([
+            StateChange::set("audio/frame", Value::U32(1)),
+            StateChange {
+                set: [(key.clone(), None)].into(),
+                ..StateChange::new()
+            },
+        ]);
+        arora.step(FRAME).expect("step");
+        let changes: Vec<StateChange> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        let last = changes.last().expect("a change");
+        assert_eq!(last.set.get(&key), Some(&None));
+        assert!(!last.unset.contains(&key), "set to nothing, not unset");
     }
 
     /// A bridge that does not apply delivery classes is sent a droppable

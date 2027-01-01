@@ -701,47 +701,58 @@ impl Pushes {
                 .collect();
             self.queue.push_back((number, change, wire, held));
             self.queued += held;
+            // The keys dropped from each queued change, so that a change
+            // losing several is filtered once.
+            let mut evicted: BTreeMap<u64, Vec<Key>> = BTreeMap::new();
             for (key, max_queued) in droppable {
                 let waiting = self.waiting.entry(key.clone()).or_default();
                 waiting.push_back(number);
-                let mut over = Vec::new();
                 // The value just queued always waits: a bound of 0 keeps it,
                 // as 1 does, or no client would ever be sent the key.
                 while waiting.len() > (max_queued as usize).max(1) {
-                    over.extend(waiting.pop_front());
+                    if let Some(oldest) = waiting.pop_front() {
+                        evicted.entry(oldest).or_default().push(key.clone());
+                    }
                 }
-                for oldest in over {
-                    self.drop_value(oldest, &key);
-                }
+            }
+            for (oldest, keys) in evicted {
+                self.drop_values(oldest, &keys);
             }
         }
         // One change larger than the cap alone still goes through.
         self.queue.len() > 1 && self.queued > UnixBridge::BACKLOG_BYTES
     }
 
-    /// Drop `key`'s value from the queued change numbered `number`, and
-    /// count it.
-    fn drop_value(&mut self, number: u64, key: &Key) {
+    /// Drop the values of `keys` from the queued change numbered `number`, and
+    /// count each.
+    fn drop_values(&mut self, number: u64, keys: &[Key]) {
         // The queue is in the order of the changes' numbers: found by
         // bisection, whatever the backlog beside the key.
         let Ok(at) = self.queue.binary_search_by_key(&number, |(n, _, _, _)| *n) else {
             return;
         };
         let change = &self.queue[at].1;
-        if !(change.set.contains_key(key) || change.unset.contains(key)) {
+        let dropped: HashSet<&Key> = keys
+            .iter()
+            .filter(|key| change.set.contains_key(*key) || change.unset.contains(*key))
+            .collect();
+        if dropped.is_empty() {
             return;
         }
+        let dropped: HashSet<Key> = dropped.into_iter().cloned().collect();
         let (number, change, _, held) = self.queue.remove(at).expect("found");
         self.queued -= held;
         let classes = &self.classes;
         let queued = |k: &Key| Self::queued_under(&self.prefixes, &self.latest, classes, k);
-        if let Some(rest) = only(change, |k| k != key && queued(k)) {
+        if let Some(rest) = only(change, |k| !dropped.contains(k) && queued(k)) {
             let held = wire::decoded_size(&rest, queued);
             let wire = size(&rest, queued);
             self.queued += held;
             self.queue.insert(at, (number, rest, wire, held));
         }
-        *self.dropped.entry(key.path.clone()).or_default() += 1;
+        for key in dropped {
+            *self.dropped.entry(key.path).or_default() += 1;
+        }
         self.report = true;
     }
 

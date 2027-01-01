@@ -230,7 +230,7 @@ pub struct Arora {
     // The keys whose burst a step took readings from and has not yet settled
     // with the bridges (`runtime::owe_last`): a failed step keeps them for
     // the next.
-    pub(crate) owed: hashbrown::HashSet<Key>,
+    pub(crate) owed: hashbrown::HashMap<Key, bool>,
     // The built-in clock: monotonic nanoseconds since start, advanced by each
     // step's `dt`. Published into the store's built-in keys each step, before any
     // behavior ticks; those writes travel outbound like any other change, so a
@@ -1694,7 +1694,7 @@ impl AroraBuilder {
             store_changes,
             unsent: StateChange::new(),
             superseded: Vec::new(),
-            owed: hashbrown::HashSet::new(),
+            owed: hashbrown::HashMap::new(),
             clock: Clock::starting_at(self.start_time),
             behavior_error: watch::Sender::new(None),
             task_runs,
