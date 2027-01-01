@@ -229,8 +229,9 @@ pub struct Arora {
     pub(crate) superseded: Vec<StateChange>,
     // The keys whose burst a step took readings from and has not yet settled
     // with the bridges (`runtime::owe_last`): a failed step keeps them for
-    // the next.
-    pub(crate) owed: hashbrown::HashMap<Key, bool>,
+    // the next. Each says how a reading written ended the key, unset or not,
+    // and is `None` until one is written.
+    pub(crate) owed: hashbrown::HashMap<Key, Option<bool>>,
     // The built-in clock: monotonic nanoseconds since start, advanced by each
     // step's `dt`. Published into the store's built-in keys each step, before any
     // behavior ticks; those writes travel outbound like any other change, so a

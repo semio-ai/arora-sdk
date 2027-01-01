@@ -292,11 +292,11 @@ fn publish_clock(store: &dyn DataStore, clock: &ClockValues) -> Result<(), Runti
 ///
 /// Each `owed` key a written reading names takes how that reading ends it, and
 /// only once it is written: a reading a failing step never reached leaves the
-/// key as the store holds it.
+/// key as it was, and the store's.
 fn apply_sensors(
     store: &dyn DataStore,
     sensors: Vec<StateChange>,
-    owed: &mut hashbrown::HashMap<Key, bool>,
+    owed: &mut hashbrown::HashMap<Key, Option<bool>>,
 ) -> Result<ReadKeys, RuntimeError> {
     let mut read = ReadKeys::new();
     for mut change in sensors {
@@ -324,7 +324,7 @@ fn apply_sensors(
         // Each owed key the written change names now ends as it says.
         for (key, unset) in keys {
             if let Some(ends) = owed.get_mut(&key) {
-                *ends = unset;
+                *ends = Some(unset);
             }
         }
     }
@@ -340,11 +340,9 @@ fn apply_sensors(
 /// them ahead of the step's change, so a burst reaches each bridge's queue
 /// and is dropped, and counted, there rather than merged away here.
 ///
-/// Returns the keys it took readings of, each with whether the burst ended on
-/// an unset rather than a value: the store does not feed a write of the value
-/// a key holds, so a burst ending on it would end, for a remote, on the
-/// reading before ([`owe_last`] settles it from the store, which cannot tell
-/// a key set to nothing from an unset one).
+/// Returns the keys it took readings of: the store does not feed a write of
+/// the value a key holds, so a burst ending on it would end, for a remote, on
+/// the reading before ([`owe_last`] settles it from the store).
 ///
 /// A step with a single reading has nothing replaced and costs nothing; the
 /// delivery of a key read more than once is asked of the store once.
@@ -352,9 +350,9 @@ fn take_superseded(
     store: &dyn DataStore,
     sensors: &mut [StateChange],
     superseded: &mut Vec<StateChange>,
-) -> hashbrown::HashMap<Key, bool> {
+) -> Vec<Key> {
     if sensors.len() < 2 {
-        return hashbrown::HashMap::new();
+        return Vec::new();
     }
     // Each key's last reading.
     let mut last: hashbrown::HashMap<Key, usize> = hashbrown::HashMap::new();
@@ -409,24 +407,14 @@ fn take_superseded(
             }
         }
     }
-    rank.into_keys()
-        .map(|key| {
-            let unset = ended_on_unset(&sensors[last[&key]], &key);
-            (key, unset)
-        })
-        .collect()
-}
-
-/// Whether `change` ends `key` unset: a store applies a change's sets before
-/// its unsets, so an unset wins over a set of the same key.
-fn ended_on_unset(change: &StateChange, key: &Key) -> bool {
-    change.unset.contains(key)
+    rank.into_keys().collect()
 }
 
 /// Owe the bridges the final state of each burst key that neither of the
 /// step's changes says anything of: the burst ended on the value the key held,
-/// which the store did not feed. An emptied key is sent as the burst ended it,
-/// a value set to nothing or an unset, since the store reads both as `None`.
+/// which the store did not feed. An emptied key is sent as the written reading
+/// ended it, a value set to nothing or an unset, since the store reads both as
+/// `None`; with no reading written, as an unset.
 /// The state is read from the store, so a value is copied only when it is owed, and a step that failed after taking
 /// a burst resolves its keys against the store as the later step finds it. A
 /// key a change holds keeps what the change says of it, a later writer's
@@ -435,12 +423,12 @@ fn owe_last(
     store: &dyn DataStore,
     out: &StateChange,
     reported: &mut StateChange,
-    owed: hashbrown::HashMap<Key, bool>,
+    owed: hashbrown::HashMap<Key, Option<bool>>,
 ) {
     let said = |change: &StateChange, key: &Key| {
         change.set.contains_key(key) || change.unset.contains(key)
     };
-    let (lacking, unset): (Vec<Key>, Vec<bool>) = owed
+    let (lacking, unset): (Vec<Key>, Vec<Option<bool>>) = owed
         .into_iter()
         .filter(|(key, _)| !said(out, key) && !said(reported, key))
         .unzip();
@@ -453,7 +441,7 @@ fn owe_last(
             Some(value) => {
                 reported.set.insert(key, Some(value));
             }
-            None if unset => {
+            None if unset.unwrap_or(true) => {
                 reported.unset.insert(key);
             }
             None => {
@@ -1171,7 +1159,9 @@ impl Arora {
             });
         if asked {
             let taken = take_superseded(&*self.store, &mut sensors, &mut self.superseded);
-            self.owed.extend(taken);
+            for key in taken {
+                self.owed.entry(key).or_insert(None);
+            }
         }
         let read = match apply_sensors(&*self.store, sensors, &mut self.owed) {
             Ok(read) => read,
@@ -3111,7 +3101,7 @@ exports:
         while sent.try_recv().is_ok() {}
         // What a step failing after a burst ending on a key set to nothing
         // leaves behind.
-        arora.owed.insert(key.clone(), false);
+        arora.owed.insert(key.clone(), Some(false));
         arora.pending.sensors.push(audio(None));
         arora.step(FRAME).expect("step");
         let changes: Vec<StateChange> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
@@ -3149,11 +3139,79 @@ exports:
     fn an_owed_key_is_restated_by_the_readings_written() {
         let store = SimpleDataStore::new();
         let key = Key::from("audio/frame");
-        let mut owed = hashbrown::HashMap::from([(key.clone(), false)]);
+        let mut owed = hashbrown::HashMap::from([(key.clone(), None)]);
         apply_sensors(&store, vec![audio(None)], &mut owed).expect("applied");
-        assert!(owed[&key], "ended unset");
+        assert_eq!(owed[&key], Some(true), "ended unset");
         apply_sensors(&store, vec![audio(Some(1))], &mut owed).expect("applied");
-        assert!(!owed[&key], "ended on a value");
+        assert_eq!(owed[&key], Some(false), "ended on a value");
+    }
+
+    /// A store that refuses the writes naming one key.
+    #[derive(Clone)]
+    struct RefusesKey(SimpleDataStore, Key);
+
+    impl DataStore for RefusesKey {
+        fn read(&self, keys: &[Key]) -> Vec<Option<Value>> {
+            self.0.read(keys)
+        }
+        fn write(&self, changes: StateChange) -> Result<(), arora_types::data::DataError> {
+            if changes.set.contains_key(&self.1) || changes.unset.contains(&self.1) {
+                return Err(arora_types::data::DataError::Other("refused".into()));
+            }
+            self.0.write(changes)
+        }
+        fn snapshot(&self) -> arora_types::data::State {
+            self.0.snapshot()
+        }
+        fn slot(&self, key: &Key) -> Box<dyn arora_types::data::Slot> {
+            self.0.slot(key)
+        }
+        fn subscribe(&self) -> arora_types::data::Subscription {
+            self.0.subscribe()
+        }
+        fn meta(&self, keys: &[Key]) -> Vec<Option<KeyMeta>> {
+            self.0.meta(keys)
+        }
+        fn clone_box(&self) -> Box<dyn DataStore> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// A burst whose last reading a refused write keeps from the store leaves
+    /// its keys unsettled: a marker is neither taken from the reading never
+    /// written nor lost from a reading written before.
+    #[test]
+    fn a_refused_write_leaves_the_owed_markers_as_they_were() {
+        let inner = SimpleDataStore::new();
+        inner
+            .set_prefix_meta(HashMap::from([(
+                "audio".to_string(),
+                KeyMeta::new().delivered(Delivery::Droppable { max_queued: 24 }),
+            )]))
+            .expect("meta");
+        let refused = Key::from("audio/refused");
+        let store = RefusesKey(inner, refused.clone());
+        let key = Key::from("audio/frame");
+        let burst = || {
+            vec![
+                audio(Some(1)),
+                StateChange::set(refused.clone(), Value::U32(0)),
+                audio(None),
+            ]
+        };
+        for (before, after) in [(None, None), (Some(false), Some(false))] {
+            let mut sensors = burst();
+            let mut superseded = Vec::new();
+            let mut owed = hashbrown::HashMap::new();
+            if let Some(flag) = before {
+                owed.insert(key.clone(), Some(flag));
+            }
+            for taken in take_superseded(&store, &mut sensors, &mut superseded) {
+                owed.entry(taken).or_insert(None);
+            }
+            apply_sensors(&store, sensors, &mut owed).expect_err("the write is refused");
+            assert_eq!(owed[&key], after);
+        }
     }
 
     /// A bridge that does not apply delivery classes asking for data has no
