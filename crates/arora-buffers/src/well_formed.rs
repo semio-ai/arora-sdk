@@ -78,6 +78,10 @@ struct Walk<'a> {
 const VALUE: usize = std::mem::size_of::<arora_types::value::Value>();
 /// What a decoded string takes, before its bytes.
 const STRING: usize = std::mem::size_of::<String>();
+/// What a decoded map's field takes, before its name's bytes and its value:
+/// the field itself, which holds a copy of its name, beside the map's entry
+/// of it under the key.
+const MAP_FIELD: usize = std::mem::size_of::<arora_types::keyvalue::KeyValueField>();
 
 impl<'a> Walk<'a> {
     fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
@@ -118,14 +122,15 @@ impl<'a> Walk<'a> {
         self.skip(ALIGNMENT - self.at % ALIGNMENT)
     }
 
-    fn string(&mut self) -> Result<(), String> {
+    /// A string; its length in bytes.
+    fn string(&mut self) -> Result<usize, String> {
         let len = self.u32()?;
         self.spend(STRING)?;
         let at = self.at;
         let bytes = self.take(len)?;
         self.spend(len)?;
         std::str::from_utf8(bytes)
-            .map(drop)
+            .map(|_| len)
             .map_err(|_| format!("a string is not UTF-8, at byte {at}"))
     }
 
@@ -152,7 +157,7 @@ impl<'a> Walk<'a> {
             TYPE_U16 | TYPE_I16 => self.skip(2),
             TYPE_U32 | TYPE_I32 | TYPE_F32 => self.skip(4),
             TYPE_U64 | TYPE_I64 | TYPE_F64 => self.skip(8),
-            TYPE_STRING => self.string(),
+            TYPE_STRING => self.string().map(drop),
             TYPE_UUID => self.skip(16),
             TYPE_STRUCTURE => {
                 self.skip(16)?;
@@ -171,7 +176,9 @@ impl<'a> Walk<'a> {
             TYPE_MAP => {
                 self.skip(16)?;
                 for _ in 0..self.u32()? {
-                    self.string()?;
+                    // The key, and the field's own copy of the name.
+                    let name = self.string()?;
+                    self.spend(MAP_FIELD + name)?;
                     self.skip(16)?;
                     self.value(depth)?;
                 }
@@ -202,7 +209,7 @@ impl<'a> Walk<'a> {
             return self.spend(len);
         }
         match ty {
-            TYPE_STRING => (0..count).try_for_each(|_| self.string()),
+            TYPE_STRING => (0..count).try_for_each(|_| self.string().map(drop)),
             // The structures' id, then each one's fields.
             TYPE_STRUCTURE => {
                 self.skip(16)?;
@@ -412,6 +419,25 @@ mod tests {
         let last = buffer.len() - 1;
         buffer[last] = 0xff;
         assert!(well_formed(&buffer).unwrap_err().contains("not UTF-8"));
+    }
+
+    /// A map's field takes its name twice, and a field's own storage: many
+    /// short names count for what they hold.
+    #[test]
+    fn a_maps_fields_count_their_storage() {
+        let fields = 1000;
+        let mut map = KeyValue::new_with_id(id(1));
+        for n in 0..fields {
+            map.set_field(KeyValueField::new_with_id_and_option(
+                format!("{n:04}"),
+                id(2),
+                Some(Value::U8(1)),
+            ));
+        }
+        let bytes = serialize(&Value::KeyValue(map));
+        let exact = VALUE + fields * (STRING + 4 + MAP_FIELD + 4 + VALUE);
+        well_formed_within(&bytes, exact).expect("fits its storage");
+        assert!(well_formed_within(&bytes, exact - 1).is_err());
     }
 
     /// A buffer within its size limit can decode to far more: an array of

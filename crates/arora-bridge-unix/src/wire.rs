@@ -112,9 +112,10 @@ pub enum Message {
 }
 
 /// Encode a request. Fails on [`BridgeOp::ListMethods`], which
-/// [`BridgeOp::DescribeMethods`] supersedes, and on a request that would
-/// take more than [`MAX_MESSAGE_LEN`]: the device would close the connection
-/// on it, with every other request in flight.
+/// [`BridgeOp::DescribeMethods`] supersedes, and on a request the device
+/// would not accept (longer than [`MAX_MESSAGE_LEN`], or decoding to more
+/// than [`MAX_DECODED_LEN`]): it would close the connection on it, with every
+/// other request in flight.
 pub fn encode_request(request: &Request) -> Result<Box<[u8]>, String> {
     let mut w = BufferWriter::new();
     match request {
@@ -177,15 +178,23 @@ pub fn encode_request(request: &Request) -> Result<Box<[u8]>, String> {
         },
     }
     let bytes = w.finalize();
-    if bytes.len() > MAX_MESSAGE_LEN {
-        return Err(too_long(bytes.len()));
-    }
+    accepted(&bytes)?;
     Ok(bytes)
 }
 
-/// The error of a message of `len` bytes that no peer accepts.
-fn too_long(len: usize) -> String {
-    format!("the message takes {len} bytes, more than the {MAX_MESSAGE_LEN} a message may")
+/// Whether a peer accepts `bytes`, a whole message: it is no longer than
+/// [`MAX_MESSAGE_LEN`] and would decode to no more than [`MAX_DECODED_LEN`].
+/// A peer closes the connection on a message that fails either, so none is
+/// written.
+fn accepted(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_MESSAGE_LEN {
+        return Err(format!(
+            "the message takes {} bytes, more than the {MAX_MESSAGE_LEN} a message may",
+            bytes.len()
+        ));
+    }
+    well_formed_within(bytes, MAX_DECODED_LEN)
+        .map_err(|_| format!("the message would take more than {MAX_DECODED_LEN} bytes decoded"))
 }
 
 /// Encode a message.
@@ -226,16 +235,16 @@ pub(crate) fn encode_dropped(
     w.finalize()
 }
 
-/// Encode the answer to request `id`. A result that would take more than
-/// [`MAX_MESSAGE_LEN`] is answered by an error saying so, since the client
-/// closes the connection on a longer message, with every other request in
+/// Encode the answer to request `id`. A result a client would not accept
+/// (see [`accepted`]) is answered by an error saying why, since the client
+/// closes the connection on such a message, with every other request in
 /// flight.
 pub(crate) fn encode_answer(id: u32, result: &Result<CallResult, String>) -> Box<[u8]> {
     let bytes = encode_result(id, result);
-    if bytes.len() <= MAX_MESSAGE_LEN {
-        return bytes;
+    match accepted(&bytes) {
+        Ok(()) => bytes,
+        Err(reason) => encode_result(id, &Err(reason)),
     }
-    encode_result(id, &Err(too_long(bytes.len())))
 }
 
 fn encode_result(id: u32, result: &Result<CallResult, String>) -> Box<[u8]> {
@@ -524,7 +533,13 @@ fn decoded(value: &Value) -> usize {
             Value::KeyValue(kv) => kv
                 .fields
                 .values()
-                .map(|f| STRING + f.name.len() + 16 + f.value.as_deref().map_or(0, decoded))
+                // The entry's key and the field's own name, and the field.
+                .map(|f| {
+                    STRING
+                        + 2 * f.name.len()
+                        + std::mem::size_of::<arora_types::keyvalue::KeyValueField>()
+                        + f.value.as_deref().map_or(0, decoded)
+                })
                 .sum(),
             _ => 0,
         }
@@ -961,6 +976,32 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.contains("a message may"), "{error}");
+
+        // Small on the wire, too large decoded: a byte an element on the
+        // wire, a whole `Value` each decoded.
+        let units = Value::ArrayValue(vec![Value::Unit; MAX_DECODED_LEN / 16]);
+        let answer = encode_answer(
+            8,
+            &Ok(CallResult {
+                ret: units.clone(),
+                mutated: vec![],
+            }),
+        );
+        assert!(answer.len() < 200, "{} bytes", answer.len());
+        match decode_message(&answer).unwrap() {
+            Message::Answer { id: 8, result } => {
+                assert!(result.unwrap_err().contains("decoded"));
+            }
+            other => panic!("not the error answer: {other:?}"),
+        }
+        let mut change = StateChange::new();
+        change.set.insert(Key::from("units"), Some(units));
+        let error = encode_request(&Request::Op {
+            id: 2,
+            op: BridgeOp::Update(change),
+        })
+        .unwrap_err();
+        assert!(error.contains("decoded"), "{error}");
     }
 
     /// Every truncation and every single-byte corruption of valid messages is
