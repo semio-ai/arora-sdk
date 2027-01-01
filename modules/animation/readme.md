@@ -210,6 +210,35 @@ first is there; after 30 s with no new answer acknowledged; and once the
 driver was replaced or released. A client whose module does not describe the
 function opens a new contact.
 
+## Following a paused pose
+
+Check for both `follow_pose` and `follow_joint` before enabling this path.
+A client with a live heartbeat sends `follow_pose(driver, acknowledged,
+sequence, inputs, profile)`. Echo the latest heartbeat answer. Number each
+new pose from 1 upward for that driver. Supply up to 256 distinct inputs,
+each with a triple of destination, speed cap and acceleration in the joint's
+units. A newer pose replaces the previous one.
+
+Repeat the same sequence to check progress. The result is 0 for a refused
+or interrupted request, 1 while commanding motion and 2 when the follower
+has no further commands. To stop, send an empty pose with a new sequence
+and keep the graph running until the stop completes. Check actual rest
+from joint feedback before releasing the device.
+
+In the device graph, after `step_values` and the animation scatter, call
+`follow_joint(input, measured, dt_ns)` once per participating scalar f64
+joint. Scatter the returned single value to that input. A Unit leaves it
+untouched. Only inputs sampled in the last tick accept a destination.
+Bind only inputs the client may control.
+
+A driver change, release or heartbeat expiry cancels the old destination.
+The follower also cancels a pose if a joint stops reporting or feedback
+stands still for 250 ms with a command outstanding. A skipped graph tick
+discards the old velocity. After an interruption, use a fresh heartbeat
+answer and a new pose. The follower needs a running graph and reliable
+feedback. It cannot detect a controller's protective stop, check for
+collisions or serve as an emergency stop.
+
 ## Records
 
 Every record derives its schema and value form in Rust. A field holding a

@@ -15,6 +15,8 @@
 mod convert;
 mod driver;
 mod ease;
+mod follow;
+pub use follow::{follow_contract, FollowContract};
 #[cfg(feature = "module-dir")]
 pub mod module_dir;
 mod records;
@@ -209,7 +211,8 @@ pub fn exports(state: AnimationModule) -> Vec<AroraFunction> {
     let state = shared::Shared::new(state);
     let mut functions = animation_contract::exports(state.clone());
     functions.extend(driver_contract::exports(state.clone()));
-    functions.extend(ease_contract::exports(state));
+    functions.extend(ease_contract::exports(state.clone()));
+    functions.extend(follow_contract::exports(state));
     functions
 }
 
@@ -487,5 +490,23 @@ pub mod animation {
         #[param(id = "76697a69-6a00-0000-0f25-000000000002")] successor: String,
     ) -> bool {
         guest(|a| DriverContract::recover_driver(a, driver, successor))
+    }
+    #[export(id = "76697a69-6a00-0000-0f00-000000000026")]
+    pub fn follow_pose(
+        #[param(id = "76697a69-6a00-0000-0f26-000000000001")] driver: String,
+        #[param(id = "76697a69-6a00-0000-0f26-000000000002")] acknowledged: u64,
+        #[param(id = "76697a69-6a00-0000-0f26-000000000003")] sequence: u64,
+        #[param(id = "76697a69-6a00-0000-0f26-000000000004")] inputs: Vec<String>,
+        #[param(id = "76697a69-6a00-0000-0f26-000000000005")] profile: Vec<f64>,
+    ) -> u32 {
+        guest(|a| FollowContract::follow_pose(a, driver, acknowledged, sequence, inputs, profile))
+    }
+    #[export(id = "76697a69-6a00-0000-0f00-000000000027")]
+    pub fn follow_joint(
+        #[param(id = "76697a69-6a00-0000-0f27-000000000001")] input: String,
+        #[param(id = "76697a69-6a00-0000-0f27-000000000002")] measured: f64,
+        #[param(id = "76697a69-6a00-0000-0f27-000000000003")] dt_ns: u64,
+    ) -> StepValues {
+        guest(|a| FollowContract::follow_joint(a, input, measured, dt_ns))
     }
 }

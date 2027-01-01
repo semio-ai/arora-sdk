@@ -13,7 +13,8 @@ pub struct AnimationModule {
     clock: Option<i64>,
     // Bakes preserve 1.x number widths too; the engine's bake returns scalars.
     narrow: HashMap<u32, Vec<bool>>,
-    drivers: Drivers,
+    pub(crate) drivers: Drivers,
+    pub(crate) motion: follow::Motion,
 }
 
 /// A time the interface carries unsigned, in the engine's signed
@@ -48,6 +49,10 @@ impl AnimationModule {
                 }
             }
         }
+        // The device adds exactly dt to its clock every tick. A gap here
+        // means the stepping graph itself missed ticks.
+        self.motion
+            .begin_tick(self.drivers.contact(), last, now - last != dt);
         self.engine.step(now, dt)
     }
 

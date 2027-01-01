@@ -1,0 +1,317 @@
+//! Device-clock checks with the actual module contracts, without a transport.
+use arora_animation_module::{AnimationContract, AnimationModule, DriverContract, FollowContract};
+use arora_types::value::Value;
+
+const DT: u64 = 10_000_000;
+fn beat(m: &mut AnimationModule, n: u64) {
+    assert_eq!(
+        m.heartbeat("page".into(), n, n - 1, vec![], 1_000_000_000, 300_000_000),
+        n
+    );
+}
+fn begin() -> AnimationModule {
+    let mut m = AnimationModule::new();
+    beat(&mut m, 1);
+    m.step_values(DT, None);
+    m.follow_joint("pan".into(), 0., DT);
+    m
+}
+fn send(m: &mut AnimationModule, ack: u64, n: u64, goal: Option<f64>) -> u32 {
+    let (keys, spec) =
+        goal.map_or_else(Default::default, |x| (vec!["pan".into()], vec![x, 1.5, 4.]));
+    m.follow_pose("page".into(), ack, n, keys, spec)
+}
+fn step(m: &mut AnimationModule, at: f64) -> Option<f64> {
+    m.step_values(DT, None);
+    let Value::ArrayValue(values) = m.follow_joint("pan".into(), at, DT).values else {
+        panic!()
+    };
+    match values[0] {
+        Value::F64(x) => Some(x),
+        Value::Unit => None,
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn replaces_a_destination_and_brakes_even_if_an_old_command_arrives() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(2.)), 1);
+    let mut at = 0.;
+    for _ in 0..22 {
+        at = step(&mut m, at).unwrap();
+    }
+    assert_eq!(send(&mut m, 1, 2, Some(-1.)), 1);
+    for _ in 0..40 {
+        at = step(&mut m, at).unwrap();
+    }
+    let before = at;
+    assert_eq!(send(&mut m, 1, 3, None), 1);
+    assert_eq!(send(&mut m, 1, 2, Some(-1.)), 0);
+    for _ in 0..30 {
+        if let Some(next) = step(&mut m, at) {
+            assert!(next <= at && at - next <= 0.015);
+            at = next;
+        }
+    }
+    assert!(at < before && at > -0.5);
+    assert_eq!(step(&mut m, at), None);
+    assert_eq!(send(&mut m, 1, 3, None), 2);
+}
+
+#[test]
+fn held_joint_discards_its_target_on_expiry_and_requires_a_fresh_answer() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(0.8)), 1);
+    let mut held = 0.;
+    for _ in 0..120 {
+        if let Some(pos) = step(&mut m, 0.) {
+            held = pos;
+        }
+    }
+    assert_eq!(held, 0.);
+    assert_eq!(send(&mut m, 1, 2, Some(0.8)), 0);
+    beat(&mut m, 2);
+    beat(&mut m, 3);
+    assert_eq!(send(&mut m, 1, 2, Some(0.8)), 0);
+    assert_eq!(step(&mut m, 0.), None);
+    assert_eq!(send(&mut m, 3, 3, Some(-0.8)), 1);
+    assert!(step(&mut m, 0.).unwrap() < 0.);
+}
+
+#[test]
+fn releasing_a_driver_cancels_a_held_target() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(1.)), 1);
+    for _ in 0..15 {
+        step(&mut m, 0.);
+    }
+    assert!(m.release_driver("page".into()));
+    assert_eq!(step(&mut m, 0.), Some(0.));
+    assert_eq!(step(&mut m, 0.), None);
+}
+
+#[test]
+fn completes_at_the_goal_without_overshoot_or_exceeding_the_profile() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(0.8)), 1);
+    let mut at = 0.;
+    let mut speed: f64 = 0.;
+    for tick in 1..200 {
+        if tick % 25 == 0 {
+            beat(&mut m, 1 + tick / 25);
+        }
+        if let Some(next) = step(&mut m, at) {
+            let v = (next - at) / 0.01;
+            assert!(
+                (v - speed).abs() < 0.04001,
+                "acceleration at {tick}: {speed} -> {v}"
+            );
+            assert!(
+                (0.0..=1.50001).contains(&v) && next <= 0.8,
+                "position {next} speed {v}"
+            );
+            at = next;
+            speed = v;
+        }
+    }
+    assert_eq!(at, 0.8);
+    assert_eq!(send(&mut m, 8, 1, Some(0.8)), 2);
+}
+
+#[test]
+fn refuses_a_pose_if_the_live_graph_does_not_sample_it() {
+    let mut m = begin();
+    m.step_values(DT, None);
+    assert_eq!(send(&mut m, 1, 1, Some(0.8)), 0);
+    assert_eq!(step(&mut m, 0.), None);
+    assert_eq!(send(&mut m, 1, 2, Some(f64::NAN)), 0);
+    assert_eq!(step(&mut m, 0.), None);
+}
+
+#[test]
+fn a_moving_servo_that_trails_by_three_ticks_never_gets_a_reverse_command_on_stop() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(1.)), 1);
+    let mut history = vec![0.; 4];
+    for _ in 0..25 {
+        history.push(step(&mut m, history[history.len() - 4]).unwrap());
+    }
+    assert_eq!(send(&mut m, 1, 2, None), 1);
+    for _ in 0..40 {
+        if let Some(next) = step(&mut m, history[history.len() - 4]) {
+            assert!(next >= *history.last().unwrap());
+            history.push(next);
+        }
+    }
+    assert!(history.last().unwrap() < &0.4);
+    assert_eq!(step(&mut m, *history.last().unwrap()), None);
+}
+
+#[test]
+fn a_stalled_arm_requires_a_fresh_destination_even_with_live_heartbeats() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(1.)), 1);
+    let mut last = None;
+    for tick in 1..=50 {
+        if tick % 10 == 0 {
+            beat(&mut m, 1 + tick / 10);
+        }
+        if let Some(pos) = step(&mut m, 0.) {
+            last = Some(pos);
+        }
+    }
+    assert_eq!(last, Some(0.));
+    assert_eq!(step(&mut m, 0.001), None);
+    assert_eq!(send(&mut m, 6, 1, Some(1.)), 0);
+    // A delivery which already left the page before the stall.
+    assert_eq!(send(&mut m, 1, 2, Some(1.)), 0);
+    assert_eq!(send(&mut m, 6, 3, Some(-1.)), 1);
+    assert!(step(&mut m, 0.).unwrap() < 0.);
+}
+
+#[test]
+fn a_graph_restart_or_clock_stall_never_extrapolates_old_velocity() {
+    for elapsed in [3 * DT, 1_200_000_000] {
+        let mut m = begin();
+        assert_eq!(send(&mut m, 1, 1, Some(1.)), 1);
+        let mut at = 0.;
+        for _ in 0..20 {
+            at = step(&mut m, at).unwrap();
+        }
+        let dt = if elapsed < 1_000_000_000 { DT } else { elapsed };
+        m.step_values(dt, Some(21 * DT + elapsed));
+        assert_eq!(
+            m.follow_joint("pan".into(), at, dt).values,
+            Value::ArrayValue(vec![Value::F64(at)])
+        );
+        assert_eq!(step(&mut m, at), None);
+        assert_eq!(send(&mut m, 1, 2, Some(1.)), 0);
+    }
+}
+
+#[test]
+fn a_missing_joint_cannot_reappear_with_an_old_destination() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(0.5)), 1);
+    let at = step(&mut m, 0.).unwrap();
+    m.step_values(DT, None);
+    assert_eq!(step(&mut m, at), None);
+    assert_eq!(send(&mut m, 1, 1, Some(0.5)), 0);
+    assert_eq!(send(&mut m, 1, 2, None), 2);
+}
+
+#[test]
+fn another_driver_inherits_no_target_or_braking_write() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(0.5)), 1);
+    let at = step(&mut m, 0.).unwrap();
+    assert_eq!(
+        m.heartbeat("second".into(), 1, 0, vec![], 1_000_000_000, 300_000_000),
+        1
+    );
+    assert_eq!(step(&mut m, at), None);
+    assert_eq!(send(&mut m, 1, 2, Some(0.5)), 0);
+    assert_eq!(
+        m.follow_pose("second".into(), 1, 1, vec!["pan".into()], vec![-1., 1., 3.]),
+        1
+    );
+    assert!(step(&mut m, at).unwrap() < at);
+}
+
+#[test]
+fn a_low_speed_cap_applies_even_inside_the_final_approach() {
+    let mut m = begin();
+    assert_eq!(
+        m.follow_pose(
+            "page".into(),
+            1,
+            1,
+            vec!["pan".into()],
+            vec![0.03, 0.1, 10.]
+        ),
+        1
+    );
+    let mut at = 0.;
+    for _ in 0..100 {
+        if let Some(next) = step(&mut m, at) {
+            assert!((next - at).abs() <= 0.00100001);
+            at = next;
+        }
+    }
+    assert_eq!(at, 0.03);
+}
+
+#[test]
+fn a_moving_joint_brakes_on_loss_and_stays_stopped_after_recovery() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(5.)), 1);
+    let mut at = 0.;
+    for _ in 0..99 {
+        at = step(&mut m, at).unwrap();
+    }
+    let before = at;
+    for _ in 0..32 {
+        if let Some(next) = step(&mut m, at) {
+            assert!(next >= at);
+            at = next;
+        }
+    }
+    assert!(at > before && at < before + 0.45);
+    beat(&mut m, 2);
+    beat(&mut m, 3);
+    assert_eq!(send(&mut m, 3, 1, Some(5.)), 0);
+    assert_eq!(send(&mut m, 1, 2, Some(5.)), 0);
+    assert_eq!(step(&mut m, at), None);
+    assert_eq!(send(&mut m, 3, 3, Some(-1.)), 1);
+    assert!(step(&mut m, at).unwrap() < at);
+}
+
+#[test]
+fn losing_one_measurement_cancels_the_whole_pose() {
+    let mut m = begin();
+    m.follow_joint("tilt".into(), 0., DT);
+    assert_eq!(
+        m.follow_pose(
+            "page".into(),
+            1,
+            1,
+            vec!["pan".into(), "tilt".into()],
+            vec![1., 1.5, 4., 1., 1.5, 4.]
+        ),
+        1
+    );
+    m.step_values(DT, None);
+    assert_eq!(
+        m.follow_joint("pan".into(), f64::NAN, DT).values,
+        Value::ArrayValue(vec![Value::Unit])
+    );
+    assert_eq!(
+        m.follow_joint("tilt".into(), 0.2, DT).values,
+        Value::ArrayValue(vec![Value::F64(0.2)])
+    );
+    assert_eq!(step(&mut m, 0.), None);
+    assert_eq!(send(&mut m, 1, 1, Some(1.)), 0);
+}
+
+#[test]
+fn the_final_step_respects_a_tiny_speed_limit_and_a_zero_duration() {
+    let mut m = begin();
+    assert_eq!(
+        m.follow_pose(
+            "page".into(),
+            1,
+            1,
+            vec!["pan".into()],
+            vec![0.000009, 0.0001, 1.]
+        ),
+        1
+    );
+    m.step_values(0, None);
+    assert_eq!(
+        m.follow_joint("pan".into(), 0., 0).values,
+        Value::ArrayValue(vec![Value::F64(0.)])
+    );
+    let next = step(&mut m, 0.).unwrap();
+    assert!(next > 0. && next <= 0.000001);
+}

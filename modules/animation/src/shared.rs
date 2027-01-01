@@ -69,3 +69,8 @@ forward!(DriverContract {
 forward!(EaseContract {
     ease_to_rest(player: u32, duration_ns: u64) -> u32;
 });
+
+forward!(FollowContract {
+    follow_pose(driver: String, acknowledged: u64, sequence: u64, inputs: Vec<String>, profile: Vec<f64>) -> u32;
+    follow_joint(input: String, measured: f64, dt_ns: u64) -> StepValues;
+});

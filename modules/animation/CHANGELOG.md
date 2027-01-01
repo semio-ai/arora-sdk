@@ -8,6 +8,9 @@ All notable changes to `arora-animation-module`. The format follows
 
 ### Added
 
+- `follow_pose` and `follow_joint` let the device follow the newest paused
+  pose on its own clock and brake on cancellation or loss of driver contact.
+
 - `@arora/animation` 3.1.0: the contact between the module and the remote
   client that drives its players, on the module's clock. `heartbeat` takes
   the client's beat, the last answer it received, the players it drives, a
