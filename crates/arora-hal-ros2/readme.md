@@ -27,6 +27,21 @@ The device serves the open local bridge on `ws://127.0.0.1:9000`
 ([`arora-bridge-ws`](../arora-bridge-ws/README.md)), where any local client
 lists its keys and writes its inputs.
 
+## Position controller limitations
+
+Do not drive physical Universal Robots arms through this HAL. The built-in
+`ur3` and `ur5` topics expose no joint position commands. The HAL refuses
+outbound `Float64MultiArray` topics for these model families, including topic
+overrides. A custom configuration with an absent or different `model_family`
+falls outside that check. Installing an animation module does not update an
+existing HAL binary.
+
+The array carries only changed joints in alphabetical ROS name order.
+A forward position controller expects every joint in its configured order.
+On a UR arm, the two orders exchange base and elbow. The HAL also lacks
+protective-stop and power-loss feedback, so playback can continue while an
+arm is stopped and move it on recovery without a fresh command.
+
 ## How topics become keys
 
 `Ros2Hal::new(config)` builds the HAL from a `ROS2RobotConfig`: a list of
@@ -69,8 +84,8 @@ A JSON file deserializes to `ROS2RobotConfig`:
       "mapping": { "JointState": { "conversion": "Standard" } }
     },
     {
-      "name": "/forward_position_controller/commands",
-      "message_type": "std_msgs/Float64MultiArray",
+      "name": "/joint_commands",
+      "message_type": "sensor_msgs/JointState",
       "direction": "Publish",
       "mapping": { "JointState": { "conversion": "Standard" } }
     }
