@@ -112,7 +112,9 @@ pub enum Message {
 }
 
 /// Encode a request. Fails on [`BridgeOp::ListMethods`], which
-/// [`BridgeOp::DescribeMethods`] supersedes.
+/// [`BridgeOp::DescribeMethods`] supersedes, and on a request that would
+/// take more than [`MAX_MESSAGE_LEN`]: the device would close the connection
+/// on it, with every other request in flight.
 pub fn encode_request(request: &Request) -> Result<Box<[u8]>, String> {
     let mut w = BufferWriter::new();
     match request {
@@ -174,7 +176,16 @@ pub fn encode_request(request: &Request) -> Result<Box<[u8]>, String> {
             }
         },
     }
-    Ok(w.finalize())
+    let bytes = w.finalize();
+    if bytes.len() > MAX_MESSAGE_LEN {
+        return Err(too_long(bytes.len()));
+    }
+    Ok(bytes)
+}
+
+/// The error of a message of `len` bytes that no peer accepts.
+fn too_long(len: usize) -> String {
+    format!("the message takes {len} bytes, more than the {MAX_MESSAGE_LEN} a message may")
 }
 
 /// Encode a message.
@@ -215,8 +226,19 @@ pub(crate) fn encode_dropped(
     w.finalize()
 }
 
-/// Encode the answer to request `id`.
+/// Encode the answer to request `id`. A result that would take more than
+/// [`MAX_MESSAGE_LEN`] is answered by an error saying so, since the client
+/// closes the connection on a longer message, with every other request in
+/// flight.
 pub(crate) fn encode_answer(id: u32, result: &Result<CallResult, String>) -> Box<[u8]> {
+    let bytes = encode_result(id, result);
+    if bytes.len() <= MAX_MESSAGE_LEN {
+        return bytes;
+    }
+    encode_result(id, &Err(too_long(bytes.len())))
+}
+
+fn encode_result(id: u32, result: &Result<CallResult, String>) -> Box<[u8]> {
     let mut w = BufferWriter::new();
     match result {
         Ok(result) => {
@@ -910,6 +932,35 @@ mod tests {
                 &error[..200.min(error.len())]
             );
         }
+    }
+
+    /// A result too large for one message is answered by an error, and a
+    /// request too large is not encoded, so neither closes a connection.
+    #[test]
+    fn a_message_over_the_limit_is_never_encoded() {
+        let large = Value::ArrayU8(vec![0; MAX_MESSAGE_LEN]);
+        let answer = encode_answer(
+            7,
+            &Ok(CallResult {
+                ret: large.clone(),
+                mutated: vec![],
+            }),
+        );
+        assert!(answer.len() < 200, "{} bytes", answer.len());
+        match decode_message(&answer).unwrap() {
+            Message::Answer { id: 7, result } => {
+                assert!(result.unwrap_err().contains("bytes"));
+            }
+            other => panic!("not the error answer: {other:?}"),
+        }
+        let mut change = StateChange::new();
+        change.set.insert(Key::from("big"), Some(large));
+        let error = encode_request(&Request::Op {
+            id: 1,
+            op: BridgeOp::Update(change),
+        })
+        .unwrap_err();
+        assert!(error.contains("a message may"), "{error}");
     }
 
     /// Every truncation and every single-byte corruption of valid messages is
