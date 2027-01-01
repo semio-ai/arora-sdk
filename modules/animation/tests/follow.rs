@@ -640,3 +640,99 @@ fn arrival_stall_and_stop_are_independent_of_joint_units() {
         }
     }
 }
+
+#[test]
+fn a_parked_joint_brakes_its_moving_neighbor_without_reversing_it() {
+    let mut m = begin();
+    m.follow_joint("tilt".into(), 0., DT);
+    assert_eq!(
+        m.follow_pose(
+            "page".into(),
+            1,
+            1,
+            vec!["pan".into(), "tilt".into()],
+            vec![3., 1.5, 4., 0.0005, 1.5, 4.]
+        ),
+        1
+    );
+    let mut history = vec![0.; 3];
+    let mut speed = 0.;
+    let mut held = false;
+    for tick in 1..=70 {
+        let at = *history.last().unwrap();
+        let next = step(&mut m, history[history.len() - 3]).unwrap_or(at);
+        let v = (next - at) / 0.01;
+        assert!(
+            v >= 0. && (v - speed).abs() <= 0.04001,
+            "tick {tick}: {speed} -> {v}"
+        );
+        history.push(next);
+        speed = v;
+        let tilt = m.follow_joint("tilt".into(), 0., DT).values;
+        if !held && send(&mut m, 1, 1, None) == 0 {
+            assert_eq!(tilt, Value::ArrayValue(vec![Value::F64(0.)]));
+            assert!(speed > 0.5);
+            held = true;
+        }
+    }
+    assert!(held);
+    assert_eq!(speed, 0.);
+    assert_eq!(send(&mut m, 1, 1, None), 0);
+    assert_eq!(send(&mut m, 1, 2, Some(1.)), 0);
+}
+
+#[test]
+fn a_lower_cap_allows_only_the_speed_carried_during_deceleration() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(3.)), 1);
+    let mut history = vec![0.; 3];
+    let mut speed = 0.;
+    for tick in 1..=90 {
+        if tick == 50 {
+            assert!(speed > 0.5);
+            assert_eq!(
+                m.follow_pose("page".into(), 1, 2, vec!["pan".into()], vec![3., 0.2, 4.]),
+                1
+            );
+        }
+        let measured = history[history.len() - 3];
+        let next = step(&mut m, measured).unwrap();
+        let v = (next - history.last().unwrap()) / 0.01;
+        assert!(
+            v >= 0. && (v - speed).abs() <= 0.04001,
+            "tick {tick}: {speed} -> {v}"
+        );
+        if tick >= 50 {
+            assert!(next - measured <= 0.06 * speed.max(0.2));
+        }
+        if tick >= 65 {
+            assert!(v <= 0.20001);
+        }
+        speed = v;
+        history.push(next);
+    }
+    assert_eq!(send(&mut m, 1, 2, None), 1);
+}
+
+#[test]
+fn even_perfect_tracking_reserves_room_for_a_feedback_freeze() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(3.)), 1);
+    let mut at = 0.;
+    let mut speed = 0.;
+    for _ in 0..50 {
+        let next = step(&mut m, at).unwrap();
+        speed = (next - at) / 0.01;
+        at = next;
+    }
+    assert!(speed > 0.7 && speed * speed / (2. * 4.) <= 0.09, "{speed}");
+    let frozen = at;
+    for _ in 0..25 {
+        let next = step(&mut m, frozen).unwrap();
+        let v = (next - at) / 0.01;
+        assert!(next - frozen <= 0.09 && v >= 0.);
+        assert!((v - speed).abs() <= 0.04001);
+        speed = v;
+        at = next;
+    }
+}
