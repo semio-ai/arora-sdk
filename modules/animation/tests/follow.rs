@@ -315,3 +315,150 @@ fn the_final_step_respects_a_tiny_speed_limit_and_a_zero_duration() {
     let next = step(&mut m, 0.).unwrap();
     assert!(next > 0. && next <= 0.000001);
 }
+
+#[test]
+fn feedback_leaving_a_frozen_command_never_leads_past_the_allowance_and_cancels_the_pose() {
+    let mut m = begin();
+    assert_eq!(
+        m.follow_pose("page".into(), 1, 1, vec!["pan".into()], vec![5., 1., 4.]),
+        1
+    );
+    let mut at = 0.;
+    while at < 0.1 {
+        at = step(&mut m, at).unwrap();
+    }
+    beat(&mut m, 2);
+    let mut measured = at;
+    for _ in 0..40 {
+        measured -= 0.002;
+        if let Some(command) = step(&mut m, measured) {
+            assert!(command <= measured + 0.06 + 1e-9, "{command} at {measured}");
+        }
+    }
+    assert_eq!(send(&mut m, 2, 1, Some(5.)), 0);
+}
+
+#[test]
+fn braking_after_a_loss_finishes_within_the_contact_stop() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(5.)), 1);
+    let mut at = 0.;
+    for _ in 0..99 {
+        at = step(&mut m, at).unwrap();
+    }
+    let before = at;
+    for _ in 0..50 {
+        if let Some(next) = step(&mut m, at) {
+            assert!(next >= at);
+            at = next;
+        }
+    }
+    // Stopping from 1.5 in 0.3 s covers 0.225.
+    assert!(at - before < 0.2265, "{}", at - before);
+}
+
+#[test]
+fn a_goal_closer_than_one_tick_of_acceleration_is_approached_within_the_profile() {
+    let mut m = begin();
+    assert_eq!(
+        m.follow_pose(
+            "page".into(),
+            1,
+            1,
+            vec!["pan".into()],
+            vec![0.000009, 1., 0.01]
+        ),
+        1
+    );
+    let mut at = 0.;
+    let mut speed: f64 = 0.;
+    for tick in 1..400 {
+        if tick % 25 == 0 {
+            beat(&mut m, 1 + tick / 25);
+        }
+        if let Some(next) = step(&mut m, at) {
+            let v = (next - at) / 0.01;
+            assert!((v - speed).abs() <= 0.01 * 0.01 + 1e-9, "{speed} -> {v}");
+            at = next;
+            speed = v;
+        }
+    }
+    assert_eq!(at, 0.000009);
+}
+
+#[test]
+fn a_joint_parked_beyond_the_tolerance_of_its_goal_settles_instead_of_stalling() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(0.3)), 1);
+    let mut at = 0.;
+    for tick in 1..400 {
+        if tick % 25 == 0 {
+            beat(&mut m, 1 + tick / 25);
+        }
+        // A deadband keeps the reading 1 mm short of the goal.
+        let measured = if at == 0.3 { 0.299 } else { at };
+        at = step(&mut m, measured).unwrap_or(at);
+    }
+    assert_eq!(send(&mut m, 1, 1, Some(0.3)), 2);
+}
+
+#[test]
+fn a_late_tick_discards_the_old_velocity() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(5.)), 1);
+    let mut at = 0.;
+    for _ in 0..50 {
+        at = step(&mut m, at).unwrap();
+    }
+    m.step_values(100_000_000, None);
+    let Value::ArrayValue(values) = m.follow_joint("pan".into(), at, 100_000_000).values else {
+        panic!()
+    };
+    assert_eq!(values[0], Value::F64(at));
+    assert_eq!(send(&mut m, 1, 1, Some(5.)), 0);
+}
+
+#[test]
+fn a_slow_sensor_never_reverses_a_joint_that_is_told_to_stop() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(5.)), 1);
+    let mut command = 0.;
+    let mut measured = 0.;
+    for tick in 0..60 {
+        if tick % 5 == 0 {
+            measured = command;
+        }
+        command = step(&mut m, measured).unwrap();
+    }
+    assert_eq!(send(&mut m, 1, 2, None), 1);
+    for tick in 0..60 {
+        if tick % 5 == 0 {
+            measured = command;
+        }
+        if let Some(next) = step(&mut m, measured) {
+            assert!(next >= command - 1e-12, "{command} -> {next}");
+            command = next;
+        }
+    }
+}
+
+#[test]
+fn a_lagging_servo_slows_the_command_instead_of_stopping_it() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(5.)), 1);
+    let mut history = std::collections::VecDeque::from([0.; 8]);
+    let mut command = 0.;
+    let mut flat = 0;
+    for tick in 1..150 {
+        if tick % 25 == 0 {
+            beat(&mut m, 1 + tick / 25);
+        }
+        history.push_back(command);
+        let measured = history.pop_front().unwrap();
+        let next = step(&mut m, measured).unwrap();
+        assert!(next >= command, "tick {tick}: {command} -> {next}");
+        flat = if next == command { flat + 1 } else { 0 };
+        assert!(flat < 4, "stopped at tick {tick}");
+        command = next;
+    }
+}

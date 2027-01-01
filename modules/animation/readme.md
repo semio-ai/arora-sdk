@@ -234,7 +234,7 @@ Bind only inputs the client may control.
 A driver change, release or heartbeat expiry cancels the old destination.
 The follower also cancels a pose if a joint stops reporting or feedback
 stands still for 250 ms with a command outstanding. A skipped graph tick
-discards the old velocity. After an interruption, use a fresh heartbeat
+discards the old velocity; so does a tick longer than 40 ms. After an interruption, use a fresh heartbeat
 answer and a new pose. The follower needs a running graph and reliable
 feedback. It cannot detect a controller's protective stop, check for
 collisions or serve as an emergency stop.

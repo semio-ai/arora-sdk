@@ -50,9 +50,13 @@ impl AnimationModule {
             }
         }
         // The device adds exactly dt to its clock every tick. A gap here
-        // means the stepping graph itself missed ticks.
-        self.motion
-            .begin_tick(self.drivers.contact(), last, now - last != dt);
+        // means the stepping graph itself missed ticks, and a tick longer
+        // than the follower integrates was late: the servo stood still.
+        self.motion.begin_tick(
+            self.drivers.contact(),
+            last,
+            now - last != dt || dt > crate::follow::MAX_DT_NS,
+        );
         self.engine.step(now, dt)
     }
 

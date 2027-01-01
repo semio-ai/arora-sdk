@@ -16,6 +16,12 @@ pub(crate) struct Motion {
     blocked_through: u64,
     joints: BTreeMap<String, Joint>,
 }
+/// Longest a reading may repeat, in seconds, before it says the joint stands
+/// still: longer than the update period of a slow sensor.
+const STILL: f64 = 0.25;
+/// Longest tick, in nanoseconds, the follower integrates.
+pub(crate) const MAX_DT_NS: i64 = 40_000_000;
+
 #[derive(Default)]
 struct Joint {
     goal: f64,
@@ -25,6 +31,12 @@ struct Joint {
     speed: f64,
     measured: Option<f64>,
     still: f64,
+    // Seconds the feedback has kept moving away from a command past its lead.
+    away: f64,
+    // The last command sent.
+    sent: Option<f64>,
+    // Seconds left to be at rest, while the contact's stop runs.
+    budget: Option<f64>,
     stopping: bool,
 }
 
@@ -41,6 +53,10 @@ impl Motion {
                 self.hold(contact);
             } else if !contact.is_some_and(|c| c.driving(&self.driver)) {
                 self.interrupt();
+                let left = contact.and_then(|c| c.rest_in(last));
+                for joint in self.joints.values_mut() {
+                    joint.budget = left.map(|ns| ns as f64 * 1e-9);
+                }
                 self.failed = true;
             }
         }
@@ -67,34 +83,37 @@ impl Motion {
     }
 }
 impl Joint {
-    // Keep a bounded lead even if the actuator cannot follow. On interruption
-    // discard that lead if the actuator has fallen behind.
+    // Keep a bounded lead even if the actuator cannot follow: past the
+    // allowance the command slows at the profile's acceleration and is held
+    // within the allowance of the feedback. On interruption discard that lead
+    // if the actuator has fallen behind.
     fn step(&mut self, measured: f64, dt: f64) -> (f64, bool) {
         let at = *self.at.get_or_insert(measured);
         let lead = self.limit * 0.06;
         let error = at - measured;
         // A moving servo normally trails its command by several ticks.
         // Snapping back to that reading on Stop would reverse it. Only
-        // discard the lead when feedback actually stands still or the
-        // actuator exceeds our allowance.
-        if self
-            .measured
-            .replace(measured)
-            .is_some_and(|last| (measured - last).abs() < 1e-7)
-        {
+        // discard the lead when feedback stands still for longer than a slow
+        // sensor's update period or the actuator exceeds our allowance.
+        let previous = self.measured.replace(measured);
+        let moved = previous.map_or(0., |last| measured - last);
+        if moved.abs() < 1e-7 {
             self.still += dt;
         } else {
             self.still = 0.;
         }
-        if self.stopping && (self.still >= 0.025 || error.abs() >= lead || self.speed == 0.) {
+        if self.stopping && (self.still >= STILL || error.abs() >= lead || self.speed == 0.) {
             return (measured, true);
         }
         if dt == 0. {
             return (at, false);
         }
-        if !self.stopping && error.abs() >= lead {
-            self.speed = 0.;
-            return (at, false);
+        let over = !self.stopping && error.abs() >= lead;
+        // Feedback that keeps leaving the command is not lagging.
+        if !over || moved * error.signum() > 1e-7 {
+            self.away = 0.;
+        } else if moved * error.signum() < -1e-7 {
+            self.away += dt;
         }
         let left = self.goal - at;
         // Reserve the stopping distance *after* this tick. Near the goal
@@ -105,7 +124,7 @@ impl Joint {
         let rate = 12.0;
         let remaining = left.abs() - direction * self.speed * half;
         let close = rate * remaining / (1.0 + rate * half);
-        let desired = if self.stopping {
+        let desired = if self.stopping || over {
             0.
         } else if close <= accel / rate {
             close.clamp(0., self.limit) * direction
@@ -115,24 +134,49 @@ impl Joint {
             safe.min(self.limit) * direction
         };
         let rate = if self.stopping {
-            accel.max(self.limit / 0.375)
+            // Be at rest when the contact's stop ends, not after it.
+            let by = self
+                .budget
+                .map_or(0., |left| self.speed.abs() / left.max(dt));
+            accel.max(self.limit / 0.375).max(by)
         } else {
             accel
         };
         let next = desired.clamp(self.speed - rate * dt, self.speed + rate * dt);
         let mut pos = at + (self.speed + next) * dt * 0.5;
         self.speed = next;
-        if !self.stopping && left.abs() <= (self.limit * dt).min(1e-5) && next.abs() < 0.001 {
+        // Snap only when the profile lets one tick reach the goal at rest.
+        if !self.stopping
+            && left.abs() <= (self.limit * dt).min(1e-5).min(0.5 * accel * dt * dt)
+            && self.speed.abs() <= accel * dt
+            && next.abs() < 0.001
+        {
             pos = self.goal;
             self.speed = 0.;
         }
         self.at = Some(pos);
+        let mut command = pos;
+        if over {
+            command = pos.clamp(measured - lead, measured + lead);
+            // A servo that is only lagging is never sent backward by the
+            // clamp; feedback that leaves the command is.
+            if let Some(sent) = self.sent {
+                if (command - sent) * error.signum() < 0. && moved * error.signum() > -1e-7 {
+                    command = sent;
+                }
+            }
+        }
+        self.sent = Some(command);
         (
-            pos,
+            command,
             if self.stopping {
                 next == 0.
             } else {
-                pos == self.goal && self.speed == 0. && (measured - pos).abs() < 0.0001
+                // Feedback resolution or a deadband can park the servo beyond
+                // the tolerance for good: the command at its goal is settled.
+                pos == self.goal
+                    && self.speed == 0.
+                    && ((measured - pos).abs() < 0.0001 || self.still >= STILL)
             },
         )
     }
@@ -200,11 +244,15 @@ impl FollowContract for AnimationModule {
         let mut value = Value::Unit;
         if let Some(j) = self.motion.joints.get_mut(&input) {
             if measured.is_finite() {
-                let (pos, done) = j.step(measured, dt_ns.min(40_000_000) as f64 * 1e-9);
+                let (pos, done) = j.step(measured, dt_ns.min(MAX_DT_NS as u64) as f64 * 1e-9);
                 // A quarter second of unchanged feedback with a command
                 // still outstanding is a stall, even below the lead limit.
                 if !pos.is_finite()
-                    || (!j.stopping && j.still >= 0.25 && (pos - measured).abs() >= 0.0001)
+                    || (!j.stopping
+                        && !done
+                        && j.still >= STILL
+                        && (pos - measured).abs() >= 0.0001)
+                    || (!j.stopping && j.away >= 0.1)
                 {
                     self.motion.hold(self.drivers.contact());
                     self.motion.joints.remove(&input);
