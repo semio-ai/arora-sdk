@@ -10,8 +10,13 @@ pub(crate) const MAX_STEP_NS: u64 = 40_000_000;
 const LEAD_SECONDS: f64 = 0.06;
 /// A normal cancellation brakes from the cap in at most this many seconds.
 const BRAKE_SECONDS: f64 = 0.375;
-/// The profile has no per-device measurement resolution.
-const SETTLE_ERROR: f64 = 0.0001;
+/// Express distances as travel at the supplied speed cap. The profile
+/// carries neither encoder resolution nor a unit tag.
+const SETTLE_SECONDS: f64 = 0.0001;
+const STILL_SECONDS: f64 = 0.0000001;
+/// Unlike Studio's 10/s host curve this also governs available lead.
+/// At 10/s a low-speed approach can outlast a one-second contact.
+const FOLLOWING_RATE: f64 = 12.0;
 
 #[derive(Default)]
 pub(crate) struct Motion {
@@ -83,13 +88,17 @@ impl Motion {
     }
 }
 impl Joint {
+    fn settled(&self, distance: f64) -> bool {
+        distance <= self.limit * SETTLE_SECONDS
+    }
+
     /// Return the command and whether the joint needs no more commands.
     fn step(&mut self, measured: f64, dt: f64) -> (f64, bool) {
         let at = *self.at.get_or_insert(measured);
         if self
             .measured
             .replace(measured)
-            .is_some_and(|last| (measured - last).abs() < 1e-7)
+            .is_some_and(|last| (measured - last).abs() <= self.limit * STILL_SECONDS)
         {
             self.still += dt;
         } else {
@@ -101,7 +110,7 @@ impl Joint {
             // jammed actuator cannot retain a target to pursue when freed.
             if self.speed == 0. || left == 0. {
                 self.speed = 0.;
-                return (at, (measured - at).abs() < SETTLE_ERROR);
+                return (at, self.settled((measured - at).abs()));
             }
             let over =
                 left.min(self.speed.abs() / self.acceleration.max(self.limit / BRAKE_SECONDS));
@@ -115,7 +124,7 @@ impl Joint {
             self.braking = Some(over - elapsed);
             self.at = Some(pos);
             self.speed = next;
-            return (pos, next == 0. && (measured - pos).abs() < SETTLE_ERROR);
+            return (pos, next == 0. && self.settled((measured - pos).abs()));
         }
         if dt == 0. {
             return (at, false);
@@ -126,7 +135,7 @@ impl Joint {
         let direction = left.signum();
         let accel = self.acceleration;
         let half = 0.5 * dt;
-        let rate = 12.0;
+        let rate = FOLLOWING_RATE;
         // Apply the same braking curve to the available lead as to the
         // goal, so a slow actuator limits speed without repeated hard stops.
         let room = self.limit * LEAD_SECONDS - direction * (at - measured);
@@ -145,7 +154,7 @@ impl Joint {
         // The last tick's mean velocity must be reachable from both the
         // incoming velocity and rest within half a tick of acceleration.
         let mean = left / dt;
-        if left.abs() <= 1e-5
+        if left.abs() <= self.limit * SETTLE_SECONDS / 2.
             && mean.abs() <= self.limit.min(change / 2.)
             && (mean - self.speed).abs() <= change / 2.
         {
@@ -157,7 +166,7 @@ impl Joint {
         self.at = Some(pos);
         (
             pos,
-            pos == self.goal && self.speed == 0. && (measured - pos).abs() < SETTLE_ERROR,
+            pos == self.goal && self.speed == 0. && self.settled((measured - pos).abs()),
         )
     }
 }
@@ -231,7 +240,7 @@ impl FollowContract for AnimationModule {
                 if dt_ns > MAX_STEP_NS
                     || !pos.is_finite()
                     || lead > j.limit * LEAD_SECONDS
-                    || (j.still >= 0.25 && lead >= SETTLE_ERROR)
+                    || (j.still >= 0.25 && !j.settled(lead))
                 {
                     self.motion.hold(self.drivers.contact());
                     self.motion.joints.remove(&input);

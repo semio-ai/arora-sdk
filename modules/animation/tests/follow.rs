@@ -454,6 +454,7 @@ fn a_lagging_servo_slows_the_command_instead_of_stopping_it() {
     let mut history = std::collections::VecDeque::from([0.; 8]);
     let mut command = 0.;
     let mut flat = 0;
+    let mut speed = 0.;
     for tick in 1..150 {
         if tick % 25 == 0 {
             beat(&mut m, 1 + tick / 25);
@@ -461,7 +462,11 @@ fn a_lagging_servo_slows_the_command_instead_of_stopping_it() {
         history.push_back(command);
         let measured = history.pop_front().unwrap();
         let next = step(&mut m, measured).unwrap();
-        assert!(next >= command, "tick {tick}: {command} -> {next}");
+        let v = (next - command) / 0.01;
+        assert!((0.0..=1.50001).contains(&v), "tick {tick}: {v}");
+        assert!((v - speed).abs() <= 0.04001, "tick {tick}: {speed} -> {v}");
+        assert!(next - measured <= 0.09, "tick {tick}: {next} at {measured}");
+        speed = v;
         flat = if next == command { flat + 1 } else { 0 };
         assert!(flat < 4, "stopped at tick {tick}");
         command = next;
@@ -550,4 +555,88 @@ fn stop_before_the_stall_window_does_not_leave_a_target_on_a_blocked_arm() {
     assert_eq!(last, Some(0.));
     assert_eq!(step(&mut m, 0.), None);
     assert_eq!(send(&mut m, 1, 2, None), 0);
+}
+
+#[test]
+fn a_replacement_after_recovery_brakes_without_the_old_loss_deadline() {
+    let mut m = begin();
+    assert_eq!(send(&mut m, 1, 1, Some(5.)), 1);
+    let mut at = 0.;
+    for _ in 0..112 {
+        at = step(&mut m, at).unwrap();
+    }
+    beat(&mut m, 2);
+    beat(&mut m, 3);
+    assert_eq!(send(&mut m, 3, 2, Some(5.)), 1);
+    let mut speed = 0.;
+    for _ in 0..25 {
+        let next = step(&mut m, at).unwrap();
+        speed = (next - at) / 0.01;
+        at = next;
+    }
+    assert!(speed > 0.5);
+    assert_eq!(send(&mut m, 3, 3, None), 1);
+    for _ in 0..40 {
+        let next = step(&mut m, at).unwrap_or(at);
+        let v = (next - at) / 0.01;
+        assert!((speed - v).abs() <= 0.04001, "{speed} -> {v}");
+        speed = v;
+        at = next;
+    }
+    assert_eq!(send(&mut m, 3, 3, None), 2);
+}
+
+#[test]
+fn arrival_stall_and_stop_are_independent_of_joint_units() {
+    fn run(cap: f64, stop: bool, offset: f64, expected: u32) -> (u64, f64) {
+        let mut m = begin();
+        assert_eq!(
+            m.follow_pose(
+                "page".into(),
+                1,
+                1,
+                vec!["pan".into()],
+                vec![0.2 * cap, cap, 3. * cap]
+            ),
+            1
+        );
+        let mut at: f64 = 0.;
+        let mut sequence = 1;
+        for tick in 1..=200 {
+            let ack = 1 + tick / 25;
+            if tick % 25 == 0 {
+                beat(&mut m, ack);
+            }
+            if stop && tick == 20 {
+                sequence = 2;
+                assert_eq!(send(&mut m, ack, sequence, None), 1);
+            }
+            let measured = (at - offset * cap).max(0.);
+            at = step(&mut m, measured).unwrap_or(at);
+            let status = send(&mut m, ack, sequence, None);
+            if status != 1 {
+                assert_eq!(status, expected);
+                if stop {
+                    assert!(tick > 20 && at > 0.);
+                } else {
+                    assert!((at - 0.2 * cap).abs() <= offset * cap + 1e-12);
+                }
+                return (tick, at);
+            }
+        }
+        panic!("follower never terminated");
+    }
+
+    // A sensor offset is either within the settling band or beyond it.
+    // Both the tick at which the pose ends and the physical position agree.
+    for (limit, scale) in [(1.5, 180. / std::f64::consts::PI), (0.05, 1000.)] {
+        for stop in [false, true] {
+            for (offset, expected) in [(0.00005, 2), (0.0002, 0)] {
+                let (tick, position) = run(limit, stop, offset, expected);
+                let (converted_tick, converted) = run(limit * scale, stop, offset, expected);
+                assert_eq!(tick, converted_tick);
+                assert!((position - converted / scale).abs() < 1e-12);
+            }
+        }
+    }
 }
