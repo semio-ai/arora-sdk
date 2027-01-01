@@ -62,6 +62,8 @@ arora-registry = { path = "../arora-registry", version = "2.1" }
 # 7.3: the local bridge serves `describe_methods` and `call`.
 arora-bridge-ws = { path = "../arora-bridge-ws", version = "7.3", optional = true }
 anyhow = "1"
+# The step's private key sets, hashed by foldhash.
+hashbrown = "0.17"
 uuid = { version = "1", features = ["serde", "v4"] }
 # The run loop's clock: `performance.now()` in the browser, `std::time` elsewhere.
 web-time = "1"

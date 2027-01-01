@@ -10,7 +10,7 @@
 //! or on an embedder calling [`step`](Arora::step) from its own clock.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -292,8 +292,8 @@ fn publish_clock(store: &dyn DataStore, clock: &ClockValues) -> Result<(), Runti
 fn apply_sensors(
     store: &dyn DataStore,
     sensors: Vec<StateChange>,
-) -> Result<HashSet<Key>, RuntimeError> {
-    let mut read = HashSet::new();
+) -> Result<ReadKeys, RuntimeError> {
+    let mut read = ReadKeys::new();
     for change in sensors {
         read.extend(change.set.keys().chain(&change.unset).cloned());
         store
@@ -835,42 +835,82 @@ fn merge(into: &mut StateChange, later: StateChange) {
 fn split_outbound(
     mut before: StateChange,
     during: StateChange,
-    read: &HashSet<Key>,
+    read: &ReadKeys,
     after: StateChange,
 ) -> (StateChange, StateChange) {
     let mut reported = StateChange::new();
-    for key in read {
-        if let Some(value) = before.set.remove(key) {
-            reported.set.insert(key.clone(), value);
-        } else if before.unset.remove(key) {
-            reported.unset.insert(key.clone());
+    // The keys `before` holds that the HAL read, moved: a few (`before` is
+    // mostly the clock), where looking each key read up in `before` hashed
+    // every reading twice.
+    if !read.is_empty() {
+        let moved: Vec<Key> = before
+            .set
+            .keys()
+            .filter(|key| read.contains(*key))
+            .cloned()
+            .collect();
+        for key in moved {
+            if let Some(value) = before.set.remove(&key) {
+                reported.set.insert(key, value);
+            }
+        }
+        let moved: Vec<Key> = before
+            .unset
+            .iter()
+            .filter(|key| read.contains(*key))
+            .cloned()
+            .collect();
+        for key in moved {
+            if before.unset.remove(&key) {
+                reported.unset.insert(key);
+            }
         }
     }
     for (key, value) in during.set {
         if read.contains(&key) {
-            reported.unset.remove(&key);
+            if !reported.unset.is_empty() {
+                reported.unset.remove(&key);
+            }
             reported.set.insert(key, value);
         } else {
-            before.unset.remove(&key);
+            if !before.unset.is_empty() {
+                before.unset.remove(&key);
+            }
             before.set.insert(key, value);
         }
     }
     for key in during.unset {
         if read.contains(&key) {
-            reported.set.remove(&key);
+            if !reported.set.is_empty() {
+                reported.set.remove(&key);
+            }
             reported.unset.insert(key);
         } else {
-            before.set.remove(&key);
+            if !before.set.is_empty() {
+                before.set.remove(&key);
+            }
             before.unset.insert(key);
         }
     }
-    for key in after.set.keys().chain(&after.unset) {
-        reported.set.remove(key);
-        reported.unset.remove(key);
+    // What changed after the readings is no report: nothing to take back
+    // when nothing was reported.
+    if !reported.is_empty() {
+        for key in after.set.keys().chain(&after.unset) {
+            if !reported.set.is_empty() {
+                reported.set.remove(key);
+            }
+            if !reported.unset.is_empty() {
+                reported.unset.remove(key);
+            }
+        }
     }
     merge(&mut before, after);
     (before, reported)
 }
+
+/// The keys the HAL's readings named this step: private to the step, so
+/// hashed by `hashbrown`'s foldhash rather than std's SipHash.
+type ReadKeys = hashbrown::HashSet<Key>;
 
 /// Phase 6b — fan the frame's change, `out` with the HAL's `reported`
 /// readings, out to every bridge endpoint that asked for data. The change is
@@ -2683,7 +2723,7 @@ exports:
         }
     }
 
-    fn keys(keys: &[&str]) -> HashSet<Key> {
+    fn keys(keys: &[&str]) -> ReadKeys {
         keys.iter().map(|key| Key::from(*key)).collect()
     }
 
@@ -2692,7 +2732,7 @@ exports:
     fn a_hal_that_reported_nothing_is_sent_everything() {
         let before = change(&[("face/mouth", 0.5)], &["face/brow"]);
         let after = change(&[("face/eyes", 0.1)], &[]);
-        let (out, reported) = split_outbound(before, StateChange::new(), &HashSet::new(), after);
+        let (out, reported) = split_outbound(before, StateChange::new(), &ReadKeys::new(), after);
         assert_eq!(
             out,
             change(&[("face/mouth", 0.5), ("face/eyes", 0.1)], &["face/brow"])
