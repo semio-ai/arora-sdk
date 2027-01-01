@@ -14,7 +14,9 @@ All notable changes to `arora-bridge`. The format follows
   applies it per client. The default ignores it.
 - `Bridge::applies_deliveries`: whether a bridge applies them. Only such a
   bridge is sent every reading of a droppable key within a step; the default,
-  `false`, keeps one change per step.
+  `false`, keeps one change per step. A bridge wrapping another forwards it
+  along with `deliveries`; a wrapper that forwards only `deliveries` leaves
+  the inner bridge on one change per step, with no drop reported.
 
 ## [6.4.0] - 2026-11-18
 

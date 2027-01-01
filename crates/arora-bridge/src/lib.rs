@@ -347,6 +347,11 @@ pub trait Bridge: Send + Sync {
     /// such a bridge, which drops and counts the surplus itself; any other
     /// is sent one change per step, as it would be without delivery classes.
     /// The default is `false`.
+    ///
+    /// A bridge that wraps another forwards this along with
+    /// [`deliveries`](Bridge::deliveries): a wrapper that forwards only
+    /// `deliveries` keeps the default, so the runtime sends the inner bridge
+    /// one change per step, and no drop is applied or reported.
     fn applies_deliveries(&self) -> bool {
         false
     }
