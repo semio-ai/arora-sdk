@@ -4,6 +4,15 @@ All notable changes to `arora-hal-ros2`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Reject outbound `Float64MultiArray` topics on declared `ur3`, `ur5`, `ur3e`
+  and `ur5e` models at startup. The HAL cannot supply complete joint vectors in
+  controller order. The UR3 and UR5 JSON examples declare the same model
+  families as the built-in configurations.
+
 ## [7.0.0] - 2026-10-30
 
 ### Changed

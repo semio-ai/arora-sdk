@@ -5,8 +5,13 @@ use std::io::{BufReader, Read};
 use byteorder::{LittleEndian, ReadBytesExt};
 use serde::{Deserialize, Serialize};
 
-use crate::msgs::RosMessage;
+use crate::msgs::{Float64MultiArray, RosMessage};
 use crate::ros2_error::ROS2RobotError;
+
+/// Match both `package/Type` and `package/msg/Type` against the typed ROS message.
+pub(super) fn is_type<T: RosMessage>(message_type: &str) -> bool {
+    arora_msgs_ros2::package_and_type(message_type) == Some((T::PACKAGE, T::TYPE_NAME))
+}
 
 /// Represents the complete configuration for a ROS2 robot.
 // The default configurations for well-known robots are in `configs` mod.
@@ -43,7 +48,8 @@ pub struct ROS2RobotConfig {
 }
 
 impl ROS2RobotConfig {
-    /// Validate a robot configuration
+    /// Check topic definitions before creating a ROS node. UR3 and UR5
+    /// configurations cannot publish positional arrays without controller order.
     pub fn validate(&self) -> Result<(), ROS2RobotError> {
         // Validate that there is at least one topic
         if self.topics.is_empty() {
@@ -51,6 +57,12 @@ impl ROS2RobotConfig {
                 "Configuration must have at least one topic".to_string(),
             ));
         }
+
+        let ur_arm = self.model_family.as_deref().is_some_and(|family| {
+            ["ur3", "ur5", "ur3e", "ur5e"]
+                .iter()
+                .any(|model| family.trim().eq_ignore_ascii_case(model))
+        });
 
         // Validate each topic configuration
         for (i, topic) in self.topics.iter().enumerate() {
@@ -64,6 +76,22 @@ impl ROS2RobotConfig {
             if topic.message_type.is_empty() {
                 return Err(ROS2RobotError::ConfigError(format!(
                     "Topic '{}' has an empty message type",
+                    topic.name
+                )));
+            }
+
+            // The UR controller reads a full vector by index. Sorting by name
+            // exchanges the base and elbow, and a partial change omits joints.
+            if ur_arm
+                && matches!(
+                    topic.direction,
+                    TopicDirection::Publish | TopicDirection::Both
+                )
+                && is_type::<Float64MultiArray>(&topic.message_type)
+            {
+                return Err(ROS2RobotError::ConfigError(format!(
+                    "Cannot publish UR joint positions on '{}': the controller needs every joint \
+                     in controller order, but Float64MultiArray sends only changed joints in name order",
                     topic.name
                 )));
             }
@@ -308,6 +336,50 @@ mod tests {
                 },
             }],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ur_arms_refuse_array_commands_after_topic_overrides() {
+        let ur3: ROS2RobotConfig =
+            serde_json::from_str(include_str!("../configs/ur3.json")).unwrap();
+        let ur5: ROS2RobotConfig =
+            serde_json::from_str(include_str!("../configs/ur5.json")).unwrap();
+        assert_eq!(ur3.model_family.as_deref(), Some("ur3"));
+        assert_eq!(ur5.model_family.as_deref(), Some("ur5"));
+        let model = |name: &str| ROS2RobotConfig {
+            model_family: Some(name.to_string()),
+            ..Default::default()
+        };
+        for mut config in [
+            crate::configs::ur3::create_config(),
+            crate::configs::ur5::create_config(),
+            ur3,
+            ur5,
+            model(" UR3e "),
+            model("UR5e"),
+        ] {
+            let name = "/forward_position_controller/commands";
+            config.apply_overrides(ROS2RobotConfig {
+                topics: vec![TopicConfig::new::<Float64MultiArray>(
+                    name,
+                    TopicDirection::Publish,
+                    TopicMapping::JointState {
+                        conversion: JointStateConversion::Standard,
+                    },
+                )],
+                ..Default::default()
+            });
+            assert!(config.validate().unwrap_err().to_string().contains(name));
+
+            let command = &mut config.topics[0];
+            command.message_type = "std_msgs/msg/Float64MultiArray".into();
+            command.direction = TopicDirection::Both;
+            command.mapping = TopicMapping::Float64MultiArray;
+            assert!(config.validate().is_err());
+
+            config.topics[0].direction = TopicDirection::Subscribe;
+            assert!(config.validate().is_ok());
         }
     }
 

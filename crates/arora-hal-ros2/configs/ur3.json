@@ -1,4 +1,5 @@
 {
+  "model_family": "ur3",
   "topics": [
     {
       "name": "/joint_states",

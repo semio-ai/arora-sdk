@@ -20,8 +20,8 @@ use arora_types::data::{Key, KeyMeta, State, StateChange};
 use arora_types::value::{Type, Value};
 
 use crate::config::{
-    get_joint_ids_from_glb_file, JointIdMapping, ROS2RobotConfig, TopicConfig, TopicDirection,
-    TopicMapping,
+    get_joint_ids_from_glb_file, is_type, JointIdMapping, ROS2RobotConfig, TopicConfig,
+    TopicDirection, TopicMapping,
 };
 use crate::conversions::{
     message_to_state_change, ConvertingStateChangePublisher, FromStateChange, StateChangePublisher,
@@ -29,18 +29,6 @@ use crate::conversions::{
 };
 use crate::msgs::{self, RosMessage};
 use crate::ros2_error::ROS2RobotError;
-
-/// Whether a config `message_type` string names the ROS message type `T`.
-///
-/// The configs store the short `package/Type` form; [`package_and_type`] resolves
-/// both it and the REP-2016 `package/msg/Type` form back to `(package, type)`,
-/// which we match against `T`'s compile-time identity — the typed replacement for
-/// the old stringly-typed `MESSAGE_TYPE_STR` comparison.
-///
-/// [`package_and_type`]: arora_msgs_ros2::package_and_type
-fn is_type<T: RosMessage>(message_type: &str) -> bool {
-    arora_msgs_ros2::package_and_type(message_type) == Some((T::PACKAGE, T::TYPE_NAME))
-}
 
 /// A stream of state changes converted from the messages of one subscribed topic.
 type StateChangeStream =
@@ -1712,6 +1700,14 @@ mod keys_tests {
         assert_eq!(trajectory.ty, Some(Type::KeyValue));
         assert_eq!(keys.remove(&Key::from("text")), Some(input(Type::String)));
         assert!(keys.is_empty(), "{keys:?}");
+    }
+
+    #[test]
+    fn built_in_ur_topics_expose_no_joint_commands() {
+        for config in [configs::ur3::create_config(), configs::ur5::create_config()] {
+            let keys = keys_of(&config, &fixture_joints());
+            assert!(keys.values().all(|meta| !meta.editable));
+        }
     }
 
     /// Quori: joint states in, a joint-state mapping onto a
