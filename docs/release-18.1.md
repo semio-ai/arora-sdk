@@ -11,7 +11,7 @@ their own acceptance and release.
   the robot bundle's SHA-256 and the rollback artifacts. Check the module
   ID `76697a69-6a00-0000-0d00-000000000000` and the exported signatures
   against the accepted build. Run `cargo test --locked -p arora-animation-module --test abi`.
-- [ ] Confirm acceptance and the three versions below with the release
+- [ ] Confirm acceptance and the four versions below with the release
   owner. Check all eligible versions before merging. The [SDK release
   workflow](building.md#releasing) can publish every new version on its
   list on a push to `main`. Publication cannot replace an existing version.
@@ -47,6 +47,18 @@ their own acceptance and release.
   checksum and repeat the checks with `--module <unpacked-module-directory>`
   if it differs from the module used by the harness. A changed bundle
   requires acceptance before delivery.
+- [ ] Package the header, records and guest together using the
+  [module build instructions](../modules/animation/readme.md#building-and-testing).
+  Check for all 31 legacy signatures and both new follower methods
+  (`follow_pose`, `follow_joint`) among the 39 functions in this candidate.
+  A pre-release 3.1.0 bundle with 37 functions has heartbeat support only
+  for this comparison. Identify the build by digest and capabilities.
+- [ ] Run the Studio harness with the packaged robot bundle and
+  `--cases packages/studio-arora/tests/e2e/playback/follow-cases.mjs`.
+  Check delayed reversal (903) and release of a held arm after heartbeat
+  expiry (904). Repeat drag and Stop cases 901 and 902 from `drag-cases.mjs`
+  with both the new bundle and the streamed fallback. Keep hardware that
+  can resume a retained target excluded until separately verified.
 - [ ] Verify the exact 3.0.0 pin still retrieves the original bundle and
   Studio warns when independent stopping is unavailable. Confirm the 3.1.0
   module reports `stops_on_loss` and monitors the driver's players.

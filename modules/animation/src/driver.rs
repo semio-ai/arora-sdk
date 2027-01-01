@@ -238,6 +238,8 @@ impl Drivers {
 /// The current driver's contact, on the module's clock.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Contact {
+    /// Greatest beat at the last loss. Recovery cannot revive an in-flight pose.
+    expired: u64,
     driver: String,
     /// The beat that opened the contact.
     opened: u64,
@@ -276,10 +278,34 @@ struct Loss {
 }
 
 impl Contact {
+    /// A pose must echo a reply from this contact after its latest loss.
+    pub(crate) fn permits(&self, driver: &str, ack: u64) -> bool {
+        self.driving(driver) && ack > self.expired && ack >= self.opened && ack <= self.beat
+    }
+    /// Only this driver may command the current contact.
+    pub(crate) fn name(&self) -> &str {
+        &self.driver
+    }
+
+    pub(crate) fn driving(&self, driver: &str) -> bool {
+        self.name() == driver && self.lost.is_none()
+    }
+
+    /// Whether the clock has already consumed all braking time on loss.
+    pub(crate) fn at_rest(&self, last: i64) -> bool {
+        self.lost.as_ref().is_some_and(|loss| loss.rests <= last)
+    }
+
+    /// Watermark for rejecting destinations in flight when feedback fails.
+    pub(crate) fn latest_beat(&self) -> u64 {
+        self.beat
+    }
+
     fn new(driver: String, opened: u64, timeout: i64, stop: i64) -> Contact {
         Contact {
             driver,
             opened,
+            expired: 0,
             beat: 0,
             acknowledged: 0,
             players: Vec::new(),
@@ -306,6 +332,7 @@ impl Contact {
         Contact {
             driver,
             opened: 1,
+            expired: 0,
             beat: 0,
             acknowledged: 0,
             heard: None,
@@ -370,6 +397,7 @@ impl Contact {
         let unstepped = self.stepped && now.saturating_sub(last) >= self.timeout;
         self.stepped = true;
         if self.lost.is_none() && (unstepped || self.silent(now) >= self.timeout) {
+            self.expired = self.beat;
             self.lost = Some(Loss {
                 rests: last.saturating_add(self.stop),
                 beat: self.beat,
