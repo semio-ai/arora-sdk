@@ -234,15 +234,25 @@ Bind only inputs the client may control.
 A driver change, release or heartbeat expiry cancels the old destination.
 On loss the follower brakes from its last command within the contact's
 remaining stop time. It slows as the lead approaches 60 ms of travel at
-the speed cap. A greater lead, a missing joint, a skipped graph tick or a
-tick over 40 ms cancels the pose.
+the speed cap. When a replacement lowers the cap, the lead allowance
+tracks any higher speed carried into each tick during deceleration.
+A greater lead, a missing joint, a skipped graph tick or a tick over 40 ms
+cancels the pose.
+
+The speed cap is an upper bound. Even with perfect tracking, the follower
+reserves room to brake if feedback freezes. For example, at 1.5 units/s
+and 4 units/s², braking from the cap would take 0.28125 units, beyond the
+0.09-unit lead allowance. At 10 ms ticks this profile cruises near 0.74
+units/s. Use feedback to determine arrival.
 
 The graph supplies no encoder resolution or unit tag. Distances scale with
 the supplied speed cap, so equivalent angular or linear profiles use the
 same physical tolerances. A command remains unconfirmed if the error
 exceeds 100 microseconds of travel at that cap. After 250 ms of unchanged
 feedback (at most 0.1 microseconds of travel between readings) with that
-error, the module cancels the pose and holds measured positions.
+error, the module cancels the pose, holds the stalled joint at its
+reading and brakes the other joints. Status 0 can precede the end of
+braking. Keep the graph running until the joints are at rest.
 Use fresh heartbeat feedback and a new pose after interruption. This relies
 on a running graph and reliable readings. It cannot detect a controller's
 protective stop, check for collisions or serve as an emergency stop.

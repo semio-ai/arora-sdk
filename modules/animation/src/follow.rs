@@ -67,11 +67,15 @@ impl Motion {
         self.observed.clear();
     }
 
+    fn fail(&mut self, contact: Option<&Contact>) {
+        self.failed = true;
+        self.blocked_through = contact.map_or(0, Contact::latest_beat);
+    }
+
     /// A discontinuity leaves no reliable velocity for a braking trajectory.
     /// On the next sample write the measured position once, then release it.
     fn hold(&mut self, contact: Option<&Contact>) {
-        self.failed = true;
-        self.blocked_through = contact.map_or(0, Contact::latest_beat);
+        self.fail(contact);
         for joint in self.joints.values_mut() {
             *joint = Joint {
                 braking: Some(0.),
@@ -233,16 +237,22 @@ impl FollowContract for AnimationModule {
         let mut value = Value::Unit;
         if let Some(j) = self.motion.joints.get_mut(&input) {
             if measured.is_finite() {
+                // A lower cap takes effect at the profile deceleration. Only
+                // the speed still carried into this tick can extend the guard.
+                let allowance = j.limit.max(j.speed.abs()) * LEAD_SECONDS;
                 let (pos, done) = j.step(measured, dt_ns.min(MAX_STEP_NS) as f64 * 1e-9);
                 let lead = (pos - measured).abs();
-                // A quarter second of unchanged feedback with a command
-                // still outstanding is a stall, even below the lead limit.
-                if dt_ns > MAX_STEP_NS
-                    || !pos.is_finite()
-                    || lead > j.limit * LEAD_SECONDS
-                    || (j.still >= 0.25 && !j.settled(lead))
-                {
-                    self.motion.hold(self.drivers.contact());
+                let discontinuity = dt_ns > MAX_STEP_NS || !pos.is_finite() || lead > allowance;
+                let stalled = j.still >= 0.25 && !j.settled(lead);
+                if discontinuity || stalled {
+                    if discontinuity {
+                        self.motion.hold(self.drivers.contact());
+                    } else {
+                        // Only this joint stalled. Brake the others from their
+                        // commands rather than reversing to trailing readings.
+                        self.motion.fail(self.drivers.contact());
+                        self.motion.interrupt(BRAKE_SECONDS);
+                    }
                     self.motion.joints.remove(&input);
                     value = Value::F64(measured);
                 } else {
