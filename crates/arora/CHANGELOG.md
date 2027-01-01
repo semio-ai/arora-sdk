@@ -4,6 +4,17 @@ All notable changes to `arora`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [18.1.0] - unreleased
+
+This version identifies the integrated robot playback release. The core
+runtime code, public API and dependency requirements match 18.0.0.
+
+Playback uses `arora-animation` 1.1.0 and `arora-animation-module` 2.1.0.
+The robot's installed `@arora/animation` module has its own version, 3.1.0.
+Updating the runtime alone leaves the installed module unchanged. Check
+`stops_on_loss` and establish driver contact before relying on independent
+stopping for the driver's players. Module 3.0.0 lacks that capability.
+
 ## [18.0.0] - 2026-10-30
 
 A runtime built with Semio Studio carries the device's Studio bridge from its

@@ -297,6 +297,8 @@ would be two distinct `Bridge` traits that do not type-check together.
 
 ## Releasing
 
+For robot playback, follow the [18.1 release checklist](release-18.1.md).
+
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on every
 push to `main`. It walks its `publishable` list in dependency order and
 publishes each crate whose manifest version is not on crates.io yet, so a crate
