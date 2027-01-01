@@ -7,6 +7,7 @@
 //! function described and called by ids, subscriptions by prefix, many
 //! clients and many requests in flight at once, a client that sends garbage
 //! closed without harm to the others, and the socket file's lifecycle.
+#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
