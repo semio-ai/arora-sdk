@@ -383,12 +383,32 @@ fn take_superseded(
     }
     rank.into_keys()
         .map(|key| {
-            let unset = last.get(&key).is_some_and(|&at| {
-                sensors[at].unset.contains(&key) && !sensors[at].set.contains_key(&key)
-            });
+            let unset = ended_on_unset(&sensors[last[&key]], &key);
             (key, unset)
         })
         .collect()
+}
+
+/// Whether `change` ends `key` unset: a store applies a change's sets before
+/// its unsets, so an unset wins over a set of the same key.
+fn ended_on_unset(change: &StateChange, key: &Key) -> bool {
+    change.unset.contains(key)
+}
+
+/// Restate, for each owed key a later reading names, how the last of those
+/// readings ends it: a step that failed after a burst keeps the burst's
+/// debt, and the readings of the step that recovers it end the key anew.
+fn refresh_owed(owed: &mut hashbrown::HashMap<Key, bool>, sensors: &[StateChange]) {
+    if owed.is_empty() {
+        return;
+    }
+    for change in sensors {
+        for key in change.set.keys().chain(&change.unset) {
+            if let Some(unset) = owed.get_mut(key) {
+                *unset = ended_on_unset(change, key);
+            }
+        }
+    }
 }
 
 /// Owe the bridges the final state of each burst key that neither of the
@@ -1122,12 +1142,22 @@ impl Arora {
         //    A remote asking for data now (its request among this step's
         //    events, applied after the readings) is sent this step's change,
         //    bursts included.
-        let asked = self.data_requested.iter().any(|&asked| asked)
-            || self
-                .pending
-                .events
-                .iter()
-                .any(|(_, event)| matches!(event, Inbound::DataRequested(true)));
+        //    Only a bridge that applies delivery classes is sent a burst's
+        //    readings, so only one asking for data has them taken out.
+        let applies = |endpoint: usize| {
+            self.bridges
+                .get(endpoint)
+                .is_some_and(|bridge| bridge.applies_deliveries())
+        };
+        let asked = self
+            .data_requested
+            .iter()
+            .enumerate()
+            .any(|(endpoint, &asked)| asked && applies(endpoint))
+            || self.pending.events.iter().any(|(endpoint, event)| {
+                matches!(event, Inbound::DataRequested(true)) && endpoint.is_some_and(applies)
+            });
+        refresh_owed(&mut self.owed, &sensors);
         if asked {
             let taken = take_superseded(&*self.store, &mut sensors, &mut self.superseded);
             self.owed.extend(taken);
@@ -3026,6 +3056,88 @@ exports:
         let last = changes.last().expect("a change");
         assert_eq!(last.set.get(&key), Some(&None));
         assert!(!last.unset.contains(&key), "set to nothing, not unset");
+    }
+
+    /// A change that sets and unsets a key leaves it unset, as the store
+    /// applies it: a burst ending on one is sent as the unset.
+    #[test]
+    fn a_burst_ending_on_a_set_and_an_unset_of_a_key_unsets_it() {
+        let (mut arora, mut sent) = audio_device();
+        let key = Key::from("audio/frame");
+        for step in [Some(Value::U32(1)), None] {
+            arora.pending.sensors.push(StateChange {
+                set: [(key.clone(), step)].into(),
+                ..StateChange::new()
+            });
+            arora.step(FRAME).expect("step");
+        }
+        while sent.try_recv().is_ok() {}
+        arora.pending.sensors.extend([
+            audio(Some(1)),
+            StateChange {
+                set: [(key.clone(), None)].into(),
+                unset: [key.clone()].into(),
+            },
+        ]);
+        arora.step(FRAME).expect("step");
+        let changes: Vec<StateChange> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        let last = changes.last().expect("a change");
+        assert!(last.unset.contains(&key));
+        assert!(!last.set.contains_key(&key));
+    }
+
+    /// A burst a failed step left owed ends as the step that recovers it
+    /// reads the key, even with a single reading and no burst of its own.
+    #[test]
+    fn a_recovering_step_restates_how_an_owed_key_ends() {
+        let (mut arora, mut sent) = audio_device();
+        let key = Key::from("audio/frame");
+        arora.pending.sensors.push(StateChange {
+            set: [(key.clone(), None)].into(),
+            ..StateChange::new()
+        });
+        arora.step(FRAME).expect("step");
+        while sent.try_recv().is_ok() {}
+        // What a step failing after a burst ending on a key set to nothing
+        // leaves behind.
+        arora.owed.insert(key.clone(), false);
+        arora.pending.sensors.push(audio(None));
+        arora.step(FRAME).expect("step");
+        let changes: Vec<StateChange> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        let last = changes.last().expect("a change");
+        assert!(last.unset.contains(&key), "the unset the step read");
+        assert!(!last.set.contains_key(&key));
+    }
+
+    /// A bridge that does not apply delivery classes asking for data has no
+    /// burst taken out of the readings.
+    #[test]
+    fn no_burst_is_taken_for_a_bridge_without_delivery_classes() {
+        let store = SimpleDataStore::new();
+        store
+            .set_prefix_meta(HashMap::from([(
+                "audio".to_string(),
+                KeyMeta::new().delivered(Delivery::Droppable { max_queued: 24 }),
+            )]))
+            .expect("meta");
+        let (sent_tx, _sent) = mpsc::unbounded();
+        let mut arora = Arora::builder()
+            .with_hal(Box::new(FakeHal::new()))
+            .with_bridge(Box::new(RecordingBridge {
+                sent: sent_tx,
+                requests_data: true,
+                applies_deliveries: false,
+            }))
+            .with_data_store(Box::new(store))
+            .build()
+            .expect("builds");
+        arora.step(FRAME).expect("step");
+        arora
+            .pending
+            .sensors
+            .extend([audio(Some(1)), audio(Some(2)), audio(Some(3))]);
+        arora.step(FRAME).expect("step");
+        assert!(arora.superseded.is_empty());
     }
 
     /// A bridge that does not apply delivery classes is sent a droppable
