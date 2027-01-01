@@ -59,7 +59,9 @@ impl ROS2RobotConfig {
         }
 
         let ur_arm = self.model_family.as_deref().is_some_and(|family| {
-            family.eq_ignore_ascii_case("ur3") || family.eq_ignore_ascii_case("ur5")
+            ["ur3", "ur5", "ur3e", "ur5e"]
+                .iter()
+                .any(|model| family.trim().eq_ignore_ascii_case(model))
         });
 
         // Validate each topic configuration
@@ -339,9 +341,23 @@ mod tests {
 
     #[test]
     fn ur_arms_refuse_array_commands_after_topic_overrides() {
+        let ur3: ROS2RobotConfig =
+            serde_json::from_str(include_str!("../configs/ur3.json")).unwrap();
+        let ur5: ROS2RobotConfig =
+            serde_json::from_str(include_str!("../configs/ur5.json")).unwrap();
+        assert_eq!(ur3.model_family.as_deref(), Some("ur3"));
+        assert_eq!(ur5.model_family.as_deref(), Some("ur5"));
+        let model = |name: &str| ROS2RobotConfig {
+            model_family: Some(name.to_string()),
+            ..Default::default()
+        };
         for mut config in [
             crate::configs::ur3::create_config(),
             crate::configs::ur5::create_config(),
+            ur3,
+            ur5,
+            model(" UR3e "),
+            model("UR5e"),
         ] {
             let name = "/forward_position_controller/commands";
             config.apply_overrides(ROS2RobotConfig {

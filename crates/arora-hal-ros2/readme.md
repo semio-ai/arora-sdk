@@ -31,8 +31,8 @@ lists its keys and writes its inputs.
 
 Do not drive physical Universal Robots arms through this HAL. The built-in
 `ur3` and `ur5` topics expose no joint position commands. The HAL refuses
-outbound `Float64MultiArray` topics for these model families, including topic
-overrides. A custom configuration with an absent or different `model_family`
+outbound `Float64MultiArray` topics for `ur3`, `ur5`, `ur3e` and `ur5e`, including
+topic overrides. A custom configuration with an absent or different `model_family`
 falls outside that check. Installing an animation module does not update an
 existing HAL binary.
 
