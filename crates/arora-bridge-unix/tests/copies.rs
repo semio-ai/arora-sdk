@@ -2,6 +2,7 @@
 //! a subscribed client: a camera frame is copied into the store's cell once,
 //! when its size changes, and encoded once for the wire, and nowhere else on
 //! the way. A test binary of its own, for its counting allocator.
+#![cfg(unix)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};

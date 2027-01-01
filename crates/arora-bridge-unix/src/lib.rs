@@ -120,15 +120,23 @@
 //! standard streams of `ssh robot python relay.py SOCKET` to the file, and
 //! [`UnixClient::over`] speaks over them.
 
+// The bridge and its client speak over Unix sockets, so they exist on Unix
+// only; elsewhere the crate holds its wire format alone, and a workspace
+// build on another platform still builds.
+#[cfg(unix)]
 mod bridge;
+#[cfg(unix)]
 mod client;
 pub mod wire;
 
+#[cfg(unix)]
 pub use bridge::UnixBridge;
+#[cfg(unix)]
 pub use client::{Changes, UnixClient};
 
 /// The stream's framing: each frame is one whole Arora Buffer, its length
 /// prefix included, as [`wire`] decodes it.
+#[cfg(unix)]
 fn codec() -> tokio_util::codec::LengthDelimitedCodec {
     tokio_util::codec::LengthDelimitedCodec::builder()
         .little_endian()
@@ -141,7 +149,7 @@ fn codec() -> tokio_util::codec::LengthDelimitedCodec {
         .new_codec()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::wire;
     use tokio_util::codec::Decoder;

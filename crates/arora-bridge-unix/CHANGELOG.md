@@ -44,3 +44,5 @@ All notable changes to `arora-bridge-unix`. The format follows
   sshd too old to forward one (OpenSSH before 6.7). Python 2.6+ or 3. Each
   way has its own buffer, so a slow side never stops the other way.
 - `wire`: the messages' encoding, for clients in other languages.
+- The bridge and its client exist on Unix only; on another platform the
+  crate holds `wire` alone, so a workspace build there still builds.
